@@ -38,7 +38,10 @@ ecto import ~/.ollama/models/blobs/sha256-... --name my-ollama-model
 ecto import ./weights/model.safetensors
 
 # 4. Generate real MP4 videos & compare Baseline vs Ecto speed/quality
+# (`ecto run` automatically hot-syncs runtime updates from the Ecto Update Server — zero recompile needed!)
 ecto list
+ecto update           # Instant (<1s) runtime hot-update without reinstalling
+ecto update --full    # Recompile Rust CLI binary too when needed
 ecto run Wan-AI/Wan2.1-T2V-1.3B-Diffusers --prompt "A sailboat crossing calm fjord waters at dawn, gentle waves, golden light" --frames 17 --compare --output out.mp4
 ecto bench --compare --gpu auto
 ecto serve --port 7432 --headless

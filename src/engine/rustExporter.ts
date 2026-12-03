@@ -60,6 +60,7 @@ use ${safeMod}::engine::format_loader::{
 use ${safeMod}::engine::gpu_profile::{EctoRuntime, GpuTargetArg};
 use ${safeMod}::engine::memory_tier::TierBudget;
 use ${safeMod}::engine::model_puller::pull_model;
+use ${safeMod}::engine::video_engine::{run_full_rust_self_update, sync_runner_from_update_server};
 use ${safeMod}::server;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -128,7 +129,16 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         compare: bool,
         #[arg(long, default_value_t = false)]
+        fast_steps: bool,
+        #[arg(long, default_value_t = false)]
+        offline: bool,
+        #[arg(long, default_value_t = false)]
         plan_only: bool,
+    },
+    /// Hot-update the video inference runtime instantly (or pass --full to recompile Rust binary)
+    Update {
+        #[arg(long, default_value_t = false)]
+        full: bool,
     },
     /// List built-in profiles and all pulled / discovered local models
     List,
@@ -239,6 +249,8 @@ async fn main() {
             gpu,
             output,
             compare,
+            fast_steps,
+            offline,
             plan_only,
         } => {
             let runtime = EctoRuntime::init(${opts.config.headlessMode}, gpu, TierBudget::default()).await;
@@ -253,12 +265,25 @@ async fn main() {
                     height,
                     seed,
                     cache_threshold,
+                    fast_steps,
+                    offline,
                     gpu,
                     &output,
                     compare,
                     plan_only,
                 )
                 .await;
+        }
+        Commands::Update { full } => {
+            if let Err(err) = sync_runner_from_update_server(true).await {
+                eprintln!("[ecto update] Runtime sync note: {}", err);
+            }
+            if full {
+                if let Err(err) = run_full_rust_self_update() {
+                    eprintln!("[ecto update] Full update error: {}", err);
+                    std::process::exit(1);
+                }
+            }
         }
         Commands::List => {
             EctoRuntime::print_models();
@@ -1329,6 +1354,8 @@ impl EctoRuntime {
         height: u32,
         seed: u64,
         threshold: f32,
+        fast_steps: bool,
+        offline: bool,
         gpu_target: GpuTargetArg,
         output: &Path,
         compare: bool,
@@ -1380,11 +1407,13 @@ impl EctoRuntime {
                 height,
                 seed,
                 cache_threshold: threshold,
+                fast_steps,
+                offline,
                 gpu_target: gpu_target.as_str(),
                 output,
                 compare,
             };
-            match execute_real_video_pipeline(&opts) {
+            match execute_real_video_pipeline(&opts).await {
                 Ok(()) => return,
                 Err(err) => {
                     eprintln!("[ecto] Video runtime error: {}", err);
@@ -1706,8 +1735,13 @@ echo "Installed ecto to $HOME/.local/bin/ecto"
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const EMBEDDED_VIDEO_RUNNER: &str = include_str!("video_runner.py");
+const DEFAULT_UPDATE_SERVER: &str =
+    "https://ais-pre-ugedlmdkrgtw5ys6rgjvcn-840646058468.asia-southeast1.run.app";
+const GITHUB_RUNNER_FALLBACK: &str =
+    "https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main/crates/ecto/src/engine/video_runner.py";
 
 pub struct VideoRunOptions<'a> {
     pub model_ref: &'a str,
@@ -1720,18 +1754,119 @@ pub struct VideoRunOptions<'a> {
     pub height: u32,
     pub seed: u64,
     pub cache_threshold: f32,
+    pub fast_steps: bool,
+    pub offline: bool,
     pub gpu_target: &'a str,
     pub output: &'a Path,
     pub compare: bool,
 }
 
+fn fnv1a_hex(data: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+fn runner_script_path() -> PathBuf {
+    ecto_home_dir().join("runtime").join("ecto_video_runner.py")
+}
+
 fn ensure_runner_script() -> Result<PathBuf, String> {
     let runtime_dir = ecto_home_dir().join("runtime");
     fs::create_dir_all(&runtime_dir).map_err(|e| format!("Failed creating runtime dir: {}", e))?;
-    let script_path = runtime_dir.join("ecto_video_runner.py");
-    fs::write(&script_path, EMBEDDED_VIDEO_RUNNER)
-        .map_err(|e| format!("Failed writing embedded video runner: {}", e))?;
+    let script_path = runner_script_path();
+    let embedded_hash_path = runtime_dir.join("embedded.hash");
+    let current_emb_hash = fnv1a_hex(EMBEDDED_VIDEO_RUNNER.as_bytes());
+    let prev_emb_hash = fs::read_to_string(&embedded_hash_path).unwrap_or_default();
+
+    if !script_path.exists() || prev_emb_hash.trim() != current_emb_hash {
+        fs::write(&script_path, EMBEDDED_VIDEO_RUNNER)
+            .map_err(|e| format!("Failed writing embedded video runner: {}", e))?;
+        let _ = fs::write(&embedded_hash_path, current_emb_hash);
+    }
     Ok(script_path)
+}
+
+fn candidate_runner_urls() -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Ok(custom) = std::env::var("ECTO_UPDATE_URL") {
+        let base = custom.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            if base.ends_with(".py") {
+                urls.push(base.to_string());
+            } else {
+                urls.push(format!("{}/update/video_runner.py", base));
+            }
+        }
+    }
+    urls.push(format!("{}/update/video_runner.py", DEFAULT_UPDATE_SERVER));
+    urls.push(GITHUB_RUNNER_FALLBACK.to_string());
+    urls
+}
+
+pub async fn sync_runner_from_update_server(verbose: bool) -> Result<bool, String> {
+    let script_path = ensure_runner_script()?;
+    let client = reqwest::Client::builder()
+        .user_agent("ecto-updater/0.1.0")
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let local_bytes = fs::read(&script_path).unwrap_or_default();
+
+    for url in candidate_runner_urls() {
+        if let Ok(resp) = client.get(&url).send().await {
+            if !resp.status().is_success() {
+                continue;
+            }
+            if let Ok(text) = resp.text().await {
+                let looks_valid =
+                    text.starts_with("#!/usr/bin/env python3") && text.contains("def main():");
+                if !looks_valid {
+                    continue;
+                }
+                if text.as_bytes() != local_bytes.as_slice() {
+                    let tmp = script_path.with_extension("py.part");
+                    fs::write(&tmp, text.as_bytes())
+                        .map_err(|e| format!("Failed writing updated runner: {}", e))?;
+                    fs::rename(&tmp, &script_path)
+                        .map_err(|e| format!("Failed activating updated runner: {}", e))?;
+                    println!("[ecto update] Hot-updated video runner from {} (no recompile needed)", url);
+                    return Ok(true);
+                }
+                if verbose {
+                    println!("[ecto update] Video runner is already up to date ({})", url);
+                }
+                return Ok(false);
+            }
+        }
+    }
+
+    if verbose {
+        Err("Could not reach update server or GitHub raw fallback".to_string())
+    } else {
+        Ok(false)
+    }
+}
+
+pub fn run_full_rust_self_update() -> Result<(), String> {
+    let repo_url = std::env::var("ECTO_REPO_URL")
+        .unwrap_or_else(|_| "https://github.com/SVJSimplify/Ecto-Inference-Engine".to_string());
+    println!("[ecto update] Rebuilding Rust CLI binary from {}...", repo_url);
+    let status = Command::new("cargo")
+        .args(["install", "--git", &repo_url, "--force"])
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("Failed to invoke cargo install: {}", e))?;
+    if !status.success() {
+        return Err(format!("cargo install exited with status {:?}", status.code()));
+    }
+    println!("[ecto update] Rust CLI binary updated successfully.");
+    Ok(())
 }
 
 fn pick_python_bin() -> &'static str {
@@ -1748,7 +1883,7 @@ fn pick_python_bin() -> &'static str {
     }
 }
 
-fn resolve_runner_model_arg<'a>(opts: &'a VideoRunOptions<'a>) -> String {
+fn resolve_runner_model_arg(opts: &VideoRunOptions<'_>) -> String {
     if let Some(rec) = opts.resolved_record {
         let p = Path::new(&rec.path);
         if p.is_file() {
@@ -1768,7 +1903,14 @@ fn resolve_runner_model_arg<'a>(opts: &'a VideoRunOptions<'a>) -> String {
     opts.model_ref.to_string()
 }
 
-pub fn execute_real_video_pipeline(opts: &VideoRunOptions<'_>) -> Result<(), String> {
+pub async fn execute_real_video_pipeline(opts: &VideoRunOptions<'_>) -> Result<(), String> {
+    let auto_disabled = std::env::var("ECTO_AUTO_UPDATE")
+        .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false);
+    if !opts.offline && !auto_disabled {
+        let _ = sync_runner_from_update_server(false).await;
+    }
+
     let script = ensure_runner_script()?;
     let python = pick_python_bin();
     let model_arg = resolve_runner_model_arg(opts);
@@ -1799,6 +1941,9 @@ pub fn execute_real_video_pipeline(opts: &VideoRunOptions<'_>) -> Result<(), Str
         .arg("--output")
         .arg(&out_str);
 
+    if opts.fast_steps {
+        cmd.arg("--fast-steps");
+    }
     if opts.compare {
         cmd.arg("--compare");
     }

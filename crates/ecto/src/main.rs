@@ -5,6 +5,7 @@ use ecto::engine::format_loader::{
 use ecto::engine::gpu_profile::{EctoRuntime, GpuTargetArg};
 use ecto::engine::memory_tier::TierBudget;
 use ecto::engine::model_puller::pull_model;
+use ecto::engine::video_engine::{run_full_rust_self_update, sync_runner_from_update_server};
 use ecto::server;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,7 +74,16 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         compare: bool,
         #[arg(long, default_value_t = false)]
+        fast_steps: bool,
+        #[arg(long, default_value_t = false)]
+        offline: bool,
+        #[arg(long, default_value_t = false)]
         plan_only: bool,
+    },
+    /// Hot-update the video inference runtime instantly (or pass --full to recompile Rust binary)
+    Update {
+        #[arg(long, default_value_t = false)]
+        full: bool,
     },
     /// List built-in profiles and all pulled / discovered local models
     List,
@@ -188,6 +198,8 @@ async fn main() {
             gpu,
             output,
             compare,
+            fast_steps,
+            offline,
             plan_only,
         } => {
             let runtime = EctoRuntime::init(true, gpu, TierBudget::default()).await;
@@ -202,12 +214,25 @@ async fn main() {
                     height,
                     seed,
                     cache_threshold,
+                    fast_steps,
+                    offline,
                     gpu,
                     &output,
                     compare,
                     plan_only,
                 )
                 .await;
+        }
+        Commands::Update { full } => {
+            if let Err(err) = sync_runner_from_update_server(true).await {
+                eprintln!("[ecto update] Runtime sync note: {}", err);
+            }
+            if full {
+                if let Err(err) = run_full_rust_self_update() {
+                    eprintln!("[ecto update] Full update error: {}", err);
+                    std::process::exit(1);
+                }
+            }
         }
         Commands::List => {
             EctoRuntime::print_models();

@@ -168,6 +168,8 @@ impl EctoRuntime {
         height: u32,
         seed: u64,
         threshold: f32,
+        fast_steps: bool,
+        offline: bool,
         gpu_target: GpuTargetArg,
         output: &Path,
         compare: bool,
@@ -219,11 +221,13 @@ impl EctoRuntime {
                 height,
                 seed,
                 cache_threshold: threshold,
+                fast_steps,
+                offline,
                 gpu_target: gpu_target.as_str(),
                 output,
                 compare,
             };
-            match execute_real_video_pipeline(&opts) {
+            match execute_real_video_pipeline(&opts).await {
                 Ok(()) => return,
                 Err(err) => {
                     eprintln!("[ecto] Video runtime error: {}", err);
