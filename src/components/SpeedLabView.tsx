@@ -398,7 +398,7 @@ export const SpeedLabView: React.FC<SpeedLabViewProps> = ({
                 flashAttention: true,
                 stepDistillation: true,
                 steps: selectedModel.distilledSteps,
-                frameCacheThreshold: 0.14,
+                frameCacheThreshold: 0.07,
               }))
             }
             title="Reset speed settings to recommended defaults"

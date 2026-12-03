@@ -238,7 +238,7 @@ impl EctoRuntime {
                 model
             );
             println!(
-                "[ecto] To generate a real MP4 video, pull or pass a real model repo, e.g.:\n  ecto run ali-vilab/text-to-video-ms-1.7b --prompt \"{}\" --frames 16 --compare --output {}",
+                "[ecto] To generate a real MP4 video, pull or pass a real model repo, e.g.:\n  ecto run Wan-AI/Wan2.1-T2V-1.3B-Diffusers --prompt \"{}\" --frames 17 --compare --output {}",
                 prompt,
                 output.display()
             );

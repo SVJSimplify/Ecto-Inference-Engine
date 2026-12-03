@@ -52,7 +52,7 @@ enum Commands {
         model: String,
         #[arg(long, default_value = "A wooden sailboat crossing calm fjord waters at dawn, cinematic")]
         prompt: String,
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 20)]
         steps: u32,
         #[arg(long, default_value_t = 16)]
         frames: u32,
@@ -64,7 +64,7 @@ enum Commands {
         height: u32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        #[arg(long, default_value_t = 0.14)]
+        #[arg(long, default_value_t = 0.07)]
         cache_threshold: f32,
         #[arg(long, default_value = "auto")]
         gpu: GpuTargetArg,

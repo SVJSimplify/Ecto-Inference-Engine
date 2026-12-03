@@ -54,7 +54,7 @@ export default function App() {
     stepDistillation: true,
     steps: 8,
     frames: 24,
-    frameCacheThreshold: 0.14,
+    frameCacheThreshold: 0.07,
     vramLimitGb: 16,
     ramLimitGb: 32,
     nvmeBandwidthGbps: 5.5,

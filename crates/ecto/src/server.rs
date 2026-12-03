@@ -56,7 +56,7 @@ fn default_frames() -> u32 {
     24
 }
 fn default_threshold() -> f32 {
-    0.14
+    0.07
 }
 fn default_true() -> bool {
     true
