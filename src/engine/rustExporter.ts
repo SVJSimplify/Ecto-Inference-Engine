@@ -681,13 +681,15 @@ fn inspect_model_directory(dir: &Path, source: &str, custom_name: Option<&str>) 
         arch = format!("{} ({} shard files)", detected_format.as_str(), weight_files.len());
     }
 
+    let modality = infer_modality(&format!("{} {}", label, arch), "diffusers");
+
     Some(LocalModelRecord {
         id: sanitize_id(&label),
         name: label,
         path: dir.to_string_lossy().to_string(),
         format: detected_format,
         source: source.to_string(),
-        modality: infer_modality(&format!("{} {}", label, arch), "diffusers"),
+        modality,
         total_size_bytes: total_size,
         tensor_count: total_tensors,
         dtypes: dtypes.into_iter().collect(),
