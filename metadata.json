@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "Ecto",
+  "description": "Standalone Rust and WebGPU image and video AI inference engine with terminal CLI, native HTTP streaming API, and speed lab.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
