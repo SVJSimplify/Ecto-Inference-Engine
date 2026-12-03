@@ -13,12 +13,36 @@ import {
   estimatePerformanceAndQuality,
 } from './src/shared/ectoTypes.ts';
 import {generateSingleInstallerScript} from './src/engine/rustExporter.ts';
+import {
+  inspectLocalModelPath,
+  pullModelFromSource,
+  scanExternalCaches,
+} from './src/server/modelDiscovery.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // In-memory runtime registry shared across /v1/ecto/* endpoints and CLI commands
-const modelRegistry: EctoModelSpec[] = INITIAL_MODELS.map((m) => ({...m}));
+const modelRegistry: EctoModelSpec[] = INITIAL_MODELS.map((m) => ({
+  ...m,
+  format: 'preset',
+  source: 'builtin',
+}));
+
+function upsertModel(spec: EctoModelSpec) {
+  const idx = modelRegistry.findIndex(
+    (m) => m.id === spec.id || (spec.localPath && m.localPath === spec.localPath)
+  );
+  if (idx >= 0) {
+    modelRegistry[idx] = spec;
+  } else {
+    modelRegistry.push(spec);
+  }
+}
+
+for (const discovered of scanExternalCaches()) {
+  upsertModel(discovered);
+}
 
 let activeEngineConfig: EngineConfig = {
   modelId: 'ecto-video-7b-24fps',
@@ -144,6 +168,66 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
       engine: 'ecto',
       models: modelRegistry,
     });
+  });
+
+  // Pull a model directly from Hugging Face Hub or direct weight URL
+  app.post('/v1/ecto/models/pull', async (req, res) => {
+    const {source, token, downloadWeights} = req.body ?? {};
+    if (typeof source !== 'string' || !source.trim()) {
+      res.status(400).json({error: 'Missing model source (e.g. black-forest-labs/FLUX.1-schnell)'});
+      return;
+    }
+    try {
+      const spec = await pullModelFromSource(source, {
+        token: typeof token === 'string' ? token : undefined,
+        downloadWeights: Boolean(downloadWeights),
+      });
+      upsertModel(spec);
+      res.json({status: 'pulled', model: spec, models: modelRegistry});
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to pull model',
+      });
+    }
+  });
+
+  // Scan Hugging Face, Ollama, Kaggle, and custom local caches
+  app.post('/v1/ecto/models/scan', (req, res) => {
+    const paths = Array.isArray(req.body?.paths)
+      ? req.body.paths.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0)
+      : [];
+    const found = scanExternalCaches(paths);
+    for (const spec of found) {
+      upsertModel(spec);
+    }
+    res.json({
+      status: 'ok',
+      discoveredCount: found.length,
+      discovered: found,
+      models: modelRegistry,
+    });
+  });
+
+  // Import any local file or directory (.safetensors, .gguf, .onnx, .pt, Ollama blob) zero-copy
+  app.post('/v1/ecto/models/import', (req, res) => {
+    const {path: targetPath, name} = req.body ?? {};
+    if (typeof targetPath !== 'string' || !targetPath.trim()) {
+      res.status(400).json({error: 'Missing local path to import'});
+      return;
+    }
+    const spec = inspectLocalModelPath(
+      targetPath.trim(),
+      'imported-local',
+      typeof name === 'string' && name.trim() ? name.trim() : undefined
+    );
+    if (!spec) {
+      res.status(400).json({
+        error: `No supported model format (.safetensors, .gguf, .onnx, .pt, diffusers) found at '${targetPath}'`,
+      });
+      return;
+    }
+    upsertModel(spec);
+    res.json({status: 'imported', model: spec, models: modelRegistry});
   });
 
   // Inspect VRAM / RAM / NVMe tier allocation
@@ -377,7 +461,7 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
   });
 
   // Execute ecto terminal CLI commands from the web workbench against live server state
-  app.post('/v1/ecto/cli', (req, res) => {
+  app.post('/v1/ecto/cli', async (req, res) => {
     const raw = typeof req.body?.command === 'string' ? req.body.command.trim() : '';
     const tokens =
       raw.match(/(?:[^\s"]+|"[^"]*")+/g)?.map((t: string) => t.replace(/^"|"$/g, '')) ?? [];
@@ -393,22 +477,98 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
           'Usage: ecto <command> [options]',
           '',
           'Commands:',
-          '  serve [--port 3000] [--headless]     Start Ecto HTTP daemon',
-          '  run <model> [--steps 6] [--frames 24] Run image or video inference',
-          '  list                                 List registered models',
-          '  ps                                   Show loaded models & VRAM/RAM/NVMe tiers',
-          '  load <model> [--vram 8] [--ram 32]   Pin model across memory tiers',
-          '  bench [--gpu pascal-2016|turing-t4]  Compare Baseline vs Ecto time & quality',
+          '  serve [--port 3000] [--headless]       Start Ecto HTTP daemon',
+          '  pull <hf-repo|url> [--weights]         Pull model from Hugging Face or URL',
+          '  scan [--path <dir>]                    Discover HF, Ollama & Kaggle caches',
+          '  import <path> [--name <alias>]         Register any .safetensors/.gguf/.onnx/.pt file',
+          '  run <model> [--steps 6] [--frames 24]  Run image or video inference',
+          '  list                                   List built-in + pulled + discovered models',
+          '  ps                                     Show loaded models & VRAM/RAM/NVMe tiers',
+          '  load <model> [--vram 8] [--ram 32]     Pin model across memory tiers',
+          '  bench [--gpu pascal-2016|turing-t4]    Compare Baseline vs Ecto time & quality',
+        ],
+      });
+      return;
+    }
+
+    if (sub === 'pull') {
+      const src = args[1];
+      if (!src) {
+        res.json({exitCode: 1, lines: ['Usage: ecto pull <owner/repo | https://...>']});
+        return;
+      }
+      try {
+        const downloadWeights = args.includes('--weights') || args.includes('--all');
+        const spec = await pullModelFromSource(src, {downloadWeights});
+        upsertModel(spec);
+        res.json({
+          exitCode: 0,
+          lines: [
+            `[ecto pull] Registered '${spec.name}'`,
+            `  id       : ${spec.id}`,
+            `  format   : ${(spec.format ?? 'preset').toUpperCase()} (${spec.architecture})`,
+            `  size     : ${spec.totalSizeGb} GB | modality=${spec.modality}`,
+            `  location : ${spec.localPath}`,
+          ],
+        });
+      } catch (err) {
+        res.json({
+          exitCode: 1,
+          lines: [`[ecto pull] Error: ${err instanceof Error ? err.message : 'Pull failed'}`],
+        });
+      }
+      return;
+    }
+
+    if (sub === 'scan') {
+      const pathIdx = args.indexOf('--path');
+      const extra = pathIdx !== -1 && args[pathIdx + 1] ? [args[pathIdx + 1]] : [];
+      const found = scanExternalCaches(extra);
+      for (const s of found) upsertModel(s);
+      res.json({
+        exitCode: 0,
+        lines: [
+          `[ecto scan] Checked Ecto, Hugging Face, Ollama, and Kaggle caches -> ${found.length} model(s) found.`,
+          ...found.map(
+            (m) =>
+              `  ${m.id.padEnd(28)} ${(m.format ?? 'preset').padEnd(12)} ${(m.source ?? 'local').padEnd(18)} ${m.totalSizeGb} GB`
+          ),
+        ],
+      });
+      return;
+    }
+
+    if (sub === 'import') {
+      const targetPath = args[1];
+      if (!targetPath) {
+        res.json({exitCode: 1, lines: ['Usage: ecto import <file_or_dir> [--name alias]']});
+        return;
+      }
+      const nameIdx = args.indexOf('--name');
+      const alias = nameIdx !== -1 ? args[nameIdx + 1] : undefined;
+      const spec = inspectLocalModelPath(targetPath, 'imported-local', alias);
+      if (!spec) {
+        res.json({
+          exitCode: 1,
+          lines: [`[ecto import] No recognized model format at '${targetPath}'`],
+        });
+        return;
+      }
+      upsertModel(spec);
+      res.json({
+        exitCode: 0,
+        lines: [
+          `[ecto import] Registered '${spec.id}' (${(spec.format ?? 'preset').toUpperCase()}, ${spec.totalSizeGb} GB) from ${spec.localPath}`,
         ],
       });
       return;
     }
 
     if (sub === 'list' || sub === 'ls') {
-      const header = 'ID                          MODALITY  SIZE     BLOCKS  STEPS  STATUS';
+      const header = 'ID                          MODALITY  FORMAT       SOURCE            SIZE';
       const rows = modelRegistry.map(
         (m) =>
-          `${m.id.padEnd(28)}${m.modality.padEnd(10)}${(m.totalSizeGb + ' GB').padEnd(9)}${String(m.totalBlocks).padEnd(8)}${String(m.distilledSteps).padEnd(7)}${m.loaded ? 'LOADED' : 'ON_DISK'}`
+          `${m.id.padEnd(28)}${m.modality.padEnd(10)}${(m.format ?? 'preset').padEnd(13)}${(m.source ?? 'builtin').padEnd(18)}${m.totalSizeGb} GB`
       );
       res.json({exitCode: 0, lines: [header, '-'.repeat(header.length), ...rows]});
       return;

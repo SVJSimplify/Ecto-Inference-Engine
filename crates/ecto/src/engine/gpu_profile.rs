@@ -1,6 +1,10 @@
+use crate::engine::format_loader::{
+    inspect_model_path, scan_all_local_caches, LocalModelRecord,
+};
 use crate::engine::frame_cache::TemporalFrameCache;
 use crate::engine::memory_tier::TierBudget;
 use clap::ValueEnum;
+use std::path::Path;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -97,10 +101,44 @@ impl EctoRuntime {
     }
 
     pub fn print_models() {
-        println!("ecto-dit-image-12b         | image | 18.4 GB | 38 blocks");
-        println!("ecto-video-7b-24fps        | video | 14.2 GB | 32 blocks");
-        println!("ecto-turbo-rectified-4step | image |  5.8 GB | 24 blocks");
-        println!("ecto-cinema-video-14b      | video | 26.4 GB | 40 blocks");
+        println!("Built-in Architecture Profiles:");
+        println!("  ecto-dit-image-12b         | image | 18.4 GB | 38 blocks");
+        println!("  ecto-video-7b-24fps        | video | 14.2 GB | 32 blocks");
+        println!("  ecto-turbo-rectified-4step | image |  5.8 GB | 24 blocks");
+        println!("  ecto-cinema-video-14b      | video | 26.4 GB | 40 blocks");
+
+        let local = scan_all_local_caches(&[]);
+        println!("\nDiscovered Local / HF / Ollama Models ({}):", local.len());
+        if local.is_empty() {
+            println!("  (none yet — run `ecto pull <hf-repo>` or `ecto scan` or `ecto import <path>`)");
+        } else {
+            for m in local {
+                let gb = (m.total_size_bytes as f64) / 1_073_741_824.0;
+                println!(
+                    "  {:<32} | {:<11} | {:<17} | {:>6.2} GB | {} tensors",
+                    m.id,
+                    m.format.as_str(),
+                    m.source,
+                    gb,
+                    m.tensor_count
+                );
+            }
+        }
+    }
+
+    pub fn resolve_model_record(model_or_path: &str) -> Option<LocalModelRecord> {
+        let p = Path::new(model_or_path);
+        if p.exists() {
+            if let Some(rec) = inspect_model_path(p, "direct-path", None) {
+                return Some(rec);
+            }
+        }
+        let target_lower = model_or_path.to_lowercase();
+        scan_all_local_caches(&[]).into_iter().find(|m| {
+            m.id.to_lowercase() == target_lower
+                || m.name.to_lowercase() == target_lower
+                || m.path.to_lowercase() == target_lower
+        })
     }
 
     pub async fn run_cli_inference(
@@ -113,6 +151,26 @@ impl EctoRuntime {
     ) {
         println!("[ecto] Adapter : {}", self.adapter_label);
         println!("[ecto] Shader  : {}", self.shader_profile_name());
+        if let Some(rec) = Self::resolve_model_record(model) {
+            let gb = (rec.total_size_bytes as f64) / 1_073_741_824.0;
+            println!(
+                "[ecto] Resolved Local Model: {} ({}, {:.2} GB, source={}, tensors={})",
+                rec.name,
+                rec.format.as_str(),
+                gb,
+                rec.source,
+                rec.tensor_count
+            );
+            println!("[ecto] Path    : {}", rec.path);
+            if Path::new(&rec.path).is_file() {
+                if let Ok(mmap) = TierBudget::mmap_cold_shard(&rec.path) {
+                    println!(
+                        "[ecto] Mapped  : {:.2} MB via zero-copy mmap",
+                        mmap.len() as f64 / 1_048_576.0
+                    );
+                }
+            }
+        }
         println!(
             "[ecto] Model   : {} | prompt='{}' | steps={} | frames={}",
             model, prompt, steps, frames
@@ -147,9 +205,13 @@ impl EctoRuntime {
     ) -> String {
         let mut out = String::new();
         let mut cache = TemporalFrameCache::new(threshold);
+        let format_hint = Self::resolve_model_record(model)
+            .map(|r| r.format.as_str().to_string())
+            .unwrap_or_else(|| "profile".to_string());
         out.push_str(&format!(
-            "{{\"type\":\"init\",\"model\":\"{}\",\"shaderProfile\":\"{}\"}}\n",
+            "{{\"type\":\"init\",\"model\":\"{}\",\"format\":\"{}\",\"shaderProfile\":\"{}\"}}\n",
             model,
+            format_hint,
             self.shader_profile_name()
         ));
         for s in 1..=steps {
@@ -169,6 +231,14 @@ impl EctoRuntime {
     pub async fn run_benchmark(&self, model: &str, compare: bool) {
         println!("[ecto bench] Detected Adapter : {}", self.adapter_label);
         println!("[ecto bench] Shader Mode      : {}", self.shader_profile_name());
+        if let Some(rec) = Self::resolve_model_record(model) {
+            println!(
+                "[ecto bench] Local Weights    : {} ({}, {} tensors)",
+                rec.name,
+                rec.format.as_str(),
+                rec.tensor_count
+            );
+        }
         if let (Some(_dev), Some(_q)) = (&self.device, &self.queue) {
             println!(
                 "[ecto bench] Dispatching WGSL fused kernels (compare={}) for {}...",

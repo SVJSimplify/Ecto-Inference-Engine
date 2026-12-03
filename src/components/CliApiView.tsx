@@ -1,6 +1,6 @@
 import React, {useState} from 'react';
-import {Terminal, Send, Copy, Check, Download} from 'lucide-react';
-import {EctoInferChunk, EngineConfig} from '../shared/ectoTypes';
+import {Terminal, Send, Copy, Check, Download, FolderSearch, CloudDownload} from 'lucide-react';
+import {EctoInferChunk, EctoModelSpec, EngineConfig} from '../shared/ectoTypes';
 import {
   downloadSingleInstaller,
   generateOneLineInstallerCommand,
@@ -8,12 +8,18 @@ import {
 
 interface CliApiViewProps {
   config: EngineConfig;
+  models: EctoModelSpec[];
+  onModelsUpdated: (models: EctoModelSpec[]) => void;
 }
 
 type EndpointKey = 'infer' | 'models' | 'memory' | 'benchmark' | 'load';
 type SnippetTab = 'cli' | 'curl' | 'colab';
 
-export const CliApiView: React.FC<CliApiViewProps> = ({config}) => {
+export const CliApiView: React.FC<CliApiViewProps> = ({
+  config,
+  models,
+  onModelsUpdated,
+}) => {
   // Terminal state
   const [commandInput, setCommandInput] = useState(
     `ecto bench --gpu ${config.gpuProfile}`
@@ -46,6 +52,101 @@ export const CliApiView: React.FC<CliApiViewProps> = ({config}) => {
   const [isSendingApi, setIsSendingApi] = useState(false);
   const [snippetTab, setSnippetTab] = useState<SnippetTab>('cli');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+  // Pull / Scan / Import state
+  const [pullSource, setPullSource] = useState('black-forest-labs/FLUX.1-schnell');
+  const [importPath, setImportPath] = useState('');
+  const [hubStatus, setHubStatus] = useState<string | null>(null);
+  const [hubError, setHubError] = useState<string | null>(null);
+  const [isHubBusy, setIsHubBusy] = useState(false);
+
+  const handlePullModel = async () => {
+    if (!pullSource.trim()) return;
+    setIsHubBusy(true);
+    setHubError(null);
+    setHubStatus(null);
+    try {
+      const res = await fetch('/v1/ecto/models/pull', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({source: pullSource.trim(), downloadWeights: false}),
+      });
+      const data = (await res.json()) as {
+        model?: EctoModelSpec;
+        models?: EctoModelSpec[];
+        error?: string;
+      };
+      if (!res.ok || data.error) {
+        setHubError(data.error || 'Pull failed');
+      } else {
+        if (data.models) onModelsUpdated(data.models);
+        setHubStatus(
+          `Pulled '${data.model?.name}' (${(data.model?.format ?? 'preset').toUpperCase()}, ${data.model?.totalSizeGb} GB)`
+        );
+      }
+    } catch (err) {
+      setHubError(err instanceof Error ? err.message : 'Pull request failed');
+    } finally {
+      setIsHubBusy(false);
+    }
+  };
+
+  const handleScanCaches = async () => {
+    setIsHubBusy(true);
+    setHubError(null);
+    setHubStatus(null);
+    try {
+      const res = await fetch('/v1/ecto/models/scan', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({paths: []}),
+      });
+      const data = (await res.json()) as {
+        discoveredCount?: number;
+        models?: EctoModelSpec[];
+      };
+      if (data.models) onModelsUpdated(data.models);
+      setHubStatus(
+        `Scanned Hugging Face, Ollama, and Kaggle caches: ${data.discoveredCount ?? 0} local model(s) discovered.`
+      );
+    } catch (err) {
+      setHubError(err instanceof Error ? err.message : 'Scan failed');
+    } finally {
+      setIsHubBusy(false);
+    }
+  };
+
+  const handleImportLocal = async () => {
+    if (!importPath.trim()) return;
+    setIsHubBusy(true);
+    setHubError(null);
+    setHubStatus(null);
+    try {
+      const res = await fetch('/v1/ecto/models/import', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({path: importPath.trim()}),
+      });
+      const data = (await res.json()) as {
+        model?: EctoModelSpec;
+        models?: EctoModelSpec[];
+        error?: string;
+      };
+      if (!res.ok || data.error) {
+        setHubError(data.error || 'Import failed');
+      } else {
+        if (data.models) onModelsUpdated(data.models);
+        setHubStatus(
+          `Imported '${data.model?.id}' (${(data.model?.format ?? 'preset').toUpperCase()}, ${data.model?.totalSizeGb} GB)`
+        );
+        setImportPath('');
+      }
+    } catch (err) {
+      setHubError(err instanceof Error ? err.message : 'Import failed');
+    } finally {
+      setIsHubBusy(false);
+    }
+  };
 
   const runCliCommand = async (cmdToRun?: string) => {
     const cmd = (cmdToRun ?? commandInput).trim();
@@ -207,6 +308,92 @@ ${generateOneLineInstallerCommand({crateName: 'ecto', serverPort: 7432, config},
 
   return (
     <div className="space-y-6">
+      {/* Pull, Scan & Import Any Model Format */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Model Hub & External Caches (Safetensors · GGUF · ONNX · PyTorch · Diffusers)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Pull directly from Hugging Face / URLs, or use models already downloaded by Hugging Face, Ollama, or Kaggle ({models.length} active)
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isHubBusy}
+            onClick={() => void handleScanCaches()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
+          >
+            <FolderSearch className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Scan HF & Ollama Caches</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handlePullModel();
+            }}
+            className="flex gap-2"
+          >
+            <input
+              type="text"
+              value={pullSource}
+              onChange={(e) => setPullSource(e.target.value)}
+              placeholder="owner/repo or https://.../model.gguf"
+              aria-label="Hugging Face repository or weight URL"
+              className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <button
+              type="submit"
+              disabled={isHubBusy}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <CloudDownload className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Pull Model</span>
+            </button>
+          </form>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleImportLocal();
+            }}
+            className="flex gap-2"
+          >
+            <input
+              type="text"
+              value={importPath}
+              onChange={(e) => setImportPath(e.target.value)}
+              placeholder="/path/to/model.safetensors or ~/.ollama/models/blobs/sha256-..."
+              aria-label="Local model file or directory path"
+              className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <button
+              type="submit"
+              disabled={isHubBusy}
+              className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-900 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              Import Path
+            </button>
+          </form>
+        </div>
+
+        {(hubStatus || hubError) && (
+          <div
+            className={`text-xs rounded-lg px-3 py-2 border ${
+              hubError
+                ? 'bg-red-50 border-red-200 text-red-800'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            }`}
+          >
+            {hubError || hubStatus}
+          </div>
+        )}
+      </section>
+
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Terminal Runner */}
         <section className="xl:col-span-6 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
@@ -223,10 +410,11 @@ ${generateOneLineInstallerCommand({crateName: 'ecto', serverPort: 7432, config},
           <div className="flex flex-wrap gap-1.5">
             {[
               'ecto list',
+              'ecto scan',
+              'ecto pull black-forest-labs/FLUX.1-schnell',
               'ecto ps',
               `ecto bench --gpu ${config.gpuProfile}`,
               `ecto run ${config.modelId} --steps ${config.steps}`,
-              'ecto load ecto-cinema-video-14b --vram 8 --ram 24',
             ].map((cmd) => (
               <button
                 key={cmd}

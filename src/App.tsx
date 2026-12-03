@@ -340,7 +340,13 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'cli-api' && <CliApiView config={config} />}
+          {activeTab === 'cli-api' && (
+            <CliApiView
+              config={config}
+              models={models}
+              onModelsUpdated={setModels}
+            />
+          )}
 
           {activeTab === 'rust-exporter' && (
             <RustExporterView config={config} />

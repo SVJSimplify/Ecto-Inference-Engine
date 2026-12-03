@@ -26,11 +26,72 @@ async function main() {
 
 Usage:
   ecto serve [--port 3000] [--headless]
+  ecto pull <hf-repo|url> [--weights]
+  ecto scan [--path <dir>]
+  ecto import <path> [--name <alias>]
   ecto list
   ecto ps
   ecto load <model> [--vram 8] [--ram 32] [--gpu pascal-2016|turing-t4|modern-ada]
   ecto run <model> [--prompt "..."] [--steps 6] [--frames 24] [--gpu auto|pascal-2016|turing-t4|modern-ada]
   ecto bench [--model ecto-video-7b-24fps] [--gpu pascal-2016] [--compare]`);
+    return;
+  }
+
+  if (cmd === 'pull') {
+    const source = args[1];
+    if (!source) {
+      console.error('Usage: ecto pull <owner/repo | https://...>');
+      process.exitCode = 1;
+      return;
+    }
+    const downloadWeights = args.includes('--weights') || args.includes('--all');
+    const token = getFlag(args, '--token') || process.env.HF_TOKEN;
+    const res = await fetch(`${baseUrl}/v1/ecto/models/pull`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({source, token, downloadWeights}),
+    });
+    const data = await res.json();
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+
+  if (cmd === 'scan') {
+    const extraPath = getFlag(args, '--path');
+    const res = await fetch(`${baseUrl}/v1/ecto/models/scan`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({paths: extraPath ? [extraPath] : []}),
+    });
+    const data = (await res.json()) as {discoveredCount: number; discovered: Array<Record<string, unknown>>};
+    console.log(`Discovered ${data.discoveredCount} local / HF / Ollama model(s):`);
+    console.table(
+      data.discovered.map((m) => ({
+        id: m.id,
+        format: m.format,
+        source: m.source,
+        sizeGb: m.totalSizeGb,
+        path: m.localPath,
+      }))
+    );
+    return;
+  }
+
+  if (cmd === 'import') {
+    const targetPath = args[1];
+    if (!targetPath) {
+      console.error('Usage: ecto import <file_or_dir> [--name <alias>]');
+      process.exitCode = 1;
+      return;
+    }
+    const name = getFlag(args, '--name');
+    const res = await fetch(`${baseUrl}/v1/ecto/models/import`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({path: targetPath, name}),
+    });
+    const data = await res.json();
+    console.log(JSON.stringify(data, null, 2));
     return;
   }
 
@@ -41,9 +102,9 @@ Usage:
       data.models.map((m) => ({
         id: m.id,
         modality: m.modality,
+        format: m.format ?? 'preset',
+        source: m.source ?? 'builtin',
         sizeGb: m.totalSizeGb,
-        blocks: m.totalBlocks,
-        distilledSteps: m.distilledSteps,
         status: m.loaded ? 'LOADED' : 'DISK',
       }))
     );

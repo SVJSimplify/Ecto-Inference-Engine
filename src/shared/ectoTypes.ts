@@ -32,6 +32,10 @@ export interface EctoModelSpec {
   vaeSizeGb: number;
   loaded: boolean;
   lastUsedAt?: string;
+  format?: 'safetensors' | 'gguf' | 'onnx' | 'pytorch' | 'diffusers' | 'preset';
+  source?: string;
+  localPath?: string;
+  tensorCount?: number;
 }
 
 export interface EngineConfig {

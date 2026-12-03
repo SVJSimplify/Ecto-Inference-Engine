@@ -1,7 +1,12 @@
 use clap::{Parser, Subcommand};
+use ecto::engine::format_loader::{
+    inspect_model_path, register_model_record, scan_all_local_caches,
+};
 use ecto::engine::gpu_profile::{EctoRuntime, GpuTargetArg};
 use ecto::engine::memory_tier::TierBudget;
+use ecto::engine::model_puller::pull_model;
 use ecto::server;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
@@ -22,7 +27,27 @@ enum Commands {
         #[arg(long, default_value = "auto")]
         gpu: GpuTargetArg,
     },
-    /// Run image or video inference directly from the terminal
+    /// Download a model from Hugging Face Hub (owner/repo) or direct URL into ~/.ecto/models
+    Pull {
+        /// Hugging Face repo (e.g. black-forest-labs/FLUX.1-schnell) or direct .safetensors/.gguf/.onnx URL
+        source: String,
+        #[arg(long, env = "HF_TOKEN")]
+        token: Option<String>,
+        #[arg(long, default_value_t = false)]
+        all: bool,
+    },
+    /// Scan Hugging Face (~/.cache/huggingface), Ollama (~/.ollama/models), Kaggle, and custom folders
+    Scan {
+        #[arg(long)]
+        path: Vec<PathBuf>,
+    },
+    /// Import an existing local model file or directory (.safetensors, .gguf, .onnx, .pt, Ollama blob) without copying
+    Import {
+        path: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Run image or video inference on any built-in, pulled, HF, Ollama, or local model
     Run {
         model: String,
         #[arg(long, default_value = "Architectural glass pavilion at dusk")]
@@ -34,7 +59,7 @@ enum Commands {
         #[arg(long, default_value_t = 0.14)]
         cache_threshold: f32,
     },
-    /// List registered image and video models
+    /// List built-in profiles and all pulled / discovered local models
     List,
     /// Inspect VRAM, System RAM, and NVMe tier residency
     Ps,
@@ -63,11 +88,75 @@ async fn main() {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Serve { port, headless, gpu } => {
+        Commands::Serve {
+            port,
+            headless,
+            gpu,
+        } => {
             let runtime = Arc::new(
                 EctoRuntime::init(headless, gpu, TierBudget::new(16.0, 32.0, 5.5)).await,
             );
             server::serve_http(runtime, port).await;
+        }
+        Commands::Pull { source, token, all } => {
+            match pull_model(&source, token.as_deref(), all).await {
+                Ok(rec) => {
+                    let gb = (rec.total_size_bytes as f64) / 1_073_741_824.0;
+                    println!(
+                        "[ecto pull] Ready: id='{}' | format={} | size={:.2} GB | tensors={}",
+                        rec.id,
+                        rec.format.as_str(),
+                        gb,
+                        rec.tensor_count
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[ecto pull] Error: {}", err);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Scan { path } => {
+            let found = scan_all_local_caches(&path);
+            println!(
+                "Scanned Ecto, Hugging Face, Ollama, and Kaggle caches -> {} model(s) found:",
+                found.len()
+            );
+            for m in found {
+                let gb = (m.total_size_bytes as f64) / 1_073_741_824.0;
+                println!(
+                    "  {:<32} | {:<11} | {:<17} | {:>6.2} GB | {}",
+                    m.id,
+                    m.format.as_str(),
+                    m.source,
+                    gb,
+                    m.path
+                );
+            }
+        }
+        Commands::Import { path, name } => {
+            match inspect_model_path(&path, "imported-local", name.as_deref()) {
+                Some(rec) => {
+                    if let Err(e) = register_model_record(rec.clone()) {
+                        eprintln!("[ecto import] Failed to save registry: {}", e);
+                        std::process::exit(1);
+                    }
+                    println!(
+                        "[ecto import] Registered '{}' (format={}, tensors={}, path={})",
+                        rec.id,
+                        rec.format.as_str(),
+                        rec.tensor_count,
+                        rec.path
+                    );
+                }
+                None => {
+                    eprintln!(
+                        "[ecto import] Could not recognize model format at '{}'",
+                        path.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
         }
         Commands::Run {
             model,
