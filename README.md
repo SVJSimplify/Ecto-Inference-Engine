@@ -2,10 +2,16 @@
 
 **Ecto** is a standalone, speed-first AI inference engine written in **Rust (`wgpu` + `axum` + `clap`)** with a **WebGPU & TypeScript Workbench** for benchmarking kernel fusion, step distillation, temporal frame caching, and tiered VRAM/RAM/NVMe streaming across GPUs from **2016 (GTX 10-series, Tesla P100, AMD Polaris)** to modern **Kaggle/Colab T4, L4, RTX 4090, and Apple Silicon**.
 
-## Single-Command Install (Any Linux / macOS / Kaggle / Colab)
+## Single-Command Install
 
+**Terminal (Linux / macOS / WSL2):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main/install.sh | bash
+```
+
+**Kaggle / Google Colab Notebook Cell (must include `!` at the start):**
+```python
+!curl -fsSL https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main/install.sh | bash
 ```
 
 Or if Rust is already installed:
