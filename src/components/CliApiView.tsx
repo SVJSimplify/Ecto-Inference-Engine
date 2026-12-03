@@ -1,7 +1,10 @@
 import React, {useState} from 'react';
 import {Terminal, Send, Copy, Check, Download} from 'lucide-react';
 import {EctoInferChunk, EngineConfig} from '../shared/ectoTypes';
-import {downloadSingleInstaller} from '../engine/rustExporter';
+import {
+  downloadSingleInstaller,
+  generateOneLineInstallerCommand,
+} from '../engine/rustExporter';
 
 interface CliApiViewProps {
   config: EngineConfig;
@@ -189,13 +192,11 @@ npm run ecto -- run ${config.modelId} --steps ${config.steps} --frames ${config.
     "gpu_profile": "${config.gpuProfile}",
     "stream": true
   }'`,
-    colab: `# Option A: One-command install if your Ecto server URL is public:
-!curl -fsSL ${origin}/install.sh | bash
+    colab: `# Zero-download one-paste installer (works in Kaggle, Google Colab, Linux, macOS):
+${generateOneLineInstallerCommand({crateName: 'ecto', serverPort: 7432, config}, 'notebook')}
 
-# Option B: If using the downloaded single file (install-ecto.sh) uploaded to Kaggle:
-!bash /kaggle/working/install-ecto.sh
-!~/.local/bin/ecto bench --model ${config.modelId} --gpu auto --compare
-!nohup ~/.local/bin/ecto serve --port 7432 --headless > ecto.log 2>&1 &`,
+# Or if your Ecto server URL is public:
+# !curl -fsSL ${origin}/install.sh | bash`,
   };
 
   const copyActiveSnippet = async () => {

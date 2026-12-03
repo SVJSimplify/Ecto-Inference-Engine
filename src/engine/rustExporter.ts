@@ -610,6 +610,7 @@ echo "Installed ecto to $HOME/.local/bin/ecto"
     {path: 'Cargo.toml', language: 'toml', summary: 'Crate manifest with wgpu, axum, clap, memmap2, rayon, and wasm-bindgen', content: cargoToml},
     {path: 'src/main.rs', language: 'rust', summary: 'CLI entry point (serve, run, list, ps, load, bench)', content: mainRs},
     {path: 'src/server.rs', language: 'rust', summary: 'Axum HTTP + NDJSON streaming endpoints (/v1/ecto/*)', content: serverRs},
+    {path: 'src/engine/mod.rs', language: 'rust', summary: 'Engine module exports', content: 'pub mod frame_cache;\npub mod gpu_profile;\npub mod memory_tier;\n'},
     {path: 'src/engine/gpu_profile.rs', language: 'rust', summary: '2016-to-modern GPU capability probe, headless wgpu init, and CPU fallback', content: gpuProfileRs},
     {path: 'src/engine/memory_tier.rs', language: 'rust', summary: 'VRAM / RAM / NVMe mmap lookahead streamer and LRU cache', content: memoryTierRs},
     {path: 'src/engine/frame_cache.rs', language: 'rust', summary: 'Temporal video frame residual cache and step distillation scheduler', content: frameCacheRs},
@@ -690,6 +691,25 @@ echo "Ecto installed successfully at: $BIN_DIR/ecto"
 echo "Running quick GPU & benchmark check:"
 "$BIN_DIR/ecto" bench --model ${opts.config.modelId} --gpu auto --compare
 `;
+}
+
+export function toUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+export function generateOneLineInstallerCommand(
+  opts: RustExportOptions,
+  target: 'terminal' | 'notebook' = 'terminal'
+): string {
+  const script = generateSingleInstallerScript(opts);
+  const b64 = toUtf8Base64(script);
+  const cmd = `python3 -c 'import base64,subprocess;subprocess.run(["bash"],input=base64.b64decode("${b64}"),check=True)'`;
+  return target === 'notebook' ? `!${cmd}` : cmd;
 }
 
 export function downloadSingleInstaller(opts: RustExportOptions): void {

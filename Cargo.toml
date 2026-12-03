@@ -1,0 +1,32 @@
+[package]
+name = "ecto"
+version = "0.1.0"
+edition = "2021"
+description = "Ecto high-speed AI image & video inference engine (2016-to-modern GPUs via wgpu + tiered VRAM/RAM/NVMe streaming)"
+readme = "README.md"
+
+[[bin]]
+name = "ecto"
+path = "crates/ecto/src/main.rs"
+
+[lib]
+name = "ecto"
+crate-type = ["cdylib", "rlib"]
+path = "crates/ecto/src/lib.rs"
+
+[dependencies]
+axum = "0.7"
+bytemuck = { version = "1.18", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"] }
+memmap2 = "0.9"
+pollster = "0.4"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.40", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+wgpu = "23.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"

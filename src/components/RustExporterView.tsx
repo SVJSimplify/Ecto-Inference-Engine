@@ -4,6 +4,7 @@ import {EngineConfig, GPU_PROFILES} from '../shared/ectoTypes';
 import {
   downloadRustCrateZip,
   downloadSingleInstaller,
+  generateOneLineInstallerCommand,
   generateRustCrateFiles,
 } from '../engine/rustExporter';
 
@@ -16,6 +17,7 @@ export const RustExporterView: React.FC<RustExporterViewProps> = ({config}) => {
   const [serverPort, setServerPort] = useState(7432);
   const [selectedPath, setSelectedPath] = useState('src/engine/gpu_profile.rs');
   const [copiedFile, setCopiedFile] = useState(false);
+  const [copiedOneLine, setCopiedOneLine] = useState<'terminal' | 'notebook' | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
 
   const files = useMemo(
@@ -25,6 +27,16 @@ export const RustExporterView: React.FC<RustExporterViewProps> = ({config}) => {
         serverPort,
         config,
       }),
+    [crateName, serverPort, config]
+  );
+
+  const oneLineTerminal = useMemo(
+    () => generateOneLineInstallerCommand({crateName, serverPort, config}, 'terminal'),
+    [crateName, serverPort, config]
+  );
+
+  const oneLineNotebook = useMemo(
+    () => generateOneLineInstallerCommand({crateName, serverPort, config}, 'notebook'),
     [crateName, serverPort, config]
   );
 
@@ -105,6 +117,67 @@ export const RustExporterView: React.FC<RustExporterViewProps> = ({config}) => {
             <Download className="w-4 h-4" aria-hidden="true" />
             <span>{isDownloading ? 'Packaging ZIP...' : 'Download Crate (.zip)'}</span>
           </button>
+        </div>
+      </section>
+
+      {/* One-Line Zero-Download Installer */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Install on Any Machine With One Copy-Paste (No File Download Needed)
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Self-contained command that installs Rust, Vulkan, and Ecto directly from memory on Linux, macOS, Kaggle, or Google Colab
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                await navigator.clipboard.writeText(oneLineTerminal);
+                setCopiedOneLine('terminal');
+                window.setTimeout(() => setCopiedOneLine(null), 1800);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900 hover:bg-slate-50 whitespace-nowrap shrink-0"
+            >
+              {copiedOneLine === 'terminal' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                  <span>Copied Terminal Command</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Copy Terminal Command</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await navigator.clipboard.writeText(oneLineNotebook);
+                setCopiedOneLine('notebook');
+                window.setTimeout(() => setCopiedOneLine(null), 1800);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              {copiedOneLine === 'notebook' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                  <span>Copied Kaggle / Colab Cell</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Copy Kaggle / Colab Cell</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+        <div className="rounded-lg bg-slate-900 px-3.5 py-2.5 text-xs font-mono text-slate-200 truncate">
+          {oneLineTerminal}
         </div>
       </section>
 
