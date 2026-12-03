@@ -4,6 +4,7 @@ use crate::engine::format_loader::{
 use crate::engine::frame_cache::TemporalFrameCache;
 use crate::engine::memory_tier::TierBudget;
 use clap::ValueEnum;
+use rayon::prelude::*;
 use std::path::Path;
 use std::time::Instant;
 
@@ -245,9 +246,21 @@ impl EctoRuntime {
                 compare, model
             );
         } else {
+            let t0 = Instant::now();
+            let checksum: f32 = (0..65536usize)
+                .into_par_iter()
+                .map(|i| {
+                    let x = ((i % 256) as f32) * 0.015;
+                    let norm = x / (x * x + 1e-5).sqrt();
+                    0.5 * norm * (1.0 + (0.79788456 * (norm + 0.044715 * norm * norm * norm)).tanh())
+                })
+                .sum();
             println!(
-                "[ecto bench] Running CPU Rayon fallback benchmark for {}...",
-                model
+                "[ecto bench] CPU Rayon parallel fallback completed 65,536 fused ops in {:.2} ms (checksum={:.2}) for {} (compare={}).",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                checksum,
+                model,
+                compare
             );
         }
     }

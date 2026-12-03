@@ -31,7 +31,7 @@ enum Commands {
     Pull {
         /// Hugging Face repo (e.g. black-forest-labs/FLUX.1-schnell) or direct .safetensors/.gguf/.onnx URL
         source: String,
-        #[arg(long, env = "HF_TOKEN")]
+        #[arg(long)]
         token: Option<String>,
         #[arg(long, default_value_t = false)]
         all: bool,
@@ -99,7 +99,8 @@ async fn main() {
             server::serve_http(runtime, port).await;
         }
         Commands::Pull { source, token, all } => {
-            match pull_model(&source, token.as_deref(), all).await {
+            let resolved_token = token.or_else(|| std::env::var("HF_TOKEN").ok());
+            match pull_model(&source, resolved_token.as_deref(), all).await {
                 Ok(rec) => {
                     let gb = (rec.total_size_bytes as f64) / 1_073_741_824.0;
                     println!(

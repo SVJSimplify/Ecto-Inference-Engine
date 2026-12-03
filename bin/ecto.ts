@@ -57,11 +57,16 @@ Usage:
   }
 
   if (cmd === 'scan') {
-    const extraPath = getFlag(args, '--path');
+    const extraPaths: string[] = [];
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === '--path' && args[i + 1] && !args[i + 1].startsWith('--')) {
+        extraPaths.push(args[i + 1]);
+      }
+    }
     const res = await fetch(`${baseUrl}/v1/ecto/models/scan`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({paths: extraPath ? [extraPath] : []}),
+      body: JSON.stringify({paths: extraPaths}),
     });
     const data = (await res.json()) as {discoveredCount: number; discovered: Array<Record<string, unknown>>};
     console.log(`Discovered ${data.discoveredCount} local / HF / Ollama model(s):`);

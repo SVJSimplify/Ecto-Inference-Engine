@@ -38,10 +38,17 @@ pub async fn pull_model(
         .map_err(|e| format!("Failed to initialize HTTP client: {}", e))?;
 
     // Case 1: Direct URL to a single weight file (.safetensors, .gguf, .onnx, .pt, .bin)
-    if (cleaned.starts_with("http://") || cleaned.starts_with("https://"))
-        && !cleaned.contains("huggingface.co/")
-    {
-        let file_name = cleaned
+    // Includes Hugging Face direct file links (/resolve/ or /blob/)
+    let is_http = cleaned.starts_with("http://") || cleaned.starts_with("https://");
+    let is_hf_direct_file =
+        cleaned.contains("huggingface.co/") && (cleaned.contains("/resolve/") || cleaned.contains("/blob/"));
+    if is_http && (!cleaned.contains("huggingface.co/") || is_hf_direct_file) {
+        let direct_url = if is_hf_direct_file {
+            cleaned.replace("/blob/", "/resolve/")
+        } else {
+            cleaned.to_string()
+        };
+        let file_name = direct_url
             .split('/')
             .last()
             .filter(|s| !s.is_empty())
@@ -52,7 +59,7 @@ pub async fn pull_model(
         let model_dir = ecto_home_dir().join("models").join(sanitize_id(file_name));
         fs::create_dir_all(&model_dir).map_err(|e| e.to_string())?;
         let dest = model_dir.join(file_name);
-        download_file(&client, cleaned, &dest, hf_token).await?;
+        download_file(&client, &direct_url, &dest, hf_token).await?;
 
         let record = inspect_model_path(&dest, "ecto-pull-url", Some(file_name))
             .ok_or_else(|| format!("Downloaded file '{}' is not a recognized model format", file_name))?;

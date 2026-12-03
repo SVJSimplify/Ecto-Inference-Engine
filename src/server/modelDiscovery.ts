@@ -324,19 +324,25 @@ export async function pullModelFromSource(
     throw new Error('Model source cannot be empty.');
   }
 
-  // Direct URL (e.g. .gguf / .safetensors / .onnx)
-  if (
-    (cleaned.startsWith('http://') || cleaned.startsWith('https://')) &&
-    !cleaned.includes('huggingface.co/')
-  ) {
-    const fileName = cleaned.split('/').pop()?.split('?')[0] || 'model.gguf';
+  // Direct URL (e.g. .gguf / .safetensors / .onnx, including HF /resolve/ or /blob/ file links)
+  const isHttp = cleaned.startsWith('http://') || cleaned.startsWith('https://');
+  const isHfDirectFile =
+    cleaned.includes('huggingface.co/') &&
+    (cleaned.includes('/resolve/') || cleaned.includes('/blob/'));
+  if (isHttp && (!cleaned.includes('huggingface.co/') || isHfDirectFile)) {
+    const directUrl = isHfDirectFile ? cleaned.replace('/blob/', '/resolve/') : cleaned;
+    const fileName = directUrl.split('/').pop()?.split('?')[0] || 'model.gguf';
     const destDir = path.join(getEctoModelsDir(), sanitizeId(fileName));
     fs.mkdirSync(destDir, {recursive: true});
     const destFile = path.join(destDir, fileName);
 
-    const resp = await fetch(cleaned);
+    const headers: Record<string, string> = {'User-Agent': 'ecto-engine/0.1.0'};
+    const token = options.token || process.env.HF_TOKEN;
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const resp = await fetch(directUrl, {headers});
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status} fetching ${cleaned}`);
+      throw new Error(`HTTP ${resp.status} fetching ${directUrl}`);
     }
     const buf = Buffer.from(await resp.arrayBuffer());
     fs.writeFileSync(destFile, buf);

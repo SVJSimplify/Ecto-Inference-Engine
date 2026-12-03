@@ -38,17 +38,14 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 axum = "0.7"
-bytemuck = { version = "1.18", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 memmap2 = "0.9"
-pollster = "0.4"
 rayon = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.40", features = ["full"] }
-tracing = "0.1"
 tracing-subscriber = "0.3"
 wgpu = "23.0"
 
@@ -89,7 +86,7 @@ enum Commands {
     Pull {
         /// Hugging Face repo (e.g. black-forest-labs/FLUX.1-schnell) or direct .safetensors/.gguf/.onnx URL
         source: String,
-        #[arg(long, env = "HF_TOKEN")]
+        #[arg(long)]
         token: Option<String>,
         #[arg(long, default_value_t = false)]
         all: bool,
@@ -153,7 +150,8 @@ async fn main() {
             server::serve_http(runtime, port).await;
         }
         Commands::Pull { source, token, all } => {
-            match pull_model(&source, token.as_deref(), all).await {
+            let resolved_token = token.or_else(|| std::env::var("HF_TOKEN").ok());
+            match pull_model(&source, resolved_token.as_deref(), all).await {
                 Ok(rec) => {
                     let gb = (rec.total_size_bytes as f64) / 1_073_741_824.0;
                     println!(
@@ -753,7 +751,10 @@ pub fn scan_all_local_caches(extra_paths: &[PathBuf]) -> Vec<LocalModelRecord> {
             let dir = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
             if dir.is_dir() && name.starts_with("models--") {
-                let friendly = name.trim_start_matches("models--").replace("--", "/");
+                let friendly = name
+                    .strip_prefix("models--")
+                    .unwrap_or(&name)
+                    .replace("--", "/");
                 let snapshots = dir.join("snapshots");
                 if let Ok(snaps) = fs::read_dir(snapshots) {
                     if let Some(snap) = snaps.flatten().next() {
@@ -914,10 +915,16 @@ pub async fn pull_model(
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {}", e))?;
 
-    if (cleaned.starts_with("http://") || cleaned.starts_with("https://"))
-        && !cleaned.contains("huggingface.co/")
-    {
-        let file_name = cleaned
+    let is_http = cleaned.starts_with("http://") || cleaned.starts_with("https://");
+    let is_hf_direct_file =
+        cleaned.contains("huggingface.co/") && (cleaned.contains("/resolve/") || cleaned.contains("/blob/"));
+    if is_http && (!cleaned.contains("huggingface.co/") || is_hf_direct_file) {
+        let direct_url = if is_hf_direct_file {
+            cleaned.replace("/blob/", "/resolve/")
+        } else {
+            cleaned.to_string()
+        };
+        let file_name = direct_url
             .split('/')
             .last()
             .filter(|s| !s.is_empty())
@@ -928,7 +935,7 @@ pub async fn pull_model(
         let model_dir = ecto_home_dir().join("models").join(sanitize_id(file_name));
         fs::create_dir_all(&model_dir).map_err(|e| e.to_string())?;
         let dest = model_dir.join(file_name);
-        download_file(&client, cleaned, &dest, hf_token).await?;
+        download_file(&client, &direct_url, &dest, hf_token).await?;
 
         let record = inspect_model_path(&dest, "ecto-pull-url", Some(file_name))
             .ok_or_else(|| format!("Downloaded file '{}' is not a recognized model format", file_name))?;
@@ -1096,6 +1103,7 @@ async fn download_file(
 use crate::engine::frame_cache::TemporalFrameCache;
 use crate::engine::memory_tier::TierBudget;
 use clap::ValueEnum;
+use rayon::prelude::*;
 use std::path::Path;
 use std::time::Instant;
 
@@ -1299,7 +1307,22 @@ impl EctoRuntime {
         if let (Some(_dev), Some(_q)) = (&self.device, &self.queue) {
             println!("[ecto bench] Dispatching WGSL fused kernels (compare={}) for {}...", compare, model);
         } else {
-            println!("[ecto bench] Running CPU Rayon fallback benchmark for {}...", model);
+            let t0 = Instant::now();
+            let checksum: f32 = (0..65536usize)
+                .into_par_iter()
+                .map(|i| {
+                    let x = ((i % 256) as f32) * 0.015;
+                    let norm = x / (x * x + 1e-5).sqrt();
+                    0.5 * norm * (1.0 + (0.79788456 * (norm + 0.044715 * norm * norm * norm)).tanh())
+                })
+                .sum();
+            println!(
+                "[ecto bench] CPU Rayon parallel fallback completed 65,536 fused ops in {:.2} ms (checksum={:.2}) for {} (compare={}).",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                checksum,
+                model,
+                compare
+            );
         }
     }
 }

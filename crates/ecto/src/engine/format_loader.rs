@@ -117,8 +117,6 @@ pub fn inspect_model_path(path: &Path, source: &str, custom_name: Option<&str>) 
 
     // 1. GGUF magic ("GGUF") — covers .gguf AND Ollama sha256 blobs
     if n >= 4 && &head[0..4] == b"GGUF" {
-        let mut rest = [0u8; 20];
-        let _ = file.read_exact(&mut rest);
         let version = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
         let tensor_count = if n >= 16 {
             u64::from_le_bytes([
@@ -128,13 +126,14 @@ pub fn inspect_model_path(path: &Path, source: &str, custom_name: Option<&str>) 
             0
         };
         let label = custom_name.unwrap_or(&file_name).to_string();
+        let modality = infer_modality(&format!("{} {}", label, path.display()), "gguf");
         return Some(LocalModelRecord {
             id: sanitize_id(&label),
             name: label,
             path: path.to_string_lossy().to_string(),
             format: ModelFormat::Gguf,
             source: source.to_string(),
-            modality: infer_modality(&file_name, "gguf"),
+            modality,
             total_size_bytes: size,
             tensor_count,
             dtypes: vec![format!("GGUF-v{}", version)],
@@ -165,13 +164,14 @@ pub fn inspect_model_path(path: &Path, source: &str, custom_name: Option<&str>) 
                             }
                         }
                         let label = custom_name.unwrap_or(&file_name).to_string();
+                        let modality = infer_modality(&format!("{} {}", label, path.display()), "safetensors");
                         return Some(LocalModelRecord {
                             id: sanitize_id(&label),
                             name: label,
                             path: path.to_string_lossy().to_string(),
                             format: ModelFormat::Safetensors,
                             source: source.to_string(),
-                            modality: infer_modality(&file_name, "safetensors"),
+                            modality,
                             total_size_bytes: size,
                             tensor_count,
                             dtypes: dtypes.into_iter().collect(),
@@ -349,7 +349,10 @@ pub fn scan_all_local_caches(extra_paths: &[PathBuf]) -> Vec<LocalModelRecord> {
             let dir = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
             if dir.is_dir() && name.starts_with("models--") {
-                let friendly = name.trim_start_matches("models--").replace("--", "/");
+                let friendly = name
+                    .strip_prefix("models--")
+                    .unwrap_or(&name)
+                    .replace("--", "/");
                 let snapshots = dir.join("snapshots");
                 if let Ok(snaps) = fs::read_dir(snapshots) {
                     if let Some(snap) = snaps.flatten().next() {
