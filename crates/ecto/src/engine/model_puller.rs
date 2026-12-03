@@ -115,23 +115,46 @@ pub async fn pull_model(
         .iter()
         .filter(|s| {
             let f = s.filename.to_lowercase();
+            if f.starts_with('.') {
+                return false;
+            }
             let is_weight = f.ends_with(".safetensors")
                 || f.ends_with(".gguf")
                 || f.ends_with(".onnx")
                 || (include_all && (f.ends_with(".bin") || f.ends_with(".pt") || f.ends_with(".ckpt")));
-            let is_cfg = f == "model_index.json" || f == "config.json" || f.ends_with("/config.json");
-            is_weight || is_cfg
+            let is_cfg_or_tok = f.ends_with(".json")
+                || f.ends_with(".txt")
+                || f.ends_with(".model")
+                || f.ends_with(".tiktoken");
+            is_weight || is_cfg_or_tok
         })
         .collect();
 
-    if targets.is_empty() {
-        // Fallback to any .bin / .pt if no .safetensors/.gguf/.onnx existed
+    let has_any_weight = targets.iter().any(|s| {
+        let f = s.filename.to_lowercase();
+        f.ends_with(".safetensors")
+            || f.ends_with(".gguf")
+            || f.ends_with(".onnx")
+            || f.ends_with(".bin")
+            || f.ends_with(".pt")
+            || f.ends_with(".ckpt")
+    });
+
+    if !has_any_weight {
+        // Fallback to .bin / .pt / .ckpt + configs when a repo has no .safetensors/.gguf/.onnx
         targets = info
             .siblings
             .iter()
             .filter(|s| {
                 let f = s.filename.to_lowercase();
-                f.ends_with(".bin") || f.ends_with(".pt") || f.ends_with(".ckpt") || f.ends_with(".json")
+                !f.starts_with('.')
+                    && (f.ends_with(".bin")
+                        || f.ends_with(".pt")
+                        || f.ends_with(".ckpt")
+                        || f.ends_with(".json")
+                        || f.ends_with(".txt")
+                        || f.ends_with(".model")
+                        || f.ends_with(".tiktoken"))
             })
             .collect();
     }

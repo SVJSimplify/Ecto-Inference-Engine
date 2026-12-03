@@ -3,6 +3,7 @@ use crate::engine::format_loader::{
 };
 use crate::engine::frame_cache::TemporalFrameCache;
 use crate::engine::memory_tier::TierBudget;
+use crate::engine::video_engine::{execute_real_video_pipeline, VideoRunOptions};
 use clap::ValueEnum;
 use rayon::prelude::*;
 use std::path::Path;
@@ -14,6 +15,17 @@ pub enum GpuTargetArg {
     Pascal2016,
     TuringT4,
     ModernAda,
+}
+
+impl GpuTargetArg {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GpuTargetArg::Auto => "auto",
+            GpuTargetArg::Pascal2016 => "pascal-2016",
+            GpuTargetArg::TuringT4 => "turing-t4",
+            GpuTargetArg::ModernAda => "modern-ada",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,11 +65,12 @@ impl EctoRuntime {
             let info = ad.get_info();
             let limits = ad.limits();
             let supports_f16 = ad.features().contains(wgpu::Features::SHADER_F16);
+            let is_hardware_gpu = info.device_type != wgpu::DeviceType::Cpu;
             let profile = match target {
                 GpuTargetArg::Pascal2016 => ShaderProfile::Legacy16KbFp32,
                 GpuTargetArg::TuringT4 | GpuTargetArg::ModernAda => ShaderProfile::Modern32KbFp16,
                 GpuTargetArg::Auto => {
-                    if supports_f16 && limits.max_compute_workgroup_storage_size >= 32768 {
+                    if is_hardware_gpu && supports_f16 && limits.max_compute_workgroup_storage_size >= 32768 {
                         ShaderProfile::Modern32KbFp16
                     } else {
                         ShaderProfile::Legacy16KbFp32
@@ -69,10 +82,11 @@ impl EctoRuntime {
                 .request_device(&wgpu::DeviceDescriptor::default(), None)
                 .await;
             if let Ok((device, queue)) = req {
+                let suffix = if is_hardware_gpu { "" } else { " — CPU Software Vulkan (enable Kaggle GPU / nvidia_icd.json)" };
                 return Self {
-                    adapter_label: format!("{} ({:?})", info.name, info.backend),
+                    adapter_label: format!("{} ({:?}, {:?}){}", info.name, info.backend, info.device_type, suffix),
                     profile,
-                    has_gpu: true,
+                    has_gpu: is_hardware_gpu,
                     budget,
                     device: Some(device),
                     queue: Some(queue),
@@ -142,17 +156,27 @@ impl EctoRuntime {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_cli_inference(
         &self,
         model: &str,
         prompt: &str,
         steps: u32,
         frames: u32,
+        fps: u32,
+        width: u32,
+        height: u32,
+        seed: u64,
         threshold: f32,
+        gpu_target: GpuTargetArg,
+        output: &Path,
+        compare: bool,
+        plan_only: bool,
     ) {
         println!("[ecto] Adapter : {}", self.adapter_label);
         println!("[ecto] Shader  : {}", self.shader_profile_name());
-        if let Some(rec) = Self::resolve_model_record(model) {
+        let resolved = Self::resolve_model_record(model);
+        if let Some(ref rec) = resolved {
             let gb = (rec.total_size_bytes as f64) / 1_073_741_824.0;
             println!(
                 "[ecto] Resolved Local Model: {} ({}, {:.2} GB, source={}, tensors={})",
@@ -166,16 +190,60 @@ impl EctoRuntime {
             if Path::new(&rec.path).is_file() {
                 if let Ok(mmap) = TierBudget::mmap_cold_shard(&rec.path) {
                     println!(
-                        "[ecto] Mapped  : {:.2} MB via zero-copy mmap",
+                        "[ecto] Pre-warm: {:.2} MB mapped zero-copy via mmap",
                         mmap.len() as f64 / 1_048_576.0
                     );
                 }
             }
         }
         println!(
-            "[ecto] Model   : {} | prompt='{}' | steps={} | frames={}",
-            model, prompt, steps, frames
+            "[ecto] Run     : {} | prompt='{}' | steps={} | frames={} | fps={} | out={}",
+            model,
+            prompt,
+            steps,
+            frames,
+            fps,
+            output.display()
         );
+
+        let is_builtin_preset = model.starts_with("ecto-") && resolved.is_none();
+        if !plan_only && !is_builtin_preset {
+            let opts = VideoRunOptions {
+                model_ref: model,
+                resolved_record: resolved.as_ref(),
+                prompt,
+                steps,
+                frames,
+                fps,
+                width,
+                height,
+                seed,
+                cache_threshold: threshold,
+                gpu_target: gpu_target.as_str(),
+                output,
+                compare,
+            };
+            match execute_real_video_pipeline(&opts) {
+                Ok(()) => return,
+                Err(err) => {
+                    eprintln!("[ecto] Video runtime error: {}", err);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if is_builtin_preset && !plan_only {
+            println!(
+                "[ecto] Note: '{}' is an architecture sizing preset (no weight files on disk).",
+                model
+            );
+            println!(
+                "[ecto] To generate a real MP4 video, pull or pass a real model repo, e.g.:\n  ecto run ali-vilab/text-to-video-ms-1.7b --prompt \"{}\" --frames 16 --compare --output {}",
+                prompt,
+                output.display()
+            );
+        }
+
         let mut cache = TemporalFrameCache::new(threshold);
         let t0 = Instant::now();
         for s in 1..=steps {
@@ -190,7 +258,7 @@ impl EctoRuntime {
             );
         }
         println!(
-            "[ecto] Finished in {:.2} ms (GPU active: {})",
+            "[ecto] Schedule probe finished in {:.2} ms (GPU active: {})",
             t0.elapsed().as_secs_f64() * 1000.0,
             self.has_gpu
         );

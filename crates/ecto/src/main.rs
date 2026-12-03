@@ -47,17 +47,33 @@ enum Commands {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Run image or video inference on any built-in, pulled, HF, Ollama, or local model
+    /// Generate video (.mp4/.gif) or image (.png) on any pulled, HF, Ollama, or local model
     Run {
         model: String,
-        #[arg(long, default_value = "Architectural glass pavilion at dusk")]
+        #[arg(long, default_value = "A wooden sailboat crossing calm fjord waters at dawn, cinematic")]
         prompt: String,
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, default_value_t = 16)]
         steps: u32,
-        #[arg(long, default_value_t = 24)]
+        #[arg(long, default_value_t = 16)]
         frames: u32,
+        #[arg(long, default_value_t = 8)]
+        fps: u32,
+        #[arg(long, default_value_t = 0)]
+        width: u32,
+        #[arg(long, default_value_t = 0)]
+        height: u32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
         #[arg(long, default_value_t = 0.14)]
         cache_threshold: f32,
+        #[arg(long, default_value = "auto")]
+        gpu: GpuTargetArg,
+        #[arg(long, default_value = "ecto_output.mp4")]
+        output: PathBuf,
+        #[arg(long, default_value_t = false)]
+        compare: bool,
+        #[arg(long, default_value_t = false)]
+        plan_only: bool,
     },
     /// List built-in profiles and all pulled / discovered local models
     List,
@@ -164,12 +180,33 @@ async fn main() {
             prompt,
             steps,
             frames,
+            fps,
+            width,
+            height,
+            seed,
             cache_threshold,
+            gpu,
+            output,
+            compare,
+            plan_only,
         } => {
-            let runtime =
-                EctoRuntime::init(true, GpuTargetArg::Auto, TierBudget::default()).await;
+            let runtime = EctoRuntime::init(true, gpu, TierBudget::default()).await;
             runtime
-                .run_cli_inference(&model, &prompt, steps, frames, cache_threshold)
+                .run_cli_inference(
+                    &model,
+                    &prompt,
+                    steps,
+                    frames,
+                    fps,
+                    width,
+                    height,
+                    seed,
+                    cache_threshold,
+                    gpu,
+                    &output,
+                    compare,
+                    plan_only,
+                )
                 .await;
         }
         Commands::List => {

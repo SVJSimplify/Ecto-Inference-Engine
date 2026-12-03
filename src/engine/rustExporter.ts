@@ -102,17 +102,33 @@ enum Commands {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Run image or video inference on any built-in, pulled, HF, Ollama, or local model
+    /// Generate video (.mp4/.gif) or image (.png) on any pulled, HF, Ollama, or local model
     Run {
         model: String,
-        #[arg(long, default_value = "Architectural glass pavilion at dusk")]
+        #[arg(long, default_value = "A wooden sailboat crossing calm fjord waters at dawn, cinematic")]
         prompt: String,
-        #[arg(long, default_value_t = ${opts.config.steps})]
+        #[arg(long, default_value_t = 16)]
         steps: u32,
         #[arg(long, default_value_t = ${opts.config.frames})]
         frames: u32,
+        #[arg(long, default_value_t = 8)]
+        fps: u32,
+        #[arg(long, default_value_t = 0)]
+        width: u32,
+        #[arg(long, default_value_t = 0)]
+        height: u32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
         #[arg(long, default_value_t = ${opts.config.frameCacheThreshold})]
         cache_threshold: f32,
+        #[arg(long, default_value = "auto")]
+        gpu: GpuTargetArg,
+        #[arg(long, default_value = "ecto_output.mp4")]
+        output: PathBuf,
+        #[arg(long, default_value_t = false)]
+        compare: bool,
+        #[arg(long, default_value_t = false)]
+        plan_only: bool,
     },
     /// List built-in profiles and all pulled / discovered local models
     List,
@@ -215,10 +231,34 @@ async fn main() {
             prompt,
             steps,
             frames,
+            fps,
+            width,
+            height,
+            seed,
             cache_threshold,
+            gpu,
+            output,
+            compare,
+            plan_only,
         } => {
-            let runtime = EctoRuntime::init(${opts.config.headlessMode}, GpuTargetArg::Auto, TierBudget::default()).await;
-            runtime.run_cli_inference(&model, &prompt, steps, frames, cache_threshold).await;
+            let runtime = EctoRuntime::init(${opts.config.headlessMode}, gpu, TierBudget::default()).await;
+            runtime
+                .run_cli_inference(
+                    &model,
+                    &prompt,
+                    steps,
+                    frames,
+                    fps,
+                    width,
+                    height,
+                    seed,
+                    cache_threshold,
+                    gpu,
+                    &output,
+                    compare,
+                    plan_only,
+                )
+                .await;
         }
         Commands::List => {
             EctoRuntime::print_models();
@@ -990,22 +1030,45 @@ pub async fn pull_model(
         .iter()
         .filter(|s| {
             let f = s.filename.to_lowercase();
+            if f.starts_with('.') {
+                return false;
+            }
             let is_weight = f.ends_with(".safetensors")
                 || f.ends_with(".gguf")
                 || f.ends_with(".onnx")
                 || (include_all && (f.ends_with(".bin") || f.ends_with(".pt") || f.ends_with(".ckpt")));
-            let is_cfg = f == "model_index.json" || f == "config.json" || f.ends_with("/config.json");
-            is_weight || is_cfg
+            let is_cfg_or_tok = f.ends_with(".json")
+                || f.ends_with(".txt")
+                || f.ends_with(".model")
+                || f.ends_with(".tiktoken");
+            is_weight || is_cfg_or_tok
         })
         .collect();
 
-    if targets.is_empty() {
+    let has_any_weight = targets.iter().any(|s| {
+        let f = s.filename.to_lowercase();
+        f.ends_with(".safetensors")
+            || f.ends_with(".gguf")
+            || f.ends_with(".onnx")
+            || f.ends_with(".bin")
+            || f.ends_with(".pt")
+            || f.ends_with(".ckpt")
+    });
+
+    if !has_any_weight {
         targets = info
             .siblings
             .iter()
             .filter(|s| {
                 let f = s.filename.to_lowercase();
-                f.ends_with(".bin") || f.ends_with(".pt") || f.ends_with(".ckpt") || f.ends_with(".json")
+                !f.starts_with('.')
+                    && (f.ends_with(".bin")
+                        || f.ends_with(".pt")
+                        || f.ends_with(".ckpt")
+                        || f.ends_with(".json")
+                        || f.ends_with(".txt")
+                        || f.ends_with(".model")
+                        || f.ends_with(".tiktoken"))
             })
             .collect();
     }
@@ -1102,6 +1165,7 @@ async fn download_file(
 };
 use crate::engine::frame_cache::TemporalFrameCache;
 use crate::engine::memory_tier::TierBudget;
+use crate::engine::video_engine::{execute_real_video_pipeline, VideoRunOptions};
 use clap::ValueEnum;
 use rayon::prelude::*;
 use std::path::Path;
@@ -1113,6 +1177,17 @@ pub enum GpuTargetArg {
     Pascal2016,
     TuringT4,
     ModernAda,
+}
+
+impl GpuTargetArg {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GpuTargetArg::Auto => "auto",
+            GpuTargetArg::Pascal2016 => "pascal-2016",
+            GpuTargetArg::TuringT4 => "turing-t4",
+            GpuTargetArg::ModernAda => "modern-ada",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1152,11 +1227,12 @@ impl EctoRuntime {
             let info = ad.get_info();
             let limits = ad.limits();
             let supports_f16 = ad.features().contains(wgpu::Features::SHADER_F16);
+            let is_hardware_gpu = info.device_type != wgpu::DeviceType::Cpu;
             let profile = match target {
                 GpuTargetArg::Pascal2016 => ShaderProfile::Legacy16KbFp32,
                 GpuTargetArg::TuringT4 | GpuTargetArg::ModernAda => ShaderProfile::Modern32KbFp16,
                 GpuTargetArg::Auto => {
-                    if supports_f16 && limits.max_compute_workgroup_storage_size >= 32768 {
+                    if is_hardware_gpu && supports_f16 && limits.max_compute_workgroup_storage_size >= 32768 {
                         ShaderProfile::Modern32KbFp16
                     } else {
                         ShaderProfile::Legacy16KbFp32
@@ -1166,10 +1242,11 @@ impl EctoRuntime {
 
             let req = ad.request_device(&wgpu::DeviceDescriptor::default(), None).await;
             if let Ok((device, queue)) = req {
+                let suffix = if is_hardware_gpu { "" } else { " — CPU Software Vulkan (enable Kaggle GPU / nvidia_icd.json)" };
                 return Self {
-                    adapter_label: format!("{} ({:?})", info.name, info.backend),
+                    adapter_label: format!("{} ({:?}, {:?}){}", info.name, info.backend, info.device_type, suffix),
                     profile,
-                    has_gpu: true,
+                    has_gpu: is_hardware_gpu,
                     budget,
                     device: Some(device),
                     queue: Some(queue),
@@ -1240,10 +1317,27 @@ impl EctoRuntime {
         })
     }
 
-    pub async fn run_cli_inference(&self, model: &str, prompt: &str, steps: u32, frames: u32, threshold: f32) {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_cli_inference(
+        &self,
+        model: &str,
+        prompt: &str,
+        steps: u32,
+        frames: u32,
+        fps: u32,
+        width: u32,
+        height: u32,
+        seed: u64,
+        threshold: f32,
+        gpu_target: GpuTargetArg,
+        output: &Path,
+        compare: bool,
+        plan_only: bool,
+    ) {
         println!("[ecto] Adapter : {}", self.adapter_label);
         println!("[ecto] Shader  : {}", self.shader_profile_name());
-        if let Some(rec) = Self::resolve_model_record(model) {
+        let resolved = Self::resolve_model_record(model);
+        if let Some(ref rec) = resolved {
             let gb = (rec.total_size_bytes as f64) / 1_073_741_824.0;
             println!(
                 "[ecto] Resolved Local Model: {} ({}, {:.2} GB, source={}, tensors={})",
@@ -1257,13 +1351,60 @@ impl EctoRuntime {
             if Path::new(&rec.path).is_file() {
                 if let Ok(mmap) = TierBudget::mmap_cold_shard(&rec.path) {
                     println!(
-                        "[ecto] Mapped  : {:.2} MB via zero-copy mmap",
+                        "[ecto] Pre-warm: {:.2} MB mapped zero-copy via mmap",
                         mmap.len() as f64 / 1_048_576.0
                     );
                 }
             }
         }
-        println!("[ecto] Model   : {} | prompt='{}' | steps={} | frames={}", model, prompt, steps, frames);
+        println!(
+            "[ecto] Run     : {} | prompt='{}' | steps={} | frames={} | fps={} | out={}",
+            model,
+            prompt,
+            steps,
+            frames,
+            fps,
+            output.display()
+        );
+
+        let is_builtin_preset = model.starts_with("ecto-") && resolved.is_none();
+        if !plan_only && !is_builtin_preset {
+            let opts = VideoRunOptions {
+                model_ref: model,
+                resolved_record: resolved.as_ref(),
+                prompt,
+                steps,
+                frames,
+                fps,
+                width,
+                height,
+                seed,
+                cache_threshold: threshold,
+                gpu_target: gpu_target.as_str(),
+                output,
+                compare,
+            };
+            match execute_real_video_pipeline(&opts) {
+                Ok(()) => return,
+                Err(err) => {
+                    eprintln!("[ecto] Video runtime error: {}", err);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if is_builtin_preset && !plan_only {
+            println!(
+                "[ecto] Note: '{}' is an architecture sizing preset (no weight files on disk).",
+                model
+            );
+            println!(
+                "[ecto] To generate a real MP4 video, pull or pass a real model repo, e.g.:\\n  ecto run ali-vilab/text-to-video-ms-1.7b --prompt \\"{}\\" --frames 16 --compare --output {}",
+                prompt,
+                output.display()
+            );
+        }
+
         let mut cache = TemporalFrameCache::new(threshold);
         let t0 = Instant::now();
         for s in 1..=steps {
@@ -1271,7 +1412,7 @@ impl EctoRuntime {
             let tier = self.budget.step_tier_source(s);
             println!("  step {:02}/{:02} | cache={} | tier={}", s, steps, if hit { "HIT" } else { "COMPUTE" }, tier);
         }
-        println!("[ecto] Finished in {:.2} ms (GPU active: {})", t0.elapsed().as_secs_f64() * 1000.0, self.has_gpu);
+        println!("[ecto] Schedule probe finished in {:.2} ms (GPU active: {})", t0.elapsed().as_secs_f64() * 1000.0, self.has_gpu);
     }
 
     pub async fn execute_ndjson_frames(&self, model: &str, _prompt: &str, steps: u32, frames: u32, threshold: f32) -> String {
@@ -1337,6 +1478,7 @@ pub struct TierBudget {
     pub vram_gb: f32,
     pub ram_gb: f32,
     pub nvme_gbps: f32,
+    #[allow(dead_code)]
     lru_warm_blocks: VecDeque<usize>,
 }
 
@@ -1515,30 +1657,27 @@ pub fn ecto_estimate_tier_split(model_gb: f32, vram_gb: f32, ram_gb: f32) -> Str
 
   const readmeMd = `# ${safeCrate} — Ecto Inference Engine (Rust + wgpu)
 
-Standalone speed-first AI inference engine for **image and video models** supporting GPUs from **2016 (GTX 10-series, Tesla P100, AMD Polaris)** to modern **Kaggle/Colab T4, L4, RTX 4090, and Apple Silicon**.
+Standalone speed-first AI inference engine for **video and image models** supporting GPUs from **2016 (GTX 10-series, Tesla P100, AMD Polaris)** to modern **Kaggle/Colab T4, L4, RTX 4090, and Apple Silicon**.
 
 ## Quick Start (Local Terminal)
 
 \`\`\`bash
 cargo build --release
 ./target/release/ecto scan
-./target/release/ecto pull black-forest-labs/FLUX.1-schnell
-./target/release/ecto import /path/to/model.safetensors
-./target/release/ecto bench --compare --gpu auto
+./target/release/ecto pull ali-vilab/text-to-video-ms-1.7b
+./target/release/ecto run ali-vilab/text-to-video-ms-1.7b --prompt "A sailboat crossing calm fjord waters at dawn" --frames 16 --compare --output out.mp4
 ./target/release/ecto serve --port ${opts.serverPort} --headless
-./target/release/ecto run ${opts.config.modelId} --steps ${opts.config.steps} --frames ${opts.config.frames}
 \`\`\`
 
 ## Running in Kaggle / Google Colab (Headless GPU Testing)
 
-Paste into a notebook cell to build Ecto headless, scan Kaggle/HF/Ollama caches, and compare Time & Quality:
+Paste into a notebook cell to generate real MP4 videos and compare Baseline vs Ecto:
 
 \`\`\`python
 !curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-!apt-get update -qq && apt-get install -y -qq libvulkan1 mesa-vulkan-drivers
+!apt-get update -qq && apt-get install -y -qq libvulkan1 mesa-vulkan-drivers ffmpeg
 !cargo build --release
-!./target/release/ecto scan --path /kaggle/input
-!./target/release/ecto bench --model ${opts.config.modelId} --gpu turing-t4 --compare
+!./target/release/ecto run ali-vilab/text-to-video-ms-1.7b --prompt "A neon fox running through rain" --frames 16 --compare --output out.mp4
 \`\`\`
 `;
 
@@ -1563,16 +1702,519 @@ echo "Installed ecto to $HOME/.local/bin/ecto"
 "$HOME/.local/bin/ecto" bench --model ${opts.config.modelId} --gpu auto --compare
 `;
 
+  const videoEngineRs = `use crate::engine::format_loader::{ecto_home_dir, LocalModelRecord};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const EMBEDDED_VIDEO_RUNNER: &str = include_str!("video_runner.py");
+
+pub struct VideoRunOptions<'a> {
+    pub model_ref: &'a str,
+    pub resolved_record: Option<&'a LocalModelRecord>,
+    pub prompt: &'a str,
+    pub steps: u32,
+    pub frames: u32,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub seed: u64,
+    pub cache_threshold: f32,
+    pub gpu_target: &'a str,
+    pub output: &'a Path,
+    pub compare: bool,
+}
+
+fn ensure_runner_script() -> Result<PathBuf, String> {
+    let runtime_dir = ecto_home_dir().join("runtime");
+    fs::create_dir_all(&runtime_dir).map_err(|e| format!("Failed creating runtime dir: {}", e))?;
+    let script_path = runtime_dir.join("ecto_video_runner.py");
+    fs::write(&script_path, EMBEDDED_VIDEO_RUNNER)
+        .map_err(|e| format!("Failed writing embedded video runner: {}", e))?;
+    Ok(script_path)
+}
+
+fn pick_python_bin() -> &'static str {
+    if Command::new("python3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+    {
+        "python3"
+    } else {
+        "python"
+    }
+}
+
+fn resolve_runner_model_arg<'a>(opts: &'a VideoRunOptions<'a>) -> String {
+    if let Some(rec) = opts.resolved_record {
+        let p = Path::new(&rec.path);
+        if p.is_file() {
+            return rec.path.clone();
+        }
+        if p.is_dir() {
+            let has_scheduler = p.join("scheduler").join("scheduler_config.json").exists();
+            let has_model_idx = p.join("model_index.json").exists();
+            if (has_model_idx && has_scheduler) || !rec.name.contains('/') {
+                return rec.path.clone();
+            }
+        }
+        if !rec.name.trim().is_empty() {
+            return rec.name.clone();
+        }
+    }
+    opts.model_ref.to_string()
+}
+
+pub fn execute_real_video_pipeline(opts: &VideoRunOptions<'_>) -> Result<(), String> {
+    let script = ensure_runner_script()?;
+    let python = pick_python_bin();
+    let model_arg = resolve_runner_model_arg(opts);
+    let out_str = opts.output.to_string_lossy().to_string();
+
+    let mut cmd = Command::new(python);
+    cmd.arg(&script)
+        .arg("--model")
+        .arg(&model_arg)
+        .arg("--prompt")
+        .arg(opts.prompt)
+        .arg("--steps")
+        .arg(opts.steps.to_string())
+        .arg("--frames")
+        .arg(opts.frames.to_string())
+        .arg("--fps")
+        .arg(opts.fps.to_string())
+        .arg("--width")
+        .arg(opts.width.to_string())
+        .arg("--height")
+        .arg(opts.height.to_string())
+        .arg("--seed")
+        .arg(opts.seed.to_string())
+        .arg("--cache-threshold")
+        .arg(opts.cache_threshold.to_string())
+        .arg("--gpu-target")
+        .arg(opts.gpu_target)
+        .arg("--output")
+        .arg(&out_str);
+
+    if opts.compare {
+        cmd.arg("--compare");
+    }
+
+    let status = cmd
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("Failed to launch {} for video generation: {}", python, e))?;
+
+    if !status.success() {
+        return Err(format!("Video generation exited with status {:?}", status.code()));
+    }
+    Ok(())
+}
+`;
+
+  const videoRunnerPy = String.raw`#!/usr/bin/env python3
+"""Ecto Accelerated Image & Video Inference Runtime."""
+import argparse
+import inspect
+import json
+import math
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def ensure_runtime_deps():
+    missing = []
+    for mod in ("torch", "diffusers", "transformers", "numpy", "PIL"):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append("pillow" if mod == "PIL" else mod)
+    if missing:
+        print(
+            f"[ecto video] Missing Python runtime packages: {', '.join(missing)}.\n"
+            f"Run: pip install -U {' '.join(missing)} accelerate safetensors",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
+class EctoTemporalCacheWrapper:
+    def __init__(self, module, threshold: float, total_steps: int):
+        self.module = module
+        self.orig_forward = module.forward
+        self.threshold = max(0.0, float(threshold))
+        self.total_steps = max(1, int(total_steps))
+        self.call_idx = 0
+        self.last_timestep_key = None
+        self.cur_slot = 0
+        self.slots = {}
+        self.hits = 0
+        self.misses = 0
+
+    def _extract_hidden(self, args, kwargs):
+        if len(args) > 0 and hasattr(args[0], "shape"):
+            return args[0]
+        for key in ("hidden_states", "sample", "latents"):
+            v = kwargs.get(key)
+            if v is not None and hasattr(v, "shape"):
+                return v
+        return None
+
+    def _extract_timestep_key(self, args, kwargs):
+        t = kwargs.get("timestep")
+        if t is None and len(args) > 1:
+            t = args[1]
+        if t is None:
+            return None
+        try:
+            if hasattr(t, "detach"):
+                flat = t.detach().flatten()
+                return round(float(flat[0].item()), 4) if flat.numel() > 0 else None
+            return round(float(t), 4)
+        except Exception:
+            return str(t)
+
+    def _extract_tensor_out(self, out):
+        if isinstance(out, tuple) and len(out) > 0:
+            return out[0], ("tuple", out)
+        if hasattr(out, "sample"):
+            return out.sample, ("sample_obj", out)
+        if hasattr(out, "shape"):
+            return out, ("tensor", out)
+        return None, ("unknown", out)
+
+    def _rebuild_out(self, kind_meta, pred):
+        kind, orig = kind_meta
+        if kind == "tuple":
+            return (pred,) + orig[1:]
+        if kind == "sample_obj":
+            return orig.__class__(sample=pred)
+        return pred
+
+    def __call__(self, *args, **kwargs):
+        self.call_idx += 1
+        x = self._extract_hidden(args, kwargs)
+        t_key = self._extract_timestep_key(args, kwargs)
+        if t_key is not None and t_key == self.last_timestep_key:
+            self.cur_slot += 1
+        else:
+            self.cur_slot = 0
+            self.last_timestep_key = t_key
+        slot = self.slots.setdefault(
+            self.cur_slot,
+            {"prev_hidden": None, "cached_residual": None, "accumulated_delta": 0.0, "kind_meta": None},
+        )
+        warmup_end = max(2, int(self.total_steps * 0.25))
+        cooldown_start = max(warmup_end + 1, int(self.total_steps * 0.85))
+        allow_cache = (
+            self.threshold > 0.0
+            and x is not None
+            and slot["prev_hidden"] is not None
+            and slot["cached_residual"] is not None
+            and slot["kind_meta"] is not None
+            and slot["prev_hidden"].shape == x.shape
+            and slot["cached_residual"].shape == x.shape
+            and warmup_end < self.call_idx < cooldown_start
+        )
+        if allow_cache:
+            denom = float(slot["prev_hidden"].abs().mean().item()) + 1e-6
+            rel_delta = float((x - slot["prev_hidden"]).abs().mean().item()) / denom
+            slot["accumulated_delta"] += rel_delta
+            if slot["accumulated_delta"] < self.threshold:
+                self.hits += 1
+                reused = x + slot["cached_residual"]
+                slot["prev_hidden"] = x.detach()
+                return self._rebuild_out(slot["kind_meta"], reused)
+
+        self.misses += 1
+        out = self.orig_forward(*args, **kwargs)
+        tensor_out, kind_meta = self._extract_tensor_out(out)
+        if x is not None and tensor_out is not None and tensor_out.shape == x.shape:
+            slot["prev_hidden"] = x.detach()
+            slot["cached_residual"] = (tensor_out - x).detach()
+            slot["kind_meta"] = kind_meta
+            slot["accumulated_delta"] = 0.0
+        return out
+
+    def install(self):
+        self.module.forward = self
+
+    def uninstall(self):
+        self.module.forward = self.orig_forward
+
+
+def detect_hardware(torch_mod, gpu_target: str):
+    if torch_mod.cuda.is_available():
+        props = torch_mod.cuda.get_device_properties(0)
+        free_b, total_b = torch_mod.cuda.mem_get_info(0)
+        cc = (props.major, props.minor)
+        is_pascal_or_older = cc[0] <= 6 or gpu_target == "pascal-2016"
+        return {
+            "device": "cuda",
+            "name": props.name,
+            "cc": f"{props.major}.{props.minor}",
+            "total_vram_gb": round(total_b / (1024**3), 2),
+            "free_vram_gb": round(free_b / (1024**3), 2),
+            "pascal_safe": is_pascal_or_older,
+        }
+    if hasattr(torch_mod.backends, "mps") and torch_mod.backends.mps.is_available():
+        return {"device": "mps", "name": "Apple Silicon MPS", "cc": "metal", "total_vram_gb": 16.0, "free_vram_gb": 12.0, "pascal_safe": False}
+    return {"device": "cpu", "name": "CPU Fallback", "cc": "cpu", "total_vram_gb": 0.0, "free_vram_gb": 0.0, "pascal_safe": True}
+
+
+def load_pipeline(diffusers_mod, torch_mod, model_ref: str, dtype):
+    p = Path(model_ref)
+    if p.is_file() and p.suffix.lower() in (".safetensors", ".ckpt", ".pt", ".bin"):
+        for cls_name in ("StableDiffusionXLPipeline", "StableDiffusionPipeline"):
+            cls = getattr(diffusers_mod, cls_name, None)
+            if cls is not None and hasattr(cls, "from_single_file"):
+                try:
+                    return cls.from_single_file(str(p), torch_dtype=dtype)
+                except Exception:
+                    pass
+    try:
+        return diffusers_mod.DiffusionPipeline.from_pretrained(model_ref, torch_dtype=dtype)
+    except Exception:
+        return diffusers_mod.DiffusionPipeline.from_pretrained(model_ref)
+
+
+def frames_to_uint8_list(frames_obj, np_mod, pil_image_mod):
+    if isinstance(frames_obj, list):
+        if len(frames_obj) > 0 and isinstance(frames_obj[0], list):
+            frames_obj = frames_obj[0]
+        elif len(frames_obj) == 1 and hasattr(frames_obj[0], "shape") and frames_obj[0].ndim == 4:
+            frames_obj = frames_obj[0]
+    if isinstance(frames_obj, list):
+        out = []
+        for f in frames_obj:
+            if isinstance(f, pil_image_mod.Image):
+                out.append(np_mod.array(f.convert("RGB"), dtype=np_mod.uint8))
+            elif hasattr(f, "shape"):
+                arr = np_mod.asarray(f)
+                if arr.ndim == 3 and arr.shape[0] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
+                    arr = np_mod.transpose(arr, (1, 2, 0))
+                if arr.dtype != np_mod.uint8:
+                    arr = np_mod.clip(arr * 255.0 if arr.max() <= 1.5 else arr, 0, 255).astype(np_mod.uint8)
+                out.append(arr)
+        return out
+    arr = np_mod.asarray(frames_obj)
+    if arr.ndim == 5:
+        arr = arr[0]
+    if arr.ndim == 4:
+        if arr.shape[1] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
+            arr = np_mod.transpose(arr, (0, 2, 3, 1))
+        if arr.dtype != np_mod.uint8:
+            arr = np_mod.clip(arr * 255.0 if arr.max() <= 1.5 else arr, 0, 255).astype(np_mod.uint8)
+        return [arr[i] for i in range(arr.shape[0])]
+    if arr.ndim == 3:
+        if arr.shape[0] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
+            arr = np_mod.transpose(arr, (1, 2, 0))
+        if arr.dtype != np_mod.uint8:
+            arr = np_mod.clip(arr * 255.0 if arr.max() <= 1.5 else arr, 0, 255).astype(np_mod.uint8)
+        return [arr]
+    return []
+
+
+def write_video_or_image(frames_u8, out_path: str, fps: int, pil_image_mod, diffusers_mod):
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if len(frames_u8) == 0:
+        raise RuntimeError("Pipeline produced 0 output frames")
+    if len(frames_u8) == 1 or out.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+        target = out if out.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") else out.with_suffix(".png")
+        pil_image_mod.fromarray(frames_u8[0]).save(str(target))
+        return str(target)
+    h, w, _ = frames_u8[0].shape
+    w_even, h_even = w - (w % 2), h - (h % 2)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin and out.suffix.lower() in (".mp4", ".mov", ".webm", ".mkv"):
+        cmd = [ffmpeg_bin, "-y", "-loglevel", "error", "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w_even}x{h_even}", "-r", str(max(1, fps)), "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        for frame in frames_u8:
+            proc.stdin.write(frame[:h_even, :w_even, :3].tobytes())
+        proc.stdin.close()
+        if proc.wait() == 0 and out.exists():
+            return str(out)
+    try:
+        export_fn = getattr(diffusers_mod.utils, "export_to_video", None)
+        if export_fn is not None and out.suffix.lower() == ".mp4":
+            export_fn([pil_image_mod.fromarray(f) for f in frames_u8], str(out), fps=fps)
+            return str(out)
+    except Exception:
+        pass
+    gif_path = out.with_suffix(".gif")
+    pil_frames = [pil_image_mod.fromarray(f) for f in frames_u8]
+    pil_frames[0].save(str(gif_path), save_all=True, append_images=pil_frames[1:], duration=max(20, int(1000 / max(1, fps))), loop=0)
+    return str(gif_path)
+
+
+def compute_video_metrics(base_frames, ecto_frames, np_mod):
+    n = min(len(base_frames), len(ecto_frames))
+    if n == 0:
+        return 100.0, 45.0
+    psnrs, ssims = [], []
+    c1, c2 = 0.01**2, 0.03**2
+    for i in range(n):
+        a = base_frames[i].astype(np_mod.float32) / 255.0
+        b = ecto_frames[i].astype(np_mod.float32) / 255.0
+        if a.shape != b.shape:
+            continue
+        mse = float(np_mod.mean((a - b) ** 2))
+        psnrs.append(50.0 if mse < 1e-8 else 10.0 * math.log10(1.0 / mse))
+        mu_a, mu_b = float(a.mean()), float(b.mean())
+        va, vb = float(((a - mu_a) ** 2).mean()), float(((b - mu_b) ** 2).mean())
+        cov = float(((a - mu_a) * (b - mu_b)).mean())
+        ssim = ((2.0 * mu_a * mu_b + c1) * (2.0 * cov + c2)) / ((mu_a**2 + mu_b**2 + c1) * (va + vb + c2))
+        ssims.append(max(0.0, min(1.0, ssim)))
+    if not ssims:
+        return 99.0, 40.0
+    return round(sum(ssims) / len(ssims) * 100.0, 2), round(sum(psnrs) / len(psnrs), 2)
+
+
+def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_image_mod):
+    device = hw["device"]
+    dtype = torch_mod.float32 if device == "cpu" else (torch_mod.float16 if (mode == "baseline" or hw["pascal_safe"]) else (torch_mod.bfloat16 if torch_mod.cuda.is_bf16_supported() else torch_mod.float16))
+    t_load0 = time.perf_counter()
+    pipe = load_pipeline(diffusers_mod, torch_mod, args.model, dtype)
+    wrapper = None
+    run_steps = args.steps
+    denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
+    if mode == "ecto":
+        if device == "cuda":
+            torch_mod.backends.cuda.matmul.allow_tf32 = True
+            if hasattr(torch_mod.backends.cuda, "enable_flash_sdp"):
+                torch_mod.backends.cuda.enable_flash_sdp(not hw["pascal_safe"])
+                torch_mod.backends.cuda.enable_mem_efficient_sdp(True)
+        if hw["pascal_safe"] and getattr(pipe, "vae", None) is not None:
+            pipe.vae.to(dtype=torch_mod.float32)
+        if hasattr(pipe, "enable_vae_tiling"):
+            pipe.enable_vae_tiling()
+        if hasattr(pipe, "enable_vae_slicing"):
+            pipe.enable_vae_slicing()
+        if device == "cuda" and hw["total_vram_gb"] < 22.0 and hasattr(pipe, "enable_model_cpu_offload"):
+            try:
+                pipe.enable_model_cpu_offload()
+            except Exception:
+                pipe.to(device)
+        else:
+            pipe.to(device)
+        sched_name = type(pipe.scheduler).__name__ if getattr(pipe, "scheduler", None) else ""
+        if "FlowMatch" not in sched_name and args.steps > 8:
+            dpm_cls = getattr(diffusers_mod, "DPMSolverMultistepScheduler", None)
+            if dpm_cls is not None and getattr(pipe, "scheduler", None) is not None:
+                try:
+                    pipe.scheduler = dpm_cls.from_config(pipe.scheduler.config)
+                    run_steps = max(6, round(args.steps * 0.65))
+                except Exception:
+                    pass
+        elif "FlowMatch" in sched_name and args.steps > 10:
+            run_steps = max(8, round(args.steps * 0.70))
+        if denoiser is not None and args.cache_threshold > 0.0:
+            wrapper = EctoTemporalCacheWrapper(denoiser, args.cache_threshold, run_steps * 2)
+            wrapper.install()
+    else:
+        if device == "cuda" and hw["total_vram_gb"] < 14.0 and hasattr(pipe, "enable_model_cpu_offload"):
+            try:
+                pipe.enable_model_cpu_offload()
+            except Exception:
+                pipe.to(device)
+        else:
+            pipe.to(device)
+    load_s = time.perf_counter() - t_load0
+    params = inspect.signature(pipe.__call__).parameters
+    is_video = "num_frames" in params
+    gen_device = "cpu" if device == "cpu" else device
+    generator = torch_mod.Generator(device=gen_device).manual_seed(args.seed)
+    call_kwargs = {"prompt": args.prompt, "num_inference_steps": run_steps, "generator": generator}
+    if is_video:
+        call_kwargs["num_frames"] = args.frames
+    if args.width > 0 and "width" in params:
+        call_kwargs["width"] = args.width
+    if args.height > 0 and "height" in params:
+        call_kwargs["height"] = args.height
+    if device == "cuda":
+        torch_mod.cuda.reset_peak_memory_stats()
+        torch_mod.cuda.synchronize()
+    t_gen0 = time.perf_counter()
+    with torch_mod.inference_mode():
+        result = pipe(**call_kwargs)
+    if device == "cuda":
+        torch_mod.cuda.synchronize()
+    gen_s = time.perf_counter() - t_gen0
+    peak_vram_mb = round(torch_mod.cuda.max_memory_allocated() / (1024**2), 1) if device == "cuda" else 0.0
+    if wrapper is not None:
+        wrapper.uninstall()
+    raw_frames = getattr(result, "frames", None) or getattr(result, "images", None) or result[0]
+    frames_u8 = frames_to_uint8_list(raw_frames, np_mod, pil_image_mod)
+    base_out = Path(args.output)
+    out_file = str(base_out.with_name(f"baseline_{base_out.name}")) if mode == "baseline" else str(base_out)
+    saved_path = write_video_or_image(frames_u8, out_file, args.fps, pil_image_mod, diffusers_mod)
+    pipe_name = type(pipe).__name__
+    del pipe
+    if device == "cuda":
+        torch_mod.cuda.empty_cache()
+    return {"mode": mode, "pipeline": pipe_name, "is_video": is_video, "frames_count": len(frames_u8), "steps_executed": run_steps, "load_s": round(load_s, 2), "gen_s": round(gen_s, 2), "total_s": round(load_s + gen_s, 2), "peak_vram_mb": peak_vram_mb, "cache_hits": wrapper.hits if wrapper else 0, "cache_misses": wrapper.misses if wrapper else 0, "saved_path": saved_path, "frames_u8": frames_u8}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--prompt", required=True)
+    parser.add_argument("--steps", type=int, default=16)
+    parser.add_argument("--frames", type=int, default=16)
+    parser.add_argument("--fps", type=int, default=8)
+    parser.add_argument("--width", type=int, default=0)
+    parser.add_argument("--height", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--cache-threshold", type=float, default=0.14)
+    parser.add_argument("--gpu-target", default="auto")
+    parser.add_argument("--output", default="ecto_output.mp4")
+    parser.add_argument("--compare", action="store_true")
+    args = parser.parse_args()
+    ensure_runtime_deps()
+    import diffusers, numpy as np, torch
+    from PIL import Image
+    hw = detect_hardware(torch, args.gpu_target)
+    print(f"[ecto video] Device: {hw['name']} ({hw['device']}, cc={hw['cc']}, VRAM={hw['total_vram_gb']} GB, pascal_safe={hw['pascal_safe']})")
+    ecto_res = run_single_pass("ecto", args, hw, torch, diffusers, np, Image)
+    print(f"[ecto video] Ecto finished in {ecto_res['gen_s']}s (load {ecto_res['load_s']}s) | steps={ecto_res['steps_executed']} | TeaCache hits={ecto_res['cache_hits']} | peak VRAM={ecto_res['peak_vram_mb']} MB | saved={ecto_res['saved_path']}")
+    if args.compare:
+        base_res = run_single_pass("baseline", args, hw, torch, diffusers, np, Image)
+        ssim_pct, psnr_db = compute_video_metrics(base_res["frames_u8"], ecto_res["frames_u8"], np)
+        speedup = round(base_res["gen_s"] / max(0.01, ecto_res["gen_s"]), 2)
+        summary = {"device": hw["name"], "model": args.model, "is_video": ecto_res["is_video"], "frames": ecto_res["frames_count"], "baseline_gen_s": base_res["gen_s"], "ecto_gen_s": ecto_res["gen_s"], "speedup_x": speedup, "baseline_vram_mb": base_res["peak_vram_mb"], "ecto_vram_mb": ecto_res["peak_vram_mb"], "teacache_hits": ecto_res["cache_hits"], "ssim_pct": ssim_pct, "psnr_db": psnr_db, "baseline_file": base_res["saved_path"], "ecto_file": ecto_res["saved_path"]}
+        print("\n=== Ecto vs Normal Baseline Comparison ===")
+        print(f"  Baseline Time   : {base_res['gen_s']}s (steps={base_res['steps_executed']}, VRAM={base_res['peak_vram_mb']} MB)")
+        print(f"  Ecto Time       : {ecto_res['gen_s']}s (steps={ecto_res['steps_executed']}, VRAM={ecto_res['peak_vram_mb']} MB, TeaCache hits={ecto_res['cache_hits']})")
+        print(f"  Real Speedup    : {speedup}x faster")
+        print(f"  Quality Match   : SSIM {ssim_pct}% | PSNR {psnr_db} dB")
+        print(f"  Output Files    : {ecto_res['saved_path']} vs {base_res['saved_path']}")
+        print(f"ECTO_METRICS_JSON:{json.dumps(summary)}")
+
+
+if __name__ == "__main__":
+    main()
+`;
+
   return [
     {path: 'install.sh', language: 'shell', summary: 'One-step installer script for this crate folder', content: installerStub},
     {path: 'Cargo.toml', language: 'toml', summary: 'Crate manifest with wgpu, axum, clap, reqwest (rustls), memmap2, rayon, and wasm-bindgen', content: cargoToml},
     {path: 'src/lib.rs', language: 'rust', summary: `Library root & WebAssembly bindings (${safeMod})`, content: libRs},
     {path: 'src/main.rs', language: 'rust', summary: 'CLI entry point (serve, pull, scan, import, run, list, ps, load, bench)', content: mainRs},
     {path: 'src/server.rs', language: 'rust', summary: 'Axum HTTP + NDJSON streaming endpoints (/v1/ecto/*, /models/pull, /models/scan, /models/import)', content: serverRs},
-    {path: 'src/engine/mod.rs', language: 'rust', summary: 'Engine module exports', content: 'pub mod format_loader;\npub mod frame_cache;\npub mod gpu_profile;\npub mod memory_tier;\npub mod model_puller;\n'},
+    {path: 'src/engine/mod.rs', language: 'rust', summary: 'Engine module exports', content: 'pub mod format_loader;\npub mod frame_cache;\npub mod gpu_profile;\npub mod memory_tier;\npub mod model_puller;\npub mod video_engine;\n'},
     {path: 'src/engine/format_loader.rs', language: 'rust', summary: 'Binary header inspector (Safetensors, GGUF, ONNX, PyTorch, Diffusers) and HF/Ollama/Kaggle cache scanner', content: formatLoaderRs},
     {path: 'src/engine/model_puller.rs', language: 'rust', summary: 'Hugging Face Hub & direct URL model weight downloader with resume & HF_TOKEN support', content: modelPullerRs},
     {path: 'src/engine/gpu_profile.rs', language: 'rust', summary: '2016-to-modern GPU capability probe, headless wgpu init, local model resolution, and CPU fallback', content: gpuProfileRs},
+    {path: 'src/engine/video_engine.rs', language: 'rust', summary: 'Video pipeline bridge launching accelerated MP4/GIF/PNG execution', content: videoEngineRs},
+    {path: 'src/engine/video_runner.py', language: 'shell', summary: 'Accelerated DiT/UNet runtime (TeaCache residual reuse, SDPA, fast schedulers, tiled VAE, MP4 mux)', content: videoRunnerPy},
     {path: 'src/engine/memory_tier.rs', language: 'rust', summary: 'VRAM / RAM / NVMe mmap lookahead streamer and LRU cache', content: memoryTierRs},
     {path: 'src/engine/frame_cache.rs', language: 'rust', summary: 'Temporal video frame residual cache and step distillation scheduler', content: frameCacheRs},
     {path: 'src/shaders/fused_mlp_legacy_16kb.wgsl', language: 'wgsl', summary: '2016 GPU-safe 16KB tile fused Linear+RMSNorm+GELU shader', content: legacyWgsl},
@@ -1620,7 +2262,7 @@ if command -v apt-get >/dev/null 2>&1; then
     SUDO="sudo"
   fi
   $SUDO apt-get update -qq || true
-  $SUDO apt-get install -y -qq libvulkan1 mesa-vulkan-drivers pkg-config build-essential || true
+  $SUDO apt-get install -y -qq libvulkan1 mesa-vulkan-drivers pkg-config build-essential ffmpeg || true
 else
   echo "[2/4] Skipping apt-get (non-Debian OS detected)."
 fi

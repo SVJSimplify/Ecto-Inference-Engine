@@ -383,7 +383,9 @@ export async function pullModelFromSource(
     /\.(safetensors|gguf|onnx|pt|pth|ckpt|bin)$/i.test(s.rfilename)
   );
   const configFiles = siblings.filter((s) =>
-    /^(model_index\.json|config\.json)$|\/config\.json$/i.test(s.rfilename)
+    /(model_index\.json|config\.json|scheduler_config\.json|tokenizer.*\.json|special_tokens_map\.json|vocab\.json|merges\.txt)$/i.test(
+      s.rfilename
+    )
   );
 
   // Detect format priority
@@ -402,8 +404,8 @@ export async function pullModelFromSource(
   const destDir = path.join(getEctoModelsDir(), sanitizeId(repoId));
   fs.mkdirSync(destDir, {recursive: true});
 
-  // Always fetch small config JSON files so the local repo manifest is real & inspectable
-  for (const cfg of configFiles.slice(0, 4)) {
+  // Always fetch small config/tokenizer JSON files so local repo manifests are complete
+  for (const cfg of configFiles.slice(0, 12)) {
     const cfgResp = await fetch(
       `https://huggingface.co/${repoId}/resolve/main/${cfg.rfilename}`,
       {headers}

@@ -26,8 +26,8 @@ Ecto natively inspects **Safetensors**, **GGUF** (including Ollama blobs), **ONN
 
 ```bash
 # 1. Pull directly from Hugging Face Hub or any weight URL
-ecto pull black-forest-labs/FLUX.1-schnell
-ecto pull Wan-AI/Wan2.1-T2V-1.3B
+ecto pull ali-vilab/text-to-video-ms-1.7b
+ecto pull Wan-AI/Wan2.1-T2V-1.3B-Diffusers
 
 # 2. Auto-discover models already downloaded in Hugging Face, Ollama, or Kaggle
 ecto scan
@@ -37,9 +37,9 @@ ecto scan --path /kaggle/input
 ecto import ~/.ollama/models/blobs/sha256-... --name my-ollama-model
 ecto import ./weights/model.safetensors
 
-# 4. Run or benchmark any discovered/pulled model
+# 4. Generate real MP4 videos & compare Baseline vs Ecto speed/quality
 ecto list
-ecto run flux-1-schnell --steps 4
+ecto run ali-vilab/text-to-video-ms-1.7b --prompt "A sailboat crossing calm fjord waters at dawn" --frames 16 --compare --output out.mp4
 ecto bench --compare --gpu auto
 ecto serve --port 7432 --headless
 ```
