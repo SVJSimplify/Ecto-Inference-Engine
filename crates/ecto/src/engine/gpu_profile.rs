@@ -56,7 +56,7 @@ fn detect_cuda_gpus() -> Option<(String, bool)> {
     let text = String::from_utf8_lossy(&out.stdout);
     let rows: Vec<Vec<&str>> = text
         .lines()
-        .map(|l| l.split(',').map(|s| s.trim()).collect())
+        .map(|l| l.split(',').map(|s| s.trim()).collect::<Vec<&str>>())
         .filter(|cols| cols.len() >= 3 && !cols[0].is_empty())
         .collect();
     if rows.is_empty() {
