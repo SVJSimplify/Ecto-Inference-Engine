@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod native;
 pub mod server;
 
 #[cfg(target_arch = "wasm32")]

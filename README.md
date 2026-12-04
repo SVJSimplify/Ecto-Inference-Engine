@@ -93,6 +93,31 @@ cargo test                     # Rust: aliases, runner arguments, embedded runti
 python tests/runner_smoke.py   # CPU: tiny random Wan + LTX pipelines -> real MP4s, no downloads
 ```
 
+## Native engine (Rust on Candle, in progress)
+
+The goal is for Ecto's own Rust code to do the GPU work instead of PyTorch. Status:
+
+| Component | Native status |
+|---|---|
+| Wan 2.1 transformer (T2V) | Done: matches Diffusers to 8e-7 (f32) on fixtures |
+| Flow-matching Euler scheduler | Done: matches Diffusers |
+| UMT5 text encoder | Next |
+| Wan VAE decoder | Next |
+| UniPC scheduler, full `ecto run --native` | After those |
+
+Time the native transformer against PyTorch on the same GPU (Kaggle T4):
+
+```bash
+export CUDA_COMPUTE_CAP=75            # T4
+cargo build --release --features cuda
+huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B-Diffusers --include "transformer/*" --local-dir wan13b
+./target/release/ecto native-bench --transformer wan13b/transformer
+python bench/torch_transformer_bench.py --transformer wan13b/transformer
+```
+
+Parity fixtures live in `crates/ecto/tests/fixtures` (regenerate with
+`python tests/make_native_fixtures.py`); `cargo test` checks them without Python.
+
 ## Web Workbench
 
 ```bash

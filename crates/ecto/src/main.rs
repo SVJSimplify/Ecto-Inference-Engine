@@ -118,6 +118,27 @@ enum Commands {
         #[arg(long, default_value_t = 32.0)]
         ram_gb: f32,
     },
+    /// Time the native Rust (Candle) Wan transformer on real weights; build with --features cuda for GPU
+    NativeBench {
+        /// Path to a Diffusers Wan `transformer` folder (config.json + safetensors)
+        #[arg(long)]
+        transformer: PathBuf,
+        #[arg(long, default_value_t = 33)]
+        frames: usize,
+        #[arg(long, default_value_t = 480)]
+        height: usize,
+        #[arg(long, default_value_t = 832)]
+        width: usize,
+        #[arg(long, default_value_t = 512)]
+        text_tokens: usize,
+        #[arg(long, default_value_t = 3)]
+        iters: usize,
+        /// f16 | f32 | bf16
+        #[arg(long, default_value = "f16")]
+        dtype: String,
+        #[arg(long, default_value_t = 0)]
+        gpu_index: usize,
+    },
     /// Compare Baseline vs Ecto Time and Quality on your GPU (supports 2016+ GPUs)
     Bench {
         #[arg(long, default_value = "ecto-video-7b-24fps")]
@@ -279,6 +300,35 @@ async fn main() {
         } => {
             let budget = TierBudget::new(vram_gb, ram_gb, 5.5);
             budget.print_status(&model);
+        }
+        Commands::NativeBench {
+            transformer,
+            frames,
+            height,
+            width,
+            text_tokens,
+            iters,
+            dtype,
+            gpu_index,
+        } => {
+            let dtype = match dtype.as_str() {
+                "f32" => candle_core::DType::F32,
+                "bf16" => candle_core::DType::BF16,
+                _ => candle_core::DType::F16,
+            };
+            let device = ecto::native::best_device(gpu_index);
+            let shape = ecto::native::bench::BenchShape {
+                frames,
+                height,
+                width,
+                text_tokens,
+            };
+            if let Err(err) =
+                ecto::native::bench::bench_wan_transformer(&transformer, &shape, dtype, &device, iters)
+            {
+                eprintln!("[ecto native] error: {err}");
+                std::process::exit(1);
+            }
         }
         Commands::Bench {
             model,
