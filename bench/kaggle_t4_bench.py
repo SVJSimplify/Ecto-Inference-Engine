@@ -5,7 +5,7 @@ Runs one model with several Ecto settings, same prompt and seed, and reports tim
 stage, peak VRAM and quality (SSIM / PSNR) against the uncached run.
 
 Kaggle setup (GPU T4 x2, Internet on):
-    !pip install -q -U diffusers transformers accelerate ftfy sentencepiece imageio-ffmpeg
+    !pip install -q -U diffusers transformers accelerate ftfy sentencepiece imageio imageio-ffmpeg
     !git clone https://github.com/SVJSimplify/Ecto-Inference-Engine && cd Ecto-Inference-Engine
     !python bench/kaggle_t4_bench.py --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers
 
@@ -19,16 +19,30 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNNER = ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py"
+RUNNER = next(
+    (
+        p
+        for p in (
+            ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
+            ROOT / "src" / "engine" / "video_runner.py",
+        )
+        if p.exists()
+    ),
+    ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
+)
 sys.path.insert(0, str(RUNNER.parent))
 
 CONFIGS = [
-    ("plain (no cache)", ["--cache", "off"]),
-    ("ecto fbc 0.05", ["--cache", "fbc", "--cache-threshold", "0.05"]),
-    ("ecto fbc 0.10", ["--cache", "fbc", "--cache-threshold", "0.10"]),
+    ("plain (model offload, no cache)", ["--cache", "off", "--offload", "model"]),
+    ("ecto resident (no cache)", ["--cache", "off"]),
+    ("ecto resident + fbc 0.05", ["--cache", "fbc", "--cache-threshold", "0.05"]),
+    ("ecto resident + fbc 0.10", ["--cache", "fbc", "--cache-threshold", "0.10"]),
+    ("ecto resident + fbc + cfg-cache", ["--cache", "fbc", "--cache-threshold", "0.05", "--cfg-cache", "auto"]),
+    ("ecto + asym-cfg + motion-merge + throttle", ["--cache", "fbc", "--cache-threshold", "0.05", "--asymmetric-cfg", "auto", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto"]),
+    ("ecto + prefetch + prompt-cache", ["--offload", "prefetch", "--prompt-cache", "on", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle"]),
     ("ecto taylorseer", ["--cache", "taylorseer"]),
     ("ecto max, no cache (2 GPUs)", ["--mode", "max", "--cache", "off"]),
-    ("ecto max + fbc 0.05 (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.05"]),
+    ("ecto max + fbc + split-vae + hybrid (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--split-vae", "on", "--prompt-cache", "on"]),
 ]
 
 
@@ -99,7 +113,7 @@ def main():
 
     first = next((r for r in results if "error" not in r), {})
     header = (
-        f"# Ecto video benchmark\n\nModel `{args.model}`, {first.get('frames')} frames "
+        f"# Ecto video benchmark\n\nModel {args.model}, {first.get('frames')} frames "
         f"{first.get('width')}x{first.get('height')}, {args.steps} steps, seed {args.seed}, "
         f"dtype {first.get('dtype')}, memory plan {first.get('memory_plan')}.\n\n"
         "| config | total s | denoise s | VAE decode s | speed vs plain | peak VRAM MB | SSIM % / PSNR dB |\n"

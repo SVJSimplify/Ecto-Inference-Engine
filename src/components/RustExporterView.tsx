@@ -128,7 +128,7 @@ export const RustExporterView: React.FC<RustExporterViewProps> = ({config}) => {
               Install on Any Machine With One Copy-Paste (No File Download Needed)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Self-contained command that installs Rust, Vulkan, and Ecto directly from memory on Linux, macOS, Kaggle, or Google Colab
+              Self-contained command that installs Rust, Vulkan ICD, Diffusers/PEFT/hf_transfer/torchao/SageAttention, prompt cache, benchmarks, and Ecto with all speedups enabled on Linux, macOS, Kaggle, or Google Colab
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

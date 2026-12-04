@@ -44,6 +44,15 @@ export interface EngineConfig {
   gpuProfile: GpuProfileId;
   kernelFusion: boolean;
   flashAttention: boolean;
+  sageAttention: boolean;
+  motionMerge: boolean;
+  asymmetricCfg: boolean;
+  autoThrottle: boolean;
+  splitVae: boolean;
+  predictivePrefetch: boolean;
+  sequenceParallel: boolean;
+  promptCache: boolean;
+  fewStepLora: boolean;
   stepDistillation: boolean;
   steps: number;
   frames: number;
@@ -332,14 +341,16 @@ export function calculateTierAllocation(
   }
 
   // PCIe Gen4 (~24 GB/s practical pinned copy) and NVMe (~config.nvmeBandwidthGbps GB/s)
-  // Lookahead prefetch hides ~55% of transfer when Kernel Fusion / pipelining is active
-  const overlapFactor = config.kernelFusion ? 0.45 : 0.85;
+  // Double-buffered async predictive prefetch hides up to ~75% of RAM transfer latency
+  const overlapFactor = config.predictivePrefetch
+    ? (config.kernelFusion ? 0.28 : 0.42)
+    : (config.kernelFusion ? 0.45 : 0.85);
   const ramTransferPerStepMs = Number(
     (((ramUsed - (vramBlocks === 0 ? model.vaeSizeGb : 0)) / 22.0) * 1000 * overlapFactor).toFixed(1)
   );
   const nvmeSpeedGbs = Math.max(0.5, config.nvmeBandwidthGbps);
   const nvmeTransferPerStepMs = Number(
-    ((nvmeStream / nvmeSpeedGbs) * 1000 * (config.kernelFusion ? 0.65 : 1.0)).toFixed(1)
+    ((nvmeStream / nvmeSpeedGbs) * 1000 * (config.predictivePrefetch ? 0.48 : (config.kernelFusion ? 0.65 : 1.0))).toFixed(1)
   );
 
   let bottleneck: TierAllocation['bottleneck'] = 'none';
@@ -392,20 +403,33 @@ export function estimatePerformanceAndQuality(
   const profile = GPU_PROFILES[config.gpuProfile];
 
   const baseSteps = model.defaultSteps;
-  const activeSteps = config.stepDistillation
-    ? Math.min(config.steps, model.distilledSteps + 4)
-    : config.steps;
+  const activeSteps = config.fewStepLora
+    ? Math.min(config.steps, 6)
+    : config.stepDistillation
+      ? Math.min(config.steps, model.distilledSteps + 4)
+      : config.steps;
 
   const frameFactor = config.mode === 'video' ? Math.max(1, config.frames * 0.42) : 1;
   const modelComputeBaseMs = (model.paramsBillions * 14.5 * profile.computeScale) * frameFactor;
 
-  // Fusion + FlashAttention speedups on compute pass
+  // Fusion + FlashAttention + SageAttention + Ecto Wave 1/2/3 compute optimizations
   const fusionFactor = config.kernelFusion ? 0.62 : 1.0;
   const flashFactor = config.flashAttention
     ? (profile.supportsFp16 ? 0.68 : 0.78)
     : 1.0;
+  const sageFactor = config.sageAttention
+    ? (profile.supportsFp16 ? 0.78 : 0.90)
+    : 1.0;
+  const motionMergeFactor = config.motionMerge
+    ? (config.mode === 'video' ? 0.72 : 0.88)
+    : 1.0;
+  const asymCfgFactor = config.asymmetricCfg ? 0.78 : 1.0;
+  const throttleGain = config.autoThrottle && (config.motionMerge || config.asymmetricCfg) ? 0.94 : 1.0;
+  const splitVaeFactor = config.mode === 'video' && config.splitVae ? 0.93 : 1.0;
+  const seqParallelFactor = config.mode === 'video' && config.sequenceParallel ? 0.68 : 1.0;
+  const promptCacheFactor = config.promptCache ? 0.96 : 1.0;
 
-  // Frame caching (TeaCache / temporal delta reuse) applies strongly in video mode
+  // Frame caching (First-Block Cache / temporal delta reuse) applies strongly in video mode
   const rawCacheRate =
     config.mode === 'video'
       ? Math.min(0.68, config.frameCacheThreshold * 2.15)
@@ -437,6 +461,13 @@ export function estimatePerformanceAndQuality(
       modelComputeBaseMs *
       (config.kernelFusion ? realRatio : 1.0) *
       flashFactor *
+      sageFactor *
+      motionMergeFactor *
+      asymCfgFactor *
+      throttleGain *
+      splitVaeFactor *
+      seqParallelFactor *
+      promptCacheFactor *
       (1 - stepCacheHit * 0.78);
     const ioPart = tierAllocation.ramTransferPerStepMs + tierAllocation.nvmeTransferPerStepMs;
     const stepMs = Number((computePart + ioPart).toFixed(1));
@@ -451,13 +482,17 @@ export function estimatePerformanceAndQuality(
   }
 
   // Quality retention model:
-  // - Kernel fusion & FlashAttention are mathematically lossless (~99.9%)
+  // - Kernel fusion, FlashAttention, prompt cache, prefetch, and sequence-split FFN are lossless
   // - 2016 FP32 + INT8 packed weights retain ~99.2%
   // - Step distillation trades slight high-frequency detail if steps < distilledSteps
-  // - High frame cache threshold (>0.22) starts smoothing fast motion
+  // - Closed-loop auto-throttle protects fast motion when motion-merge or asymmetric CFG are active
   let quality = 99.8;
   if (!profile.supportsFp16) quality -= 0.4;
-  if (config.stepDistillation && activeSteps < model.defaultSteps) {
+  if (config.sageAttention) quality -= profile.supportsFp16 ? 0.05 : 0.15;
+  if (config.motionMerge) quality -= config.autoThrottle ? 0.1 : 0.3;
+  if (config.asymmetricCfg) quality -= config.autoThrottle ? 0.1 : 0.2;
+  if (config.fewStepLora) quality -= 0.35;
+  if (!config.fewStepLora && config.stepDistillation && activeSteps < model.defaultSteps) {
     const stepPenalty = Math.max(0, (model.defaultSteps - activeSteps) * 0.08);
     quality -= Math.min(2.8, stepPenalty);
   }

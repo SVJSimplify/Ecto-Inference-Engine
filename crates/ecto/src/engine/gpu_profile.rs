@@ -199,13 +199,15 @@ impl EctoRuntime {
                 }
             }
         }
+        let frames_label = if frames == 0 { "auto".to_string() } else { frames.to_string() };
+        let fps_label = if fps == 0 { "auto".to_string() } else { fps.to_string() };
         println!(
             "[ecto] Run     : {} | prompt='{}' | steps={} | frames={} | fps={} | out={}",
             model,
             prompt,
             steps,
-            frames,
-            fps,
+            frames_label,
+            fps_label,
             output.display()
         );
 
@@ -303,10 +305,11 @@ impl EctoRuntime {
         out
     }
 
-    pub async fn run_benchmark(&self, model: &str, compare: bool) {
+    pub async fn run_benchmark(&self, model: &str, compare: bool, gpu_target: GpuTargetArg) {
         println!("[ecto bench] Detected Adapter : {}", self.adapter_label);
         println!("[ecto bench] Shader Mode      : {}", self.shader_profile_name());
-        if let Some(rec) = Self::resolve_model_record(model) {
+        let resolved = Self::resolve_model_record(model);
+        if let Some(ref rec) = resolved {
             println!(
                 "[ecto bench] Local Weights    : {} ({}, {} tensors)",
                 rec.name,
@@ -314,6 +317,39 @@ impl EctoRuntime {
                 rec.tensor_count
             );
         }
+
+        let is_builtin_preset = model.starts_with("ecto-") && resolved.is_none();
+        if !is_builtin_preset {
+            let tuning = RunnerTuning::default();
+            let out_path = Path::new("ecto_bench_out.mp4");
+            let opts = VideoRunOptions {
+                model_ref: model,
+                resolved_record: resolved.as_ref(),
+                prompt: "A wooden sailboat crossing calm fjord waters at dawn, gentle waves, cinematic",
+                steps: 30,
+                frames: 0,
+                fps: 0,
+                width: 0,
+                height: 0,
+                seed: 42,
+                cache_threshold: 0.05,
+                fast_steps: false,
+                gpu_target: gpu_target.as_str(),
+                output: out_path,
+                compare,
+                tuning: &tuning,
+            };
+            println!(
+                "[ecto bench] Running real end-to-end video benchmark for '{}' (compare={})...",
+                model, compare
+            );
+            if let Err(err) = execute_real_video_pipeline(&opts).await {
+                eprintln!("[ecto bench] Video benchmark error: {}", err);
+                std::process::exit(1);
+            }
+            return;
+        }
+
         if let (Some(_dev), Some(_q)) = (&self.device, &self.queue) {
             println!(
                 "[ecto bench] Dispatching WGSL fused kernels (compare={}) for {}...",
@@ -337,5 +373,8 @@ impl EctoRuntime {
                 compare
             );
         }
+        println!(
+            "[ecto bench] Tip: pass a real video model/alias to benchmark full video generation:\n  ecto bench --model wan-1.3b"
+        );
     }
 }

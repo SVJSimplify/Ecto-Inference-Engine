@@ -464,6 +464,7 @@ fn infer_modality(hint: &str, _fmt: &str) -> String {
     let lower = hint.to_lowercase();
     if lower.contains("video")
         || lower.contains("wan")
+        || lower.contains("ltx")
         || lower.contains("cogvideo")
         || lower.contains("mochi")
         || lower.contains("hunyuan")

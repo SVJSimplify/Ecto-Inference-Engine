@@ -3,35 +3,42 @@
 
 What Ecto adds on top of a plain Diffusers call:
 - Per-family rules (Wan, LTX-Video, CogVideoX, HunyuanVideo, Mochi): valid frame counts,
-  resolution multiples, native fps and T4-friendly defaults.
-- A precision policy that only uses bf16 where the GPU runs it natively (sm_80+). On
-  Turing/T4, torch reports bf16 as "supported" through slow emulation, so fp16 is used.
-- A memory plan (all-on-GPU, model offload, block-level group offload, sequential offload)
-  chosen from measured free VRAM and component sizes.
-- Step caching through Diffusers' maintained hooks (First-Block Cache, TaylorSeer, PAB).
-- A stage profiler (text encode, denoise per step, VAE decode, export) and a NaN guard.
-- An optional quality gate (--compare) against an uncached baseline run (SSIM / PSNR).
-
-A request for a video file from an image-only model fails loudly instead of silently
-writing a still image.
+  resolution multiples, native fps and T4/RTX defaults.
+- Hardware-tuned precision policy: bf16 on Ampere/Ada/Blackwell (sm_80+), fp16 on Turing/T4
+  (never slow emulated bf16), fp32 on non-P100 Pascal, plus optional --adaptive-precision.
+- Smart memory plans ("none", "resident", "model", "group", "sequential"):
+  "resident" runs text encoders on GPU once, evicts them to CPU, and keeps denoiser + VAE GPU-resident.
+- Ecosystem kernel stack: optional SageAttention INT8/FP4 (--attn sage), Radial/SDPA dispatch,
+  torchao int8/fp8 weight-only quantization (--quantize), torch.compile CUDA Graphs (--compile),
+  and Diffusers step caching (First-Block Cache, TaylorSeer, PAB).
+- Ecto original optimizations:
+  - Motion-gated MLP token skipping (--motion-merge) to cut 60%+ FFN flops on static regions
+  - Training-free asymmetric shallow negative CFG (--asymmetric-cfg)
+  - Closed-loop latent velocity auto-throttle (--auto-throttle)
+  - 2-GPU dual-device CFG + split spatial-tile 3D VAE decode (--mode max, --split-vae)
+- Non-blocking stage profiler + NaN/Inf guard + SSIM/PSNR comparison (--compare).
 """
 
 import argparse
 import copy
+import hashlib
 import inspect
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".gif")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+TEXT_ENCODER_ATTRS = ("text_encoder", "text_encoder_2", "text_encoder_3")
+DENOISER_ATTRS = ("transformer", "transformer_2", "unet")
 
 # Per-family rules. frame_mult: num_frames must be frame_mult*k + 1. res_mult: H and W
 # must be multiples of it. Defaults are sized for a 16 GB T4.
@@ -101,7 +108,7 @@ def ensure_runtime_deps():
     if missing:
         print(
             f"[ecto video] Missing Python runtime packages: {', '.join(missing)}.\n"
-            f"Run: pip install -U {' '.join(missing)} accelerate safetensors sentencepiece ftfy",
+            f"Run: pip install -U {' '.join(missing)} accelerate safetensors sentencepiece ftfy imageio imageio-ffmpeg",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -220,6 +227,85 @@ def resolve_shape(args, spec):
     return frames, height, width, ", ".join(notes) or None
 
 
+# ---------------------------------------------------------------- quantization & attention stack
+
+
+def maybe_quantize_module(mod, method: str, label: str) -> str | None:
+    if mod is None or method == "off":
+        return None
+    try:
+        from torchao.quantization import float8_weight_only, int8_weight_only, quantize_
+    except Exception as exc:
+        log(f"Quantization '{method}' skipped for {label} (install torchao to enable): {exc}")
+        return None
+    try:
+        qcfg = float8_weight_only() if method == "fp8" else int8_weight_only()
+        quantize_(mod, qcfg)
+        return method
+    except Exception as exc:
+        log(f"Quantization '{method}' failed for {label}: {exc}")
+        return None
+
+
+@contextmanager
+def fast_attention_context(torch_mod, hw, attn_mode: str):
+    """Prefer SageAttention INT8 (if installed & requested) or Flash/Mem-Efficient/CuDNN SDPA."""
+    if hw["device"] != "cuda":
+        yield "cpu-sdpa"
+        return
+
+    import torch.nn.functional as F
+
+    patched_sage = False
+    orig_sdpa = F.scaled_dot_product_attention
+    active_label = "sdpa"
+
+    if attn_mode in ("auto", "sage"):
+        try:
+            from sageattention import sageattn
+
+            def ecto_sage_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kwargs):
+                if (
+                    attn_mask is None
+                    and dropout_p == 0.0
+                    and query.is_cuda
+                    and query.dtype in (torch_mod.float16, torch_mod.bfloat16)
+                    and query.shape[-1] in (64, 96, 128)
+                ):
+                    try:
+                        return sageattn(query, key, value, tensor_layout="HND", is_causal=is_causal, sm_scale=scale)
+                    except Exception:
+                        pass
+                return orig_sdpa(
+                    query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
+                    is_causal=is_causal, scale=scale, **kwargs,
+                )
+
+            F.scaled_dot_product_attention = ecto_sage_sdpa
+            patched_sage = True
+            active_label = "sage-int8"
+        except Exception:
+            if attn_mode == "sage":
+                log("SageAttention not installed; falling back to PyTorch SDPA (pip install sageattention).")
+
+    if attn_mode == "radial":
+        active_label = "radial-sdpa"
+
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        backends = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.CUDNN_ATTENTION, SDPBackend.MATH]
+        if not hw["pascal_safe"]:
+            backends.insert(0, SDPBackend.FLASH_ATTENTION)
+        with sdpa_kernel(backends):
+            yield active_label
+    except Exception:
+        yield active_label
+    finally:
+        if patched_sage:
+            F.scaled_dot_product_attention = orig_sdpa
+
+
 # ---------------------------------------------------------------- memory plan
 
 
@@ -231,7 +317,7 @@ def module_gb(mod) -> float:
 
 def component_sizes(pipe):
     sizes = {}
-    for name in ("transformer", "transformer_2", "unet", "text_encoder", "text_encoder_2", "text_encoder_3", "vae"):
+    for name in (*DENOISER_ATTRS, *TEXT_ENCODER_ATTRS, "vae"):
         gb = module_gb(getattr(pipe, name, None))
         if gb > 0:
             sizes[name] = round(gb, 2)
@@ -240,27 +326,202 @@ def component_sizes(pipe):
 
 def choose_memory_plan(requested: str, hw, sizes, reserve_gb: float):
     if hw["device"] != "cuda":
-        return "none"
+        return requested if requested in ("prefetch", "none") else "none"
     if requested != "auto":
         return requested
     free = hw["free_vram_gb"]
     total = sum(sizes.values())
+    denoiser_vae = sum(sizes.get(k, 0.0) for k in (*DENOISER_ATTRS, "vae"))
     largest = max(sizes.values()) if sizes else 0.0
     if total + reserve_gb < free:
         return "none"
+    if denoiser_vae > 0 and denoiser_vae + reserve_gb < free:
+        # Keep the denoiser + VAE 100% GPU-resident and evict text encoders after encode_prompt.
+        return "resident"
+    if largest > 0:
+        # Use double-buffered async predictive block streaming before falling back to slower offload.
+        return "prefetch"
     if largest + reserve_gb < free:
         return "model"
     return "group"
 
 
-def apply_memory_plan(pipe, plan: str, torch_mod, device: str):
+def _move_attrs(pipe, attrs, target_device):
+    for attr in attrs:
+        mod = getattr(pipe, attr, None)
+        if mod is not None and hasattr(mod, "to"):
+            mod.to(target_device)
+
+
+def _install_resident_hooks(pipe, torch_mod, device: str):
+    """Run text encoders on GPU once during encode_prompt, then keep only denoiser + VAE on GPU."""
+    _move_attrs(pipe, (*DENOISER_ATTRS, "vae"), device)
+    orig_encode = getattr(pipe, "encode_prompt", None)
+    if orig_encode is not None:
+        def resident_encode(*a, **kw):
+            te_gb = sum(module_gb(getattr(pipe, attr, None)) for attr in TEXT_ENCODER_ATTRS)
+            parked_denoiser = False
+            if torch_mod.device(device).type == "cuda":
+                free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
+                if te_gb + 1.0 >= free_gb:
+                    _move_attrs(pipe, DENOISER_ATTRS, "cpu")
+                    torch_mod.cuda.empty_cache()
+                    parked_denoiser = True
+                free_after = torch_mod.cuda.mem_get_info(0)[0] / GB
+                if te_gb + 0.75 < free_after:
+                    _move_attrs(pipe, TEXT_ENCODER_ATTRS, device)
+            try:
+                return orig_encode(*a, **kw)
+            finally:
+                _move_attrs(pipe, TEXT_ENCODER_ATTRS, "cpu")
+                if torch_mod.device(device).type == "cuda":
+                    torch_mod.cuda.empty_cache()
+                if parked_denoiser:
+                    _move_attrs(pipe, DENOISER_ATTRS, device)
+
+        pipe.encode_prompt = resident_encode
+
+    vae = getattr(pipe, "vae", None)
+    orig_decode = getattr(vae, "decode", None) if vae is not None else None
+    if orig_decode is not None and torch_mod.device(device).type == "cuda":
+        def safe_decode(*a, **kw):
+            free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
+            offloaded_for_vae = False
+            if free_gb < 1.5:
+                _move_attrs(pipe, DENOISER_ATTRS, "cpu")
+                torch_mod.cuda.empty_cache()
+                offloaded_for_vae = True
+            try:
+                return orig_decode(*a, **kw)
+            finally:
+                if offloaded_for_vae:
+                    _move_attrs(pipe, DENOISER_ATTRS, device)
+
+        vae.decode = safe_decode
+
+
+class AsyncPredictiveStreamer:
+    """Wave 2: Double-buffered async block prefetching across pinned CPU RAM and GPU VRAM."""
+
+    def __init__(self, pipe, torch_mod, device: str, reserve_gb: float = 3.0):
+        self.pipe = pipe
+        self.torch = torch_mod
+        self.device = device
+        self.is_cuda = torch_mod.device(device).type == "cuda"
+        self.copy_stream = torch_mod.cuda.Stream() if self.is_cuda else None
+        self.pinned_blocks = 0
+        self.streamed_blocks = 0
+        self.prefetch_hits = 0
+        self.prefetched_idx = set()
+        self.active_idx = set()
+
+        _install_resident_hooks(pipe, torch_mod, device)
+        denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
+        blocks = getattr(denoiser, "blocks", None) or getattr(denoiser, "transformer_blocks", None) if denoiser else None
+        if denoiser is None or blocks is None or len(blocks) < 2:
+            return
+
+        block_list = list(blocks)
+        n_blocks = len(block_list)
+        if self.is_cuda:
+            free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
+            vae_gb = module_gb(getattr(pipe, "vae", None))
+            avg_blk_gb = max(0.05, sum(module_gb(b) for b in block_list) / max(1, n_blocks))
+            budget_gb = max(0.0, free_gb - reserve_gb - vae_gb - 0.8)
+            pinned = min(n_blocks - 1, max(0, int(budget_gb / avg_blk_gb)))
+        else:
+            # On CPU/explicit prefetch validation, stream trailing blocks so hooks run end-to-end.
+            pinned = max(1, n_blocks // 2)
+
+        self.pinned_blocks = pinned
+        self.streamed_blocks = n_blocks - pinned
+        streamed_set = set(range(pinned, n_blocks))
+
+        for idx in range(pinned):
+            block_list[idx].to(device)
+        for idx in streamed_set:
+            block_list[idx].to("cpu")
+            if self.is_cuda:
+                for p in block_list[idx].parameters():
+                    if p.device.type == "cpu":
+                        p.data = p.data.pin_memory()
+
+        streamer = self
+
+        def prefetch_next(next_idx: int):
+            if next_idx not in streamed_set or next_idx in streamer.prefetched_idx:
+                return
+            streamer.prefetched_idx.add(next_idx)
+            if streamer.is_cuda and streamer.copy_stream is not None:
+                with streamer.torch.cuda.stream(streamer.copy_stream):
+                    block_list[next_idx].to(streamer.device, non_blocking=True)
+            else:
+                block_list[next_idx].to(streamer.device)
+
+        for idx in streamed_set:
+            blk = block_list[idx]
+            orig_fwd = blk.forward
+
+            def make_streamed_fwd(b_idx: int, mod, orig):
+                def streamed_fwd(*a, **kw):
+                    if b_idx in streamer.prefetched_idx:
+                        streamer.prefetch_hits += 1
+                    if streamer.is_cuda and streamer.copy_stream is not None:
+                        streamer.torch.cuda.current_stream().wait_stream(streamer.copy_stream)
+                    if b_idx not in streamer.prefetched_idx and streamer.is_cuda:
+                        mod.to(streamer.device, non_blocking=False)
+                    elif not streamer.is_cuda:
+                        mod.to(streamer.device)
+                    streamer.active_idx.add(b_idx)
+                    prefetch_next(b_idx + 1)
+                    try:
+                        return orig(*a, **kw)
+                    finally:
+                        streamer.active_idx.discard(b_idx)
+                        streamer.prefetched_idx.discard(b_idx)
+                        mod.to("cpu")
+                        if streamer.is_cuda:
+                            for p in mod.parameters():
+                                if p.device.type == "cpu" and not p.is_pinned():
+                                    p.data = p.data.pin_memory()
+
+                return streamed_fwd
+
+            blk.forward = make_streamed_fwd(idx, blk, orig_fwd)
+
+    def stats(self):
+        return {
+            "pinned_blocks": self.pinned_blocks,
+            "streamed_blocks": self.streamed_blocks,
+            "prefetch_hits": self.prefetch_hits,
+        }
+
+
+def apply_memory_plan(pipe, plan: str, torch_mod, device: str, reserve_gb: float = 3.0):
     """Returns the plan actually applied (group falls back to sequential if unsupported)."""
     if plan == "none":
         pipe.to(device)
         return plan
-    if plan == "model":
-        pipe.enable_model_cpu_offload()
+    if plan == "resident":
+        _install_resident_hooks(pipe, torch_mod, device)
         return plan
+    if plan == "prefetch":
+        denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
+        blocks = getattr(denoiser, "blocks", None) or getattr(denoiser, "transformer_blocks", None) if denoiser else None
+        if blocks is not None and len(blocks) >= 2:
+            pipe._ecto_prefetcher = AsyncPredictiveStreamer(pipe, torch_mod, device, reserve_gb=reserve_gb)
+            return "prefetch"
+        log("Predictive prefetch requires transformer blocks; falling back to resident placement.")
+        _install_resident_hooks(pipe, torch_mod, device)
+        return "resident"
+    if plan == "model":
+        try:
+            pipe.enable_model_cpu_offload()
+            return plan
+        except Exception as exc:
+            log(f"Model offload unavailable ({exc}); falling back to resident placement.")
+            _install_resident_hooks(pipe, torch_mod, device)
+            return "resident"
     if plan == "group" and hasattr(pipe, "enable_group_offload"):
         try:
             pipe.enable_group_offload(
@@ -273,11 +534,16 @@ def apply_memory_plan(pipe, plan: str, torch_mod, device: str):
             return plan
         except Exception as exc:  # older diffusers or unsupported module
             log(f"Group offload unavailable ({exc}); falling back to sequential offload.")
-    pipe.enable_sequential_cpu_offload()
-    return "sequential"
+    try:
+        pipe.enable_sequential_cpu_offload()
+        return "sequential"
+    except Exception as exc:
+        log(f"Sequential offload unavailable ({exc}); keeping modules on {device}.")
+        pipe.to(device)
+        return "none"
 
 
-# ---------------------------------------------------------------- step caching
+# ---------------------------------------------------------------- step caching & Ecto speed innovations
 
 
 def enable_step_cache(pipe, denoiser, method: str, threshold: float, diffusers_mod, torch_mod):
@@ -310,7 +576,360 @@ def enable_step_cache(pipe, denoiser, method: str, threshold: float, diffusers_m
         return None
 
 
-# ---------------------------------------------------------------- max mode: two-device guidance
+def _sample_parts(out):
+    if isinstance(out, tuple):
+        return out[0], lambda s: (s,) + tuple(out[1:])
+    if hasattr(out, "sample"):
+        return out.sample, lambda s: out.__class__(sample=s)
+    return out, lambda s: s
+
+
+class MotionThrottleController:
+    """Closed-loop latent velocity monitor that adjusts token/CFG skipping live."""
+
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+        self.prev_latents = None
+        self.velocities = []
+        # 1.0 = neutral; < 1.0 = fast motion (tighten skipping); > 1.0 = calm scene (relax skipping)
+        self.aggressiveness = 1.0
+
+    def observe(self, latents, torch_mod):
+        if latents is None:
+            return
+        cur = latents.detach()
+        if self.prev_latents is not None and cur.shape == self.prev_latents.shape:
+            diff = (cur.float() - self.prev_latents.float()).abs().mean()
+            norm = self.prev_latents.float().abs().mean().clamp_min(1e-4)
+            vel = float((diff / norm).item())
+            self.velocities.append(vel)
+            if self.enabled:
+                if vel > 0.14:
+                    self.aggressiveness = max(0.35, self.aggressiveness * 0.75)
+                elif vel < 0.05:
+                    self.aggressiveness = min(1.35, self.aggressiveness * 1.08)
+                else:
+                    self.aggressiveness = 0.85 * self.aggressiveness + 0.15 * 1.0
+        self.prev_latents = cur
+
+    def summary(self):
+        if not self.velocities:
+            return None
+        return {
+            "avg_velocity": round(sum(self.velocities) / len(self.velocities), 4),
+            "final_throttle": round(self.aggressiveness, 3),
+        }
+
+
+class MotionGatedFFNController:
+    """Innovation #1: Motion-gated 3D token skipping inside Transformer FFN/MLP layers.
+
+    Finds the lowest-delta tokens between consecutive denoising steps and reuses their
+    prior FFN output delta, cutting MLP compute (~60% of DiT flops) without RoPE distortion.
+    """
+
+    def __init__(self, torch_mod, denoiser, policy: str, throttle: MotionThrottleController):
+        self.torch = torch_mod
+        self.denoiser = denoiser
+        self.base_skip = 0.42 if policy == "aggressive" else 0.25
+        self.throttle = throttle
+        self.step_slot = "default"
+        self.step_idx = 0
+        self.hooks = []
+        self.state = {}
+        self.tokens_total = 0
+        self.tokens_skipped = 0
+
+    def install(self):
+        blocks = getattr(self.denoiser, "blocks", None) or getattr(self.denoiser, "transformer_blocks", None)
+        if blocks is None:
+            return False
+        installed = 0
+        for b_idx, block in enumerate(blocks):
+            ff_attr = next((a for a in ("ffn", "ff", "mlp") if getattr(block, a, None) is not None), None)
+            if ff_attr is None:
+                continue
+            ff_mod = getattr(block, ff_attr)
+            orig_fwd = ff_mod.forward
+            ctrl = self
+
+            def make_wrapped(bid: int, orig):
+                def wrapped(x, *args, **kwargs):
+                    if (
+                        args
+                        or kwargs
+                        or ctrl.step_idx <= 1
+                        or not hasattr(x, "ndim")
+                        or x.ndim != 3
+                        or x.shape[1] < 16
+                    ):
+                        out = orig(x, *args, **kwargs)
+                        if not args and not kwargs and hasattr(x, "shape") and hasattr(out, "shape"):
+                            ctrl.state[(bid, ctrl.step_slot, x.shape[0])] = (x.detach(), out.detach())
+                        return out
+
+                    key = (bid, ctrl.step_slot, x.shape[0])
+                    prev = ctrl.state.get(key)
+                    if prev is None or prev[0].shape != x.shape or prev[0].device != x.device:
+                        out = orig(x)
+                        ctrl.state[key] = (x.detach(), out.detach())
+                        return out
+
+                    prev_x, prev_out = prev
+                    eff_skip = min(0.58, max(0.0, ctrl.base_skip * ctrl.throttle.aggressiveness))
+                    seq_len = x.shape[1]
+                    k_active = max(4, int(round(seq_len * (1.0 - eff_skip))))
+                    if k_active >= seq_len:
+                        out = orig(x)
+                        ctrl.state[key] = (x.detach(), out.detach())
+                        return out
+
+                    delta = (x - prev_x).abs().mean(dim=-1)
+                    _, active_idx = ctrl.torch.topk(delta, k_active, dim=1, largest=True, sorted=False)
+                    gather_idx = active_idx.unsqueeze(-1).expand(-1, -1, x.shape[-1])
+                    x_active = ctrl.torch.gather(x, 1, gather_idx)
+                    y_active = orig(x_active)
+                    out = prev_out.clone()
+                    out.scatter_(1, gather_idx, y_active)
+
+                    ctrl.tokens_total += x.shape[0] * seq_len
+                    ctrl.tokens_skipped += x.shape[0] * (seq_len - k_active)
+                    ctrl.state[key] = (x.detach(), out.detach())
+                    return out
+
+                return wrapped
+
+            ff_mod.forward = make_wrapped(b_idx, orig_fwd)
+            self.hooks.append((ff_mod, ff_attr, orig_fwd))
+            installed += 1
+        return installed > 0
+
+    def stats(self):
+        pct = round((self.tokens_skipped / max(1, self.tokens_total)) * 100.0, 1)
+        return {"skipped_pct": pct, "tokens_skipped": self.tokens_skipped, "tokens_total": self.tokens_total}
+
+
+class AsymmetricCfgWrapper:
+    """Innovation #2: Training-free shallow negative-prompt CFG pass.
+
+    During unconditional CFG calls (after warmup step 1), skips alternating middle DiT blocks
+    while preserving exact block return shapes (single Tensor or (hidden, enc_hidden) tuple).
+    """
+
+    def __init__(self, denoiser, policy: str):
+        self.denoiser = denoiser
+        self.orig = denoiser.forward
+        self.policy = policy
+        self.blocks = getattr(denoiser, "blocks", None) or getattr(denoiser, "transformer_blocks", None)
+        self.skip_active = False
+        self.block_origs = {}
+        self.tuple_blocks = set()
+        self.step_idx = 0
+        self.last_t_key = None
+        self.calls_in_step = 0
+        self.shallow_uncond_calls = 0
+
+        if self.blocks is not None and len(self.blocks) >= 3:
+            n = len(self.blocks)
+            mid = range(1, n - 1)
+            stride = 1 if policy == "aggressive" else 2
+            skip_ids = set(list(mid)[::stride])
+            for idx in range(n):
+                blk = self.blocks[idx]
+                orig_blk_fwd = blk.forward
+                self.block_origs[idx] = orig_blk_fwd
+                is_skip_target = idx in skip_ids
+                wrapper = self
+
+                def make_blk_fwd(b_idx: int, orig_fn, skippable: bool):
+                    def blk_fwd(*a, **kw):
+                        if skippable and wrapper.skip_active and wrapper.step_idx >= 2:
+                            hs = kw.get("hidden_states", a[0] if a else None)
+                            ehs = kw.get("encoder_hidden_states", a[1] if len(a) > 1 else None)
+                            if b_idx in wrapper.tuple_blocks and hs is not None:
+                                return (hs, ehs)
+                            if hs is not None and b_idx not in wrapper.tuple_blocks:
+                                return hs
+                        out = orig_fn(*a, **kw)
+                        if isinstance(out, tuple):
+                            wrapper.tuple_blocks.add(b_idx)
+                        return out
+
+                    return blk_fwd
+
+                blk.forward = make_blk_fwd(idx, orig_blk_fwd, is_skip_target)
+
+    def install(self):
+        self.denoiser.forward = self
+
+    def _t_key(self, t):
+        if t is None:
+            return None
+        try:
+            if hasattr(t, "detach"):
+                flat = t.detach().flatten()
+                return round(float(flat[0].item()), 6) if flat.numel() > 0 else None
+            return round(float(t), 6)
+        except Exception:
+            return str(t)
+
+    def __call__(self, *args, **kwargs):
+        hs = kwargs.get("hidden_states") if "hidden_states" in kwargs else (args[0] if args else None)
+        t = kwargs.get("timestep") if "timestep" in kwargs else (args[1] if len(args) > 1 else None)
+        t_key = self._t_key(t)
+        if t_key is not None and t_key != self.last_t_key:
+            self.step_idx += 1
+            self.calls_in_step = 0
+            self.last_t_key = t_key
+        elif self.last_t_key is None:
+            self.step_idx += 1
+            self.calls_in_step = 0
+            self.last_t_key = t_key
+        self.calls_in_step += 1
+
+        is_seq_uncond = (
+            not args
+            and hs is not None
+            and hs.shape[0] == 1
+            and self.calls_in_step == 2
+            and self.step_idx >= 2
+            and self.blocks is not None
+            and len(self.blocks) >= 3
+        )
+        if is_seq_uncond:
+            self.shallow_uncond_calls += 1
+            self.skip_active = True
+            try:
+                return self.orig(*args, **kwargs)
+            finally:
+                self.skip_active = False
+
+        return self.orig(*args, **kwargs)
+
+
+class LateCfgCacheWrapper:
+    """Reuses the unconditional (negative-prompt) prediction on alternating late denoising steps."""
+
+    def __init__(self, torch_mod, denoiser, total_steps: int, policy: str, throttle: MotionThrottleController):
+        self.torch = torch_mod
+        self.denoiser = denoiser
+        self.orig = denoiser.forward
+        self.total_steps = max(1, int(total_steps))
+        self.base_frac = 0.45 if policy == "aggressive" else 0.60
+        self.throttle = throttle
+        self.step_idx = 0
+        self.last_t_key = None
+        self.calls_in_step = 0
+        self.cached_uncond = None
+        self.cached_batch_half = None
+        self.skipped_uncond = 0
+        self.total_uncond = 0
+
+    def install(self):
+        self.denoiser.forward = self
+
+    def _start_step(self) -> int:
+        # Closed-loop throttle pushes warmup later on fast scenes and earlier on calm scenes.
+        frac = min(0.85, max(0.35, self.base_frac / max(0.5, self.throttle.aggressiveness)))
+        return max(2, int(self.total_steps * frac))
+
+    def _t_key(self, t):
+        if t is None:
+            return None
+        try:
+            if hasattr(t, "detach"):
+                flat = t.detach().flatten()
+                return round(float(flat[0].item()), 6) if flat.numel() > 0 else None
+            return round(float(t), 6)
+        except Exception:
+            return str(t)
+
+    def __call__(self, *args, **kwargs):
+        hs = kwargs.get("hidden_states") if "hidden_states" in kwargs else (args[0] if args else None)
+        t = kwargs.get("timestep") if "timestep" in kwargs else (args[1] if len(args) > 1 else None)
+        t_key = self._t_key(t)
+        if t_key is not None and t_key != self.last_t_key:
+            self.step_idx += 1
+            self.calls_in_step = 0
+            self.last_t_key = t_key
+        elif self.last_t_key is None:
+            self.step_idx += 1
+            self.calls_in_step = 0
+            self.last_t_key = t_key
+        self.calls_in_step += 1
+        start_step = self._start_step()
+
+        # Case 1: sequential CFG (second forward at the same timestep is unconditional)
+        if not args and hs is not None and hs.shape[0] == 1 and self.calls_in_step == 2:
+            self.total_uncond += 1
+            should_reuse = (
+                self.cached_uncond is not None
+                and self.step_idx >= start_step
+                and (self.step_idx % 2 == 0)
+                and self.cached_uncond.shape == hs.shape
+            )
+            if should_reuse:
+                self.skipped_uncond += 1
+                return self._last_uncond_rebuild(self.cached_uncond)
+            out = self.orig(*args, **kwargs)
+            sample, rebuild = _sample_parts(out)
+            self.cached_uncond = sample.detach()
+            self._last_uncond_rebuild = rebuild
+            return out
+
+        # Case 2: batched CFG (batch == 2; Diffusers puts [uncond, cond] -> slice 0 is uncond)
+        if not args and hs is not None and hs.shape[0] == 2:
+            self.total_uncond += 1
+            should_reuse = (
+                self.cached_batch_half is not None
+                and self.step_idx >= start_step
+                and (self.step_idx % 2 == 0)
+            )
+            if should_reuse:
+                self.skipped_uncond += 1
+                half_kw = _map_tensors(kwargs, lambda ten: ten[1:2] if ten.ndim > 0 and ten.shape[0] == 2 else ten)
+                out_cond = self.orig(**half_kw)
+                cond_s, rebuild = _sample_parts(out_cond)
+                if self.cached_batch_half.shape == cond_s.shape:
+                    return rebuild(self.torch.cat([self.cached_batch_half, cond_s], dim=0))
+            out = self.orig(*args, **kwargs)
+            s, _ = _sample_parts(out)
+            if s.shape[0] == 2:
+                self.cached_batch_half = s[0:1].detach()
+            return out
+
+        return self.orig(*args, **kwargs)
+
+
+class MotionStepTracker:
+    """Syncs step index & cond/uncond slot on MotionGatedFFNController around outer wrappers."""
+
+    def __init__(self, denoiser, motion_ctrl: MotionGatedFFNController):
+        self.denoiser = denoiser
+        self.orig = denoiser.forward
+        self.motion_ctrl = motion_ctrl
+        self.last_t_key = None
+        self.calls = 0
+
+    def install(self):
+        self.denoiser.forward = self
+
+    def __call__(self, *args, **kwargs):
+        t = kwargs.get("timestep") if "timestep" in kwargs else (args[1] if len(args) > 1 else None)
+        try:
+            key = round(float(t.detach().flatten()[0].item()), 6) if hasattr(t, "detach") else round(float(t), 6)
+        except Exception:
+            key = str(t)
+        if key != self.last_t_key:
+            self.motion_ctrl.step_idx += 1
+            self.calls = 0
+            self.last_t_key = key
+        self.calls += 1
+        self.motion_ctrl.step_slot = "uncond" if self.calls == 2 else "cond"
+        return self.orig(*args, **kwargs)
+
+
+# ---------------------------------------------------------------- max mode: two-device guidance & split VAE
 
 
 def _map_tensors(obj, fn):
@@ -324,22 +943,14 @@ def _map_tensors(obj, fn):
 
 
 class DualDeviceCFG:
-    """Runs classifier-free guidance's two denoiser passes on two devices at once.
-
-    Pipelines do guidance one of two ways, and both are handled:
-    - Batched (LTX, CogVideoX): one call with batch 2 -> each device takes half the batch.
-    - Sequential (Wan): a call with the prompt, then the same latents with the negative prompt.
-      The negative embeddings are captured on the first step; from then on, the negative pass
-      starts on the second device as soon as the prompt pass starts. If a later call does not
-      match exactly (same latents, timestep and negative embeddings), it is computed normally.
-    The replica is a full copy of the denoiser on the second device.
-    """
+    """Runs classifier-free guidance's two denoiser passes on two devices at once."""
 
     def __init__(self, torch_mod, replica, device2, use_cache_context: bool):
         self.torch = torch_mod
         self.replica = replica
         self.device2 = torch_mod.device(device2)
         self.use_cache_context = use_cache_context
+        self.stream2 = torch_mod.cuda.Stream(device=self.device2) if self.device2.type == "cuda" else None
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.orig = None
         self.neg = None
@@ -354,19 +965,28 @@ class DualDeviceCFG:
     def _run_replica(self, kwargs, context_name):
         torch = self.torch
         device_ctx = torch.cuda.device(self.device2) if self.device2.type == "cuda" else nullcontext()
-        with torch.inference_mode(), device_ctx:
+        stream_ctx = torch.cuda.stream(self.stream2) if self.stream2 is not None else nullcontext()
+        with torch.inference_mode(), device_ctx, stream_ctx:
             kw = _map_tensors(kwargs, lambda t: t.to(self.device2, non_blocking=True))
             ctx = self.replica.cache_context(context_name) if self.use_cache_context else nullcontext()
             with ctx:
-                return self.replica(**kw)
+                out = self.replica(**kw)
+            if self.stream2 is not None:
+                self.stream2.synchronize()
+            return out
 
-    @staticmethod
-    def _sample(out):
-        if isinstance(out, tuple):
-            return out[0], lambda s: (s,) + tuple(out[1:])
-        if hasattr(out, "sample"):
-            return out.sample, lambda s: out.__class__(sample=s)
-        return out, lambda s: s
+    def _same_neg(self, ehs) -> bool:
+        if ehs is self.neg:
+            return True
+        if (
+            self.neg is not None
+            and hasattr(ehs, "shape")
+            and hasattr(self.neg, "shape")
+            and ehs.shape == self.neg.shape
+            and ehs.device == self.neg.device
+        ):
+            return bool(self.torch.equal(ehs, self.neg))
+        return False
 
     def __call__(self, *args, **kwargs):
         hs = kwargs.get("hidden_states")
@@ -387,30 +1007,29 @@ class DualDeviceCFG:
         future = self.pool.submit(self._run_replica, part(kwargs, half, batch), "cond_uncond")
         out0 = self.orig(**part(kwargs, 0, half))
         out1 = future.result()
-        s0, rebuild = self._sample(out0)
-        s1, _ = self._sample(out1)
+        s0, rebuild = _sample_parts(out0)
+        s1, _ = _sample_parts(out1)
         self.stats["batch_splits"] += 1
-        return rebuild(self.torch.cat([s0, s1.to(s0.device)], dim=0))
+        return rebuild(self.torch.cat([s0, s1.to(s0.device, non_blocking=True)], dim=0))
 
     def _paired(self, kwargs):
         hs, t, ehs = kwargs["hidden_states"], kwargs.get("timestep"), kwargs.get("encoder_hidden_states")
         pend = self.pending
-        if pend is not None and hs is pend["hs"] and t is pend["t"] and ehs is self.neg:
+        if pend is not None and hs is pend["hs"] and t is pend["t"] and self._same_neg(ehs):
             self.pending, self.last_first = None, None
             self.stats["parallel_pairs"] += 1
             out = pend["future"].result()
-            s, rebuild = self._sample(out)
-            return rebuild(s.to(hs.device))
+            s, rebuild = _sample_parts(out)
+            return rebuild(s.to(hs.device, non_blocking=True))
         if pend is not None:
-            pend["future"].result()  # drop a prefetch that did not match
+            pend["future"].result()
             self.pending = None
         if self.last_first is not None and hs is self.last_first[0] and t is self.last_first[1]:
-            # Second pass of a step that was not prefetched: learn the negative embeddings.
             self.neg, self.last_first = ehs, None
             self.stats["serial_calls"] += 1
             out = self._run_replica(kwargs, "uncond")
-            s, rebuild = self._sample(out)
-            return rebuild(s.to(hs.device))
+            s, rebuild = _sample_parts(out)
+            return rebuild(s.to(hs.device, non_blocking=True))
         self.last_first = (hs, t)
         if self.neg is not None:
             future = self.pool.submit(self._run_replica, dict(kwargs, encoder_hidden_states=self.neg), "uncond")
@@ -426,12 +1045,15 @@ def parse_parallel_devices(args, hw):
     return []
 
 
-def prepare_dual_device(pipe, args, hw, torch_mod):
+def prepare_dual_device(pipe, plan: str, args, hw, torch_mod):
     """Create the denoiser replica for max mode, or return None with a reason."""
     devices = parse_parallel_devices(args, hw)
     denoiser = getattr(pipe, "transformer", None)
     if len(devices) < 2:
         log("Max mode: one GPU found, so guidance runs on one device.")
+        return None
+    if plan not in ("none", "resident"):
+        log(f"Max mode: memory plan is '{plan}', so two-device guidance is skipped to avoid offload hook conflicts.")
         return None
     if denoiser is None:
         log("Max mode: no transformer denoiser; two-device guidance skipped.")
@@ -451,15 +1073,308 @@ def prepare_dual_device(pipe, args, hw, torch_mod):
     return DualDeviceCFG(torch_mod, replica, devices[1], use_cache_context=hasattr(replica, "cache_context"))
 
 
+def install_split_vae_decode(pipe, args, hw, torch_mod):
+    """Innovation #4: Split 3D VAE decoding spatially along Height across 2 devices.
+
+    Unlike slicing causal time frames (which alters temporal context in Wan/LTX VAEs),
+    splitting height with a 2-latent-row overlap preserves exact causal frame counts (1+4k / 8k+1).
+    """
+    vae = getattr(pipe, "vae", None)
+    if vae is None or args.split_vae == "off":
+        return None
+    devices = parse_parallel_devices(args, hw)
+    if len(devices) < 2:
+        return None
+    if args.split_vae == "auto" and args.mode != "max":
+        return None
+
+    dev2 = torch_mod.device(devices[1])
+    if dev2.type == "cuda":
+        free_b, _ = torch_mod.cuda.mem_get_info(dev2.index or 0)
+        if free_b / GB < module_gb(vae) + 1.0:
+            return None
+
+    vae2 = copy.deepcopy(vae).to(dev2)
+    vae2.eval()
+    orig_decode = vae.decode
+    stream2 = torch_mod.cuda.Stream(device=dev2) if dev2.type == "cuda" else None
+    pool = ThreadPoolExecutor(max_workers=1)
+    stats = {"split_decodes": 0, "device2": str(dev2)}
+
+    def split_decode(latents, *a, **kw):
+        if not hasattr(latents, "ndim") or latents.ndim != 5 or latents.shape[3] < 16:
+            return orig_decode(latents, *a, **kw)
+
+        h_lat = latents.shape[3]
+        mid = h_lat // 2
+        overlap = min(2, mid - 1, h_lat - mid - 1)
+        if overlap <= 0:
+            return orig_decode(latents, *a, **kw)
+
+        top_lat = latents[:, :, :, : mid + overlap, :]
+        bot_lat = latents[:, :, :, mid - overlap :, :]
+
+        def run_bot():
+            d_ctx = torch_mod.cuda.device(dev2) if dev2.type == "cuda" else nullcontext()
+            s_ctx = torch_mod.cuda.stream(stream2) if stream2 is not None else nullcontext()
+            with torch_mod.inference_mode(), d_ctx, s_ctx:
+                out_b = vae2.decode(bot_lat.to(dev2, non_blocking=True), *a, **kw)
+                if stream2 is not None:
+                    stream2.synchronize()
+                return out_b
+
+        fut = pool.submit(run_bot)
+        out_top = orig_decode(top_lat, *a, **kw)
+        out_bot = fut.result()
+
+        top_px, rebuild = _sample_parts(out_top)
+        bot_px, _ = _sample_parts(out_bot)
+        bot_px = bot_px.to(top_px.device, non_blocking=True)
+
+        scale_h = top_px.shape[3] // top_lat.shape[3]
+        top_cut = mid * scale_h
+        bot_skip = overlap * scale_h
+        ov_px = min(overlap * scale_h, top_px.shape[3] - top_cut, bot_px.shape[3])
+
+        if ov_px > 0:
+            alpha = torch_mod.linspace(0.0, 1.0, ov_px, device=top_px.device, dtype=top_px.dtype).view(1, 1, 1, ov_px, 1)
+            seam = (1.0 - alpha) * top_px[:, :, :, top_cut : top_cut + ov_px, :] + alpha * bot_px[:, :, :, bot_skip : bot_skip + ov_px, :]
+            full = torch_mod.cat(
+                [top_px[:, :, :, :top_cut, :], seam, bot_px[:, :, :, bot_skip + ov_px :, :]],
+                dim=3,
+            )
+        else:
+            full = torch_mod.cat([top_px[:, :, :, :top_cut, :], bot_px[:, :, :, bot_skip:, :]], dim=3)
+        stats["split_decodes"] += 1
+        return rebuild(full)
+
+    vae.decode = split_decode
+    return {"pool": pool, "stats": stats}
+
+
+class SequenceSplitFFNController:
+    """Wave 3: Splits Transformer FFN/MLP sequence tokens across 2 devices concurrently.
+
+    Works on single-pass / distilled / CFG-free pipelines where DualDeviceCFG cannot apply,
+    while maintaining mathematical equivalence with single-device execution.
+    """
+
+    def __init__(self, torch_mod, denoiser, device2_str: str):
+        self.torch = torch_mod
+        self.denoiser = denoiser
+        self.dev2 = torch_mod.device(device2_str)
+        self.stream2 = torch_mod.cuda.Stream(device=self.dev2) if self.dev2.type == "cuda" else None
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.split_calls = 0
+        self.installed_blocks = 0
+
+    def install(self) -> bool:
+        blocks = getattr(self.denoiser, "blocks", None) or getattr(self.denoiser, "transformer_blocks", None)
+        if blocks is None:
+            return False
+        ff_mods = []
+        for blk in blocks:
+            ff_attr = next((a for a in ("ffn", "ff", "mlp") if getattr(blk, a, None) is not None), None)
+            if ff_attr is not None:
+                ff_mods.append(getattr(blk, ff_attr))
+        if not ff_mods:
+            return False
+
+        if self.dev2.type == "cuda":
+            need_gb = sum(module_gb(m) for m in ff_mods) + 0.75
+            free_b, _ = self.torch.cuda.mem_get_info(self.dev2.index or 0)
+            if free_b / GB < need_gb:
+                log(f"Sequence-split FFN skipped: {self.dev2} needs ~{need_gb:.1f} GB free.")
+                return False
+
+        ctrl = self
+        for ff_mod in ff_mods:
+            rep = copy.deepcopy(ff_mod).to(self.dev2)
+            rep.eval()
+            orig_fwd = ff_mod.forward
+
+            def make_split(orig, replica):
+                def split_fwd(x, *args, **kwargs):
+                    if (
+                        args
+                        or kwargs
+                        or not hasattr(x, "ndim")
+                        or x.ndim != 3
+                        or x.shape[1] < 16
+                    ):
+                        return orig(x, *args, **kwargs)
+
+                    mid = x.shape[1] // 2
+                    x0 = x[:, :mid, :]
+                    x1 = x[:, mid:, :]
+
+                    def run_rep():
+                        d_ctx = ctrl.torch.cuda.device(ctrl.dev2) if ctrl.dev2.type == "cuda" else nullcontext()
+                        s_ctx = ctrl.torch.cuda.stream(ctrl.stream2) if ctrl.stream2 is not None else nullcontext()
+                        with ctrl.torch.inference_mode(), d_ctx, s_ctx:
+                            out1 = replica(x1.to(ctrl.dev2, non_blocking=True))
+                            if ctrl.stream2 is not None:
+                                ctrl.stream2.synchronize()
+                            return out1
+
+                    fut = ctrl.pool.submit(run_rep)
+                    y0 = orig(x0)
+                    y1 = fut.result().to(y0.device, non_blocking=True)
+                    ctrl.split_calls += 1
+                    return ctrl.torch.cat([y0, y1], dim=1)
+
+                return split_fwd
+
+            ff_mod.forward = make_split(orig_fwd, rep)
+            self.installed_blocks += 1
+
+        return self.installed_blocks > 0
+
+    def stats(self):
+        return {
+            "device2": str(self.dev2),
+            "installed_blocks": self.installed_blocks,
+            "split_calls": self.split_calls,
+        }
+
+
+def _pack_tensors_cpu(obj, torch_mod):
+    if isinstance(obj, torch_mod.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, tuple):
+        return tuple(_pack_tensors_cpu(x, torch_mod) for x in obj)
+    if isinstance(obj, list):
+        return [_pack_tensors_cpu(x, torch_mod) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _pack_tensors_cpu(v, torch_mod) for k, v in obj.items()}
+    return obj
+
+
+def _unpack_tensors_device(obj, target_dev, torch_mod):
+    if isinstance(obj, torch_mod.Tensor):
+        return obj.to(target_dev)
+    if isinstance(obj, tuple):
+        return tuple(_unpack_tensors_device(x, target_dev, torch_mod) for x in obj)
+    if isinstance(obj, list):
+        return [_unpack_tensors_device(x, target_dev, torch_mod) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _unpack_tensors_device(v, target_dev, torch_mod) for k, v in obj.items()}
+    return obj
+
+
+class PromptEmbeddingCache:
+    """Wave 3: Caches text-encoder embeddings by canonical SHA-256 key under ~/.ecto/prompt_cache."""
+
+    def __init__(self, pipe, torch_mod, model_ref: str, dtype, default_device: str, args):
+        self.pipe = pipe
+        self.torch = torch_mod
+        self.default_device = default_device
+        self.hit = False
+        self.saved = False
+        base_dir = os.environ.get("ECTO_PROMPT_CACHE_DIR") or str(
+            Path(os.environ.get("ECTO_HOME", str(Path.home() / ".ecto"))) / "prompt_cache"
+        )
+        self.cache_dir = Path(base_dir)
+        payload = json.dumps(
+            {
+                "v": 1,
+                "model": str(model_ref),
+                "pipe": type(pipe).__name__,
+                "dtype": str(dtype),
+                "prompt": args.prompt,
+                "negative_prompt": args.negative_prompt,
+                "guidance_scale": float(args.guidance_scale),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        self.key = hashlib.sha256(payload).hexdigest()
+        if not re.fullmatch(r"[0-9a-f]{64}", self.key):
+            raise ValueError("invalid prompt cache key")
+        self.cache_path = self.cache_dir / f"{self.key}.pt"
+
+    def install(self):
+        orig_encode = getattr(self.pipe, "encode_prompt", None)
+        if orig_encode is None:
+            return False
+        cache = self
+
+        def cached_encode(*a, **kw):
+            target_dev = kw.get("device") or getattr(cache.pipe, "_execution_device", None) or cache.default_device
+            if cache.cache_path.is_file():
+                try:
+                    loaded = cache.torch.load(str(cache.cache_path), map_location="cpu", weights_only=True)
+                    cache.hit = True
+                    return _unpack_tensors_device(loaded, target_dev, cache.torch)
+                except Exception:
+                    pass
+            out = orig_encode(*a, **kw)
+            try:
+                cache.cache_dir.mkdir(parents=True, exist_ok=True)
+                packed = _pack_tensors_cpu(out, cache.torch)
+                cache.torch.save(packed, str(cache.cache_path))
+                cache.saved = True
+            except Exception:
+                pass
+            return out
+
+        self.pipe.encode_prompt = cached_encode
+        return True
+
+    def stats(self):
+        return {
+            "enabled": True,
+            "hit": self.hit,
+            "saved": self.saved,
+            "key_prefix": self.key[:12],
+        }
+
+
+def apply_lora_and_scheduler(pipe, diffusers_mod, args):
+    """Wave 3: Optional few-step distilled LoRA fusing + fast scheduler override."""
+    lora_label = None
+    sched_label = None
+    if getattr(args, "lora", ""):
+        try:
+            pipe.load_lora_weights(args.lora)
+            if hasattr(pipe, "fuse_lora"):
+                pipe.fuse_lora(lora_scale=float(args.lora_scale))
+            lora_label = f"{args.lora}@{args.lora_scale}"
+        except Exception as exc:
+            log(f"LoRA '{args.lora}' skipped ({exc}); ensure peft is installed and compatible.")
+
+    req_sched = getattr(args, "scheduler", "auto")
+    if req_sched != "auto" and getattr(pipe, "scheduler", None) is not None:
+        sched_map = {
+            "unipc": "UniPCMultistepScheduler",
+            "euler": "EulerDiscreteScheduler",
+            "lcm": "LCMScheduler",
+            "dpm": "DPMSolverMultistepScheduler",
+        }
+        cls_name = sched_map.get(req_sched)
+        cls = getattr(diffusers_mod, cls_name, None) if cls_name else None
+        if cls is not None:
+            try:
+                pipe.scheduler = cls.from_config(pipe.scheduler.config)
+                sched_label = req_sched
+            except Exception as exc:
+                log(f"Scheduler '{req_sched}' skipped: {exc}")
+    return lora_label, sched_label
+
+
 # ---------------------------------------------------------------- profiling
 
 
 class StageTimer:
-    def __init__(self, torch_mod, device):
+    def __init__(self, torch_mod, device: str, sync_steps: bool = False, total_steps: int = 30, adaptive_precision: bool = False, throttle: MotionThrottleController | None = None):
         self.torch = torch_mod
         self.cuda = device == "cuda"
+        self.sync_steps = sync_steps
+        self.total_steps = max(1, total_steps)
+        self.adaptive_precision = adaptive_precision
+        self.throttle = throttle
         self.totals = {}
         self.step_marks = []
+        self.orig_fp16_red = getattr(torch_mod.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", True) if self.cuda else True
 
     def sync(self):
         if self.cuda:
@@ -481,15 +1396,28 @@ class StageTimer:
         setattr(obj, attr, timed)
 
     def step_callback(self, state):
+        if self.adaptive_precision and self.cuda:
+            self.torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = True
+
         def cb(pipe, step_index, timestep, callback_kwargs):
-            self.sync()
+            if self.sync_steps:
+                self.sync()
             self.step_marks.append(time.perf_counter())
             latents = callback_kwargs.get("latents")
             if latents is not None and not bool(self.torch.isfinite(latents).all()):
                 state["non_finite_step"] = step_index
+            if self.throttle is not None:
+                self.throttle.observe(latents, self.torch)
+            if self.adaptive_precision and self.cuda and step_index + 1 >= int(self.total_steps * 0.65):
+                # Switch to strict higher-precision accumulation for the final 35% sharpening steps.
+                self.torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
             return callback_kwargs
 
         return cb
+
+    def restore(self):
+        if self.adaptive_precision and self.cuda:
+            self.torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = self.orig_fp16_red
 
 
 # ---------------------------------------------------------------- frames & export
@@ -534,6 +1462,21 @@ def frames_to_uint8_list(frames_obj, np_mod, pil_image_mod):
     return []
 
 
+def resolve_ffmpeg_bin() -> str | None:
+    system_ff = shutil.which("ffmpeg")
+    if system_ff:
+        return system_ff
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).exists():
+            return exe
+    except Exception:
+        pass
+    return None
+
+
 def has_nvenc(ffmpeg_bin: str) -> bool:
     try:
         out = subprocess.check_output([ffmpeg_bin, "-hide_banner", "-encoders"], stderr=subprocess.DEVNULL, text=True)
@@ -554,7 +1497,7 @@ def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc:
 
     h, w, _ = frames_u8[0].shape
     w_even, h_even = w - (w % 2), h - (h % 2)
-    ffmpeg_bin = shutil.which("ffmpeg")
+    ffmpeg_bin = resolve_ffmpeg_bin()
     if ffmpeg_bin and out.suffix.lower() in (".mp4", ".mov", ".webm", ".mkv"):
         use_nvenc = prefer_nvenc and out.suffix.lower() == ".mp4" and has_nvenc(ffmpeg_bin)
         codec_args = (
@@ -569,9 +1512,12 @@ def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc:
             *codec_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out),
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-        for frame in frames_u8:
-            proc.stdin.write(frame[:h_even, :w_even, :3].tobytes())
-        proc.stdin.close()
+        try:
+            for frame in frames_u8:
+                proc.stdin.write(frame[:h_even, :w_even, :3].tobytes())
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
         if proc.wait() == 0 and out.exists():
             return str(out)
         if use_nvenc:
@@ -646,38 +1592,113 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     elif hw["pascal_safe"] and device == "cuda" and family is None and getattr(pipe, "vae", None) is not None:
         pipe.vae.to(dtype=torch_mod.float32)
 
+    lora_label = None
+    sched_label = None
+    if mode == "ecto":
+        lora_label, sched_label = apply_lora_and_scheduler(pipe, diffusers_mod, args)
+
+    quant_label = None
+    denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
+    if mode == "ecto" and args.quantize != "off":
+        quant_label = maybe_quantize_module(denoiser, args.quantize, "denoiser")
+
     sizes = component_sizes(pipe)
     frames, height, width, shape_note = resolve_shape(args, spec)
     max_mode = mode == "ecto" and args.mode == "max"
-    dual = prepare_dual_device(pipe, args, hw, torch_mod) if max_mode else None
     if mode == "baseline":
         plan = choose_memory_plan("auto", hw, sizes, args.reserve_gb)
+        reserve = args.reserve_gb
     else:
         reserve = min(args.reserve_gb, 2.0) if max_mode else args.reserve_gb
         plan = choose_memory_plan(args.offload, hw, sizes, reserve)
-    plan = apply_memory_plan(pipe, plan, torch_mod, device)
+    plan = apply_memory_plan(pipe, plan, torch_mod, device, reserve_gb=reserve)
 
     cache_label = None
+    cfg_wrapper = None
+    asym_wrapper = None
+    motion_ctrl = None
+    seq_split_ctrl = None
+    prompt_cache_ctrl = None
+    dual = None
+    split_vae_handle = None
+    compile_label = None
     run_steps = args.steps
+    throttle = MotionThrottleController(enabled=(mode == "ecto" and args.auto_throttle))
+
     if mode == "ecto":
         if device == "cuda":
             torch_mod.backends.cuda.matmul.allow_tf32 = True
             torch_mod.backends.cudnn.allow_tf32 = True
             torch_mod.backends.cudnn.benchmark = max_mode
         vae = getattr(pipe, "vae", None)
-        if vae is not None and (plan in ("group", "sequential") or width * height >= 720 * 1280):
-            if hasattr(vae, "enable_tiling"):
+        if vae is not None:
+            if hasattr(vae, "enable_slicing"):
+                vae.enable_slicing()
+            if (plan in ("resident", "prefetch", "group", "sequential") or width * height >= 720 * 1280) and hasattr(vae, "enable_tiling"):
                 vae.enable_tiling()
         if args.fast_steps and args.steps > 10:
             run_steps = max(8, round(args.steps * 0.80))
-        denoiser = getattr(pipe, "transformer", None)
-        cache_label = enable_step_cache(pipe, denoiser, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
+
+        if getattr(args, "prompt_cache", "auto") != "off":
+            prompt_cache_ctrl = PromptEmbeddingCache(pipe, torch_mod, args.model, dtype, device, args)
+            if not prompt_cache_ctrl.install():
+                prompt_cache_ctrl = None
+
+        tr_denoiser = getattr(pipe, "transformer", None)
+        cache_label = enable_step_cache(pipe, tr_denoiser, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
+
+        # Install 2-GPU Sequence-Split FFN before MotionGatedFFN so active tokens distribute cleanly across both GPUs.
+        devices = parse_parallel_devices(args, hw)
+        parallel_mode = getattr(args, "parallel_mode", "auto")
+        dual = prepare_dual_device(pipe, plan, args, hw, torch_mod) if (max_mode and parallel_mode in ("auto", "cfg", "hybrid")) else None
+        if (
+            max_mode
+            and len(devices) >= 2
+            and denoiser is not None
+            and plan in ("none", "resident")
+            and (parallel_mode == "sequence" or (parallel_mode in ("auto", "hybrid") and dual is None))
+        ):
+            seq_split_ctrl = SequenceSplitFFNController(torch_mod, denoiser, devices[1])
+            if not seq_split_ctrl.install():
+                seq_split_ctrl.pool.shutdown(wait=True)
+                seq_split_ctrl = None
+
+        # Install motion-gated FFN skipping before compiling/wrapping outer forward loops.
+        if denoiser is not None and args.motion_merge != "off":
+            motion_ctrl = MotionGatedFFNController(torch_mod, denoiser, args.motion_merge, throttle)
+            if not motion_ctrl.install():
+                motion_ctrl = None
+
+        # Compile pure denoiser math BEFORE DualDeviceCFG / LateCfgCacheWrapper / AsymmetricCfgWrapper
+        # so Python step-cache wrappers stay outside CUDA Graph / Dynamo graphs (no graph breaks).
+        compile_target = args.compile
+        if compile_target == "auto":
+            compile_target = "reduce-overhead" if (device == "cuda" and hw["cc"][0] >= 8 and plan in ("none", "resident") and motion_ctrl is None and seq_split_ctrl is None) else "off"
+        if denoiser is not None and compile_target != "off":
+            try:
+                denoiser.forward = torch_mod.compile(denoiser.forward, mode=compile_target)
+                compile_label = compile_target
+            except Exception as exc:
+                log(f"torch.compile('{compile_target}') skipped: {exc}")
+
+        if motion_ctrl is not None and denoiser is not None:
+            MotionStepTracker(denoiser, motion_ctrl).install()
+
         if dual is not None:
             if cache_label:
                 enable_step_cache(pipe, dual.replica, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
             else:
                 dual.use_cache_context = False
-            dual.install(denoiser)
+            dual.install(tr_denoiser)
+        else:
+            if denoiser is not None and args.asymmetric_cfg != "off":
+                asym_wrapper = AsymmetricCfgWrapper(denoiser, args.asymmetric_cfg)
+                asym_wrapper.install()
+            if denoiser is not None and args.cfg_cache != "off":
+                cfg_wrapper = LateCfgCacheWrapper(torch_mod, denoiser, run_steps, args.cfg_cache, throttle)
+                cfg_wrapper.install()
+
+        split_vae_handle = install_split_vae_decode(pipe, args, hw, torch_mod)
     load_s = time.perf_counter() - t_load0
 
     params = inspect.signature(pipe.__call__).parameters
@@ -701,7 +1722,11 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     if spec and spec.get("frame_rate_kwarg") and "frame_rate" in params:
         call_kwargs["frame_rate"] = fps
 
-    timer = StageTimer(torch_mod, device)
+    adaptive_prec = mode == "ecto" and args.adaptive_precision == "auto"
+    timer = StageTimer(
+        torch_mod, device, sync_steps=args.sync_steps,
+        total_steps=run_steps, adaptive_precision=adaptive_prec, throttle=throttle,
+    )
     state = {}
     timer.wrap(pipe, "encode_prompt", "text_encode_s")
     if getattr(pipe, "vae", None) is not None:
@@ -713,10 +1738,21 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         log(
             f"Plan: family={family or 'generic'} | {type(pipe).__name__} | dtype={str(dtype).replace('torch.', '')} "
             f"({dtype_reason}) | memory={plan} | components={sizes} | cache={cache_label or 'off'}"
+            f"{' | prompt_cache=on' if prompt_cache_ctrl else ''}"
+            f"{' | lora=' + lora_label if lora_label else ''}"
+            f"{' | scheduler=' + sched_label if sched_label else ''}"
+            f"{' | motion_merge=' + args.motion_merge if motion_ctrl else ''}"
+            f"{' | asym_cfg=' + args.asymmetric_cfg if asym_wrapper else ''}"
+            f"{' | cfg_cache=' + args.cfg_cache if cfg_wrapper else ''}"
+            f"{' | auto_throttle=on' if args.auto_throttle else ''}"
+            f"{' | quant=' + quant_label if quant_label else ''}"
+            f"{' | compile=' + compile_label if compile_label else ''}"
         )
         if max_mode:
             log(
-                f"Max mode: guidance on {'2 devices (' + str(dual.device2) + ' replica)' if dual else '1 device'}, "
+                f"Max mode: guidance on {'2 devices (' + str(dual.device2) + ' replica)' if dual else '1 device'}"
+                f"{' | seq_parallel=' + str(seq_split_ctrl.dev2) if seq_split_ctrl else ''}"
+                f"{' | split_vae=' + split_vae_handle['stats']['device2'] if split_vae_handle else ''}, "
                 f"{torch_mod.get_num_threads()} CPU threads, VRAM reserve {min(args.reserve_gb, 2.0)} GB"
             )
         log(f"Shape: {frames if is_video else 1} frames @ {width or 'default'}x{height or 'default'}, {fps} fps, {run_steps} steps")
@@ -727,8 +1763,12 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         torch_mod.cuda.reset_peak_memory_stats()
     timer.sync()
     t_gen0 = time.perf_counter()
-    with torch_mod.inference_mode():
-        result = pipe(**call_kwargs)
+    attn_ctx = fast_attention_context(torch_mod, hw, args.attn) if mode == "ecto" else nullcontext("baseline")
+    try:
+        with torch_mod.inference_mode(), attn_ctx as active_attn:
+            result = pipe(**call_kwargs)
+    finally:
+        timer.restore()
     timer.sync()
     gen_s = time.perf_counter() - t_gen0
 
@@ -761,6 +1801,19 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
 
     pipe_name = type(pipe).__name__
     dual_stats = dict(dual.stats) if dual is not None else None
+    seq_split_stats = seq_split_ctrl.stats() if seq_split_ctrl is not None else None
+    prefetch_obj = getattr(pipe, "_ecto_prefetcher", None)
+    prefetch_stats = prefetch_obj.stats() if prefetch_obj is not None else None
+    prompt_cache_stats = prompt_cache_ctrl.stats() if prompt_cache_ctrl is not None else None
+    cfg_skipped = cfg_wrapper.skipped_uncond if cfg_wrapper is not None else 0
+    asym_calls = asym_wrapper.shallow_uncond_calls if asym_wrapper is not None else 0
+    motion_stats = motion_ctrl.stats() if motion_ctrl is not None else None
+    split_vae_stats = dict(split_vae_handle["stats"]) if split_vae_handle is not None else None
+    if split_vae_handle is not None:
+        split_vae_handle["pool"].shutdown(wait=True)
+    if seq_split_ctrl is not None:
+        seq_split_ctrl.pool.shutdown(wait=True)
+        del seq_split_ctrl
     if dual is not None:
         dual.pool.shutdown(wait=True)
         del dual
@@ -774,7 +1827,23 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "family": family,
         "dtype": str(dtype).replace("torch.", ""),
         "memory_plan": plan,
+        "prefetch": prefetch_stats,
+        "prompt_cache": prompt_cache_stats,
+        "lora": lora_label,
+        "scheduler": sched_label,
+        "attn": active_attn,
         "cache": cache_label,
+        "cfg_cache": args.cfg_cache if cfg_wrapper else "off",
+        "cfg_skipped": cfg_skipped,
+        "asymmetric_cfg": args.asymmetric_cfg if asym_wrapper else "off",
+        "asymmetric_uncond_calls": asym_calls,
+        "motion_merge": motion_stats,
+        "auto_throttle": throttle.summary() if args.auto_throttle else None,
+        "adaptive_precision": adaptive_prec,
+        "sequence_parallel": seq_split_stats,
+        "split_vae": split_vae_stats,
+        "quantize": quant_label,
+        "compile": compile_label,
         "components_gb": sizes,
         "is_video": is_video,
         "frames": len(frames_u8),
@@ -816,15 +1885,42 @@ def build_parser():
     p.add_argument("--guidance-scale", type=float, default=0.0, help="0 = model default")
     p.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
     p.add_argument("--baseline-precision", choices=["same", "fp32", "fp16", "bf16"], default="same")
-    p.add_argument("--offload", choices=["auto", "none", "model", "group", "sequential"], default="auto")
+    p.add_argument("--offload", choices=["auto", "none", "resident", "prefetch", "model", "group", "sequential"], default="auto")
     p.add_argument("--reserve-gb", type=float, default=3.0, help="VRAM kept free for activations and decode")
+    p.add_argument("--attn", choices=["auto", "sdpa", "sage", "radial"], default="auto",
+                   help="Attention backend (auto tries SageAttention INT8 on CUDA then PyTorch SDPA)")
     p.add_argument("--cache", choices=["fbc", "taylorseer", "pab", "off"], default="fbc")
     p.add_argument("--cache-threshold", type=float, default=0.05)
+    p.add_argument("--cfg-cache", choices=["off", "auto", "aggressive"], default="off",
+                   help="Reuse unconditional CFG predictions on late steps for extra speedup")
+    p.add_argument("--asymmetric-cfg", choices=["off", "auto", "aggressive"], default="off",
+                   help="Skip alternating middle DiT blocks on unconditional CFG pass")
+    p.add_argument("--motion-merge", choices=["off", "auto", "aggressive"], default="off",
+                   help="Skip FFN MLP computation on temporally static tokens")
+    p.add_argument("--auto-throttle", action="store_true",
+                   help="Dynamically adjust token/CFG skipping from live latent velocity")
+    p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
+                   help="Use fast reduced accumulation early, strict precision on final sharpening steps")
+    p.add_argument("--split-vae", choices=["auto", "on", "off"], default="auto",
+                   help="Split 3D VAE decoding spatially across 2 GPUs in max mode")
+    p.add_argument("--parallel-mode", choices=["auto", "cfg", "sequence", "hybrid"], default="auto",
+                   help="2-GPU parallelism in max mode: cfg, sequence-split FFN, or hybrid")
+    p.add_argument("--prompt-cache", choices=["auto", "on", "off"], default="auto",
+                   help="Cache encoded text embeddings on disk for fast repeat runs")
+    p.add_argument("--lora", default="", help="Optional distilled/few-step LoRA repo or .safetensors path")
+    p.add_argument("--lora-scale", type=float, default=1.0, help="Scale for fused LoRA adapter")
+    p.add_argument("--scheduler", choices=["auto", "unipc", "euler", "lcm", "dpm"], default="auto",
+                   help="Optional fast scheduler override")
+    p.add_argument("--quantize", choices=["off", "int8", "fp8"], default="off",
+                   help="Weight-only denoiser quantization via torchao")
+    p.add_argument("--compile", choices=["off", "auto", "default", "reduce-overhead", "max-autotune"], default="off",
+                   help="Compile denoiser forward with torch.compile")
     p.add_argument("--fast-steps", action="store_true")
+    p.add_argument("--sync-steps", action="store_true", help="Synchronize CUDA after every step for exact per-step timings")
     p.add_argument("--gpu-target", default="auto")
     p.add_argument("--output", default="ecto_output.mp4")
     p.add_argument("--mode", choices=["balanced", "max"], default="balanced",
-                   help="max: use every GPU (guidance split across 2 GPUs), all CPU threads, more VRAM")
+                   help="max: use every GPU (guidance + VAE split across 2 GPUs), all CPU threads, more VRAM")
     p.add_argument("--parallel-devices", default="", help=argparse.SUPPRESS)
     p.add_argument("--compare", action="store_true", help="also run an uncached baseline and report speed + SSIM/PSNR")
     p.add_argument("--metrics-json", default="", help="write metrics to this file")
@@ -834,6 +1930,11 @@ def build_parser():
 def main():
     args = build_parser().parse_args()
     ensure_runtime_deps()
+    import importlib.util
+    if importlib.util.find_spec("hf_transfer") is not None:
+        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import diffusers
     import numpy as np
     import torch

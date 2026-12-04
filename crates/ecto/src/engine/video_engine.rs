@@ -21,7 +21,22 @@ pub struct RunnerTuning {
     pub guidance_scale: f32,
     pub precision: String,
     pub offload: String,
+    pub attn: String,
     pub cache: String,
+    pub cfg_cache: String,
+    pub asymmetric_cfg: String,
+    pub motion_merge: String,
+    pub auto_throttle: bool,
+    pub adaptive_precision: String,
+    pub split_vae: String,
+    pub parallel_mode: String,
+    pub prompt_cache: String,
+    pub lora: String,
+    pub lora_scale: f32,
+    pub scheduler: String,
+    pub quantize: String,
+    pub compile: String,
+    pub sync_steps: bool,
     pub mode: String,
 }
 
@@ -32,8 +47,23 @@ impl Default for RunnerTuning {
             guidance_scale: 0.0,
             precision: "auto".to_string(),
             offload: "auto".to_string(),
+            attn: "auto".to_string(),
             cache: "fbc".to_string(),
-            mode: "balanced".to_string(),
+            cfg_cache: "auto".to_string(),
+            asymmetric_cfg: "auto".to_string(),
+            motion_merge: "auto".to_string(),
+            auto_throttle: true,
+            adaptive_precision: "auto".to_string(),
+            split_vae: "auto".to_string(),
+            parallel_mode: "auto".to_string(),
+            prompt_cache: "auto".to_string(),
+            lora: String::new(),
+            lora_scale: 1.0,
+            scheduler: "auto".to_string(),
+            quantize: "off".to_string(),
+            compile: "off".to_string(),
+            sync_steps: false,
+            mode: "max".to_string(),
         }
     }
 }
@@ -157,10 +187,32 @@ pub fn build_runner_args(opts: &VideoRunOptions<'_>, script: &Path) -> Vec<Strin
         opts.height.to_string(),
         "--seed".into(),
         opts.seed.to_string(),
+        "--attn".into(),
+        t.attn.clone(),
         "--cache".into(),
         t.cache.clone(),
         "--cache-threshold".into(),
         opts.cache_threshold.to_string(),
+        "--cfg-cache".into(),
+        t.cfg_cache.clone(),
+        "--asymmetric-cfg".into(),
+        t.asymmetric_cfg.clone(),
+        "--motion-merge".into(),
+        t.motion_merge.clone(),
+        "--adaptive-precision".into(),
+        t.adaptive_precision.clone(),
+        "--split-vae".into(),
+        t.split_vae.clone(),
+        "--parallel-mode".into(),
+        t.parallel_mode.clone(),
+        "--prompt-cache".into(),
+        t.prompt_cache.clone(),
+        "--scheduler".into(),
+        t.scheduler.clone(),
+        "--quantize".into(),
+        t.quantize.clone(),
+        "--compile".into(),
+        t.compile.clone(),
         "--precision".into(),
         t.precision.clone(),
         "--offload".into(),
@@ -172,6 +224,12 @@ pub fn build_runner_args(opts: &VideoRunOptions<'_>, script: &Path) -> Vec<Strin
         "--output".into(),
         opts.output.to_string_lossy().to_string(),
     ];
+    if !t.lora.is_empty() {
+        args.push("--lora".into());
+        args.push(t.lora.clone());
+        args.push("--lora-scale".into());
+        args.push(t.lora_scale.to_string());
+    }
     if t.guidance_scale > 0.0 {
         args.push("--guidance-scale".into());
         args.push(t.guidance_scale.to_string());
@@ -180,8 +238,14 @@ pub fn build_runner_args(opts: &VideoRunOptions<'_>, script: &Path) -> Vec<Strin
         args.push("--negative-prompt".into());
         args.push(t.negative_prompt.clone());
     }
+    if t.auto_throttle {
+        args.push("--auto-throttle".into());
+    }
     if opts.fast_steps {
         args.push("--fast-steps".into());
+    }
+    if t.sync_steps {
+        args.push("--sync-steps".into());
     }
     if opts.compare {
         args.push("--compare".into());
@@ -192,10 +256,17 @@ pub fn build_runner_args(opts: &VideoRunOptions<'_>, script: &Path) -> Vec<Strin
 pub async fn execute_real_video_pipeline(opts: &VideoRunOptions<'_>) -> Result<(), String> {
     let script = ensure_runner_script()?;
     let python = pick_python_bin();
-    let status = Command::new(python)
-        .args(build_runner_args(opts, &script))
+    let mut cmd = Command::new(python);
+    cmd.args(build_runner_args(opts, &script))
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if std::env::var_os("PYTORCH_CUDA_ALLOC_CONF").is_none() {
+        cmd.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
+    }
+    if std::env::var_os("TOKENIZERS_PARALLELISM").is_none() {
+        cmd.env("TOKENIZERS_PARALLELISM", "false");
+    }
+    let status = cmd
         .status()
         .map_err(|e| format!("Failed to launch {} for video generation: {}", python, e))?;
 
@@ -224,6 +295,14 @@ mod tests {
         let tuning = RunnerTuning {
             guidance_scale: 5.0,
             negative_prompt: "blurry".into(),
+            asymmetric_cfg: "auto".into(),
+            motion_merge: "auto".into(),
+            auto_throttle: true,
+            parallel_mode: "sequence".into(),
+            prompt_cache: "on".into(),
+            lora: "causvid-lora".into(),
+            lora_scale: 0.8,
+            scheduler: "lcm".into(),
             ..RunnerTuning::default()
         };
         let out = PathBuf::from("out.mp4");
@@ -250,12 +329,40 @@ mod tests {
         assert!(joined.contains("--guidance-scale 5"));
         assert!(joined.contains("--negative-prompt blurry"));
         assert!(joined.contains("--cache fbc"));
+        assert!(joined.contains("--asymmetric-cfg auto"));
+        assert!(joined.contains("--motion-merge auto"));
+        assert!(joined.contains("--auto-throttle"));
+        assert!(joined.contains("--parallel-mode sequence"));
+        assert!(joined.contains("--prompt-cache on"));
+        assert!(joined.contains("--lora causvid-lora"));
+        assert!(joined.contains("--scheduler lcm"));
         assert!(joined.ends_with("--compare"));
+    }
+
+    #[test]
+    fn default_tuning_enables_speed_stack() {
+        let t = RunnerTuning::default();
+        assert_eq!(t.mode, "max");
+        assert_eq!(t.offload, "auto");
+        assert_eq!(t.attn, "auto");
+        assert_eq!(t.cache, "fbc");
+        assert_eq!(t.cfg_cache, "auto");
+        assert_eq!(t.asymmetric_cfg, "auto");
+        assert_eq!(t.motion_merge, "auto");
+        assert!(t.auto_throttle);
+        assert_eq!(t.adaptive_precision, "auto");
+        assert_eq!(t.split_vae, "auto");
+        assert_eq!(t.parallel_mode, "auto");
+        assert_eq!(t.prompt_cache, "auto");
     }
 
     #[test]
     fn embedded_runner_is_the_real_video_runtime() {
         assert!(EMBEDDED_VIDEO_RUNNER.contains("VIDEO_FAMILIES"));
+        assert!(EMBEDDED_VIDEO_RUNNER.contains("MotionGatedFFNController"));
+        assert!(EMBEDDED_VIDEO_RUNNER.contains("AsyncPredictiveStreamer"));
+        assert!(EMBEDDED_VIDEO_RUNNER.contains("SequenceSplitFFNController"));
+        assert!(EMBEDDED_VIDEO_RUNNER.contains("PromptEmbeddingCache"));
         assert!(!EMBEDDED_VIDEO_RUNNER.contains("run.app"));
     }
 }

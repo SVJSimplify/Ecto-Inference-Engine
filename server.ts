@@ -1,6 +1,4 @@
-import crypto from 'crypto';
 import express from 'express';
-import fs from 'fs';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import {createServer as createViteServer} from 'vite';
@@ -52,6 +50,15 @@ let activeEngineConfig: EngineConfig = {
   gpuProfile: 'turing-t4',
   kernelFusion: true,
   flashAttention: true,
+  sageAttention: true,
+  motionMerge: true,
+  asymmetricCfg: true,
+  autoThrottle: true,
+  splitVae: true,
+  predictivePrefetch: true,
+  sequenceParallel: true,
+  promptCache: true,
+  fewStepLora: false,
   stepDistillation: true,
   steps: 20,
   frames: 16,
@@ -139,10 +146,12 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
   // Single-file self-contained installer script (curl -fsSL .../install.sh | bash)
   app.get('/install.sh', (req, res) => {
     const crateName = typeof req.query.name === 'string' ? req.query.name : 'ecto';
-    const portNum = Number(req.query.port || 7432);
+    const rawPort = Number(req.query.port || 7432);
+    const serverPort =
+      Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 7432;
     const script = generateSingleInstallerScript({
       crateName,
-      serverPort: Number.isFinite(portNum) ? portNum : 7432,
+      serverPort,
       config: activeEngineConfig,
     });
     res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
@@ -364,6 +373,15 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
       gpuProfile,
       kernelFusion: body.kernel_fusion !== undefined ? Boolean(body.kernel_fusion) : activeEngineConfig.kernelFusion,
       flashAttention: body.flash_attention !== undefined ? Boolean(body.flash_attention) : activeEngineConfig.flashAttention,
+      sageAttention: body.sage_attention !== undefined ? Boolean(body.sage_attention) : activeEngineConfig.sageAttention,
+      motionMerge: body.motion_merge !== undefined ? Boolean(body.motion_merge) : activeEngineConfig.motionMerge,
+      asymmetricCfg: body.asymmetric_cfg !== undefined ? Boolean(body.asymmetric_cfg) : activeEngineConfig.asymmetricCfg,
+      autoThrottle: body.auto_throttle !== undefined ? Boolean(body.auto_throttle) : activeEngineConfig.autoThrottle,
+      splitVae: body.split_vae !== undefined ? Boolean(body.split_vae) : activeEngineConfig.splitVae,
+      predictivePrefetch: body.predictive_prefetch !== undefined ? Boolean(body.predictive_prefetch) : activeEngineConfig.predictivePrefetch,
+      sequenceParallel: body.sequence_parallel !== undefined ? Boolean(body.sequence_parallel) : activeEngineConfig.sequenceParallel,
+      promptCache: body.prompt_cache !== undefined ? Boolean(body.prompt_cache) : activeEngineConfig.promptCache,
+      fewStepLora: body.few_step_lora !== undefined ? Boolean(body.few_step_lora) : activeEngineConfig.fewStepLora,
       stepDistillation: body.step_distillation !== undefined ? Boolean(body.step_distillation) : activeEngineConfig.stepDistillation,
       steps: typeof body.steps === 'number' ? Math.max(2, Math.min(50, body.steps)) : activeEngineConfig.steps,
       frames: mode === 'video' ? (typeof body.frames === 'number' ? Math.max(2, Math.min(120, body.frames)) : model.defaultFrames) : 1,
@@ -479,15 +497,16 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
           'Usage: ecto <command> [options]',
           '',
           'Commands:',
-          '  serve [--port 3000] [--headless]       Start Ecto HTTP daemon',
-          '  pull <hf-repo|url> [--weights]         Pull model from Hugging Face or URL',
+          '  serve [--port 7432] [--headless]       Start Ecto HTTP daemon',
+          '  pull <hf-repo|url> [--all]             Pull model from Hugging Face or URL',
           '  scan [--path <dir>]                    Discover HF, Ollama & Kaggle caches',
           '  import <path> [--name <alias>]         Register any .safetensors/.gguf/.onnx/.pt file',
-          '  run <model> [--steps 6] [--frames 24]  Run image or video inference',
+          '  run <model> [--offload prefetch] [--parallel-mode hybrid] [--prompt-cache on] [--lora <id>] [--motion-merge auto] [--auto-throttle]',
+          '  update                                 Rebuild binary & embedded runtime from GitHub',
           '  list                                   List built-in + pulled + discovered models',
           '  ps                                     Show loaded models & VRAM/RAM/NVMe tiers',
-          '  load <model> [--vram 8] [--ram 32]     Pin model across memory tiers',
-          '  bench [--gpu pascal-2016|turing-t4]    Compare Baseline vs Ecto time & quality',
+          '  load <model> [--vram-gb 16]            Pin model across memory tiers',
+          '  bench [--model wan-1.3b] [--gpu auto]  Compare Baseline vs Ecto time & quality',
         ],
       });
       return;
@@ -647,11 +666,32 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
       const model = modelRegistry.find((m) => m.id === target || m.name === target) ?? modelRegistry[0];
       const stepsIdx = args.indexOf('--steps');
       const steps = stepsIdx !== -1 && args[stepsIdx + 1] ? Number(args[stepsIdx + 1]) : model.distilledSteps;
+      const readFlag = (flag: string) => {
+        const idx = args.indexOf(flag);
+        return idx !== -1 && args[idx + 1] ? args[idx + 1].toLowerCase() : undefined;
+      };
+      const attnVal = readFlag('--attn');
+      const offloadVal = readFlag('--offload');
+      const parallelVal = readFlag('--parallel-mode');
+      const promptCacheVal = readFlag('--prompt-cache');
+      const loraVal = readFlag('--lora');
+      const motionVal = readFlag('--motion-merge');
+      const asymVal = readFlag('--asymmetric-cfg');
+      const splitVal = readFlag('--split-vae');
       const cfg: EngineConfig = {
         ...activeEngineConfig,
         modelId: model.id,
         mode: model.modality,
         steps: Number.isFinite(steps) && steps > 0 ? steps : model.distilledSteps,
+        sageAttention: attnVal ? attnVal === 'auto' || attnVal === 'sage' : activeEngineConfig.sageAttention,
+        predictivePrefetch: offloadVal ? offloadVal === 'prefetch' || offloadVal === 'auto' : activeEngineConfig.predictivePrefetch,
+        sequenceParallel: parallelVal ? parallelVal === 'sequence' || parallelVal === 'hybrid' || parallelVal === 'auto' : activeEngineConfig.sequenceParallel,
+        promptCache: promptCacheVal ? promptCacheVal !== 'off' : activeEngineConfig.promptCache,
+        fewStepLora: loraVal ? true : activeEngineConfig.fewStepLora,
+        motionMerge: motionVal ? motionVal !== 'off' : activeEngineConfig.motionMerge,
+        asymmetricCfg: asymVal ? asymVal !== 'off' : activeEngineConfig.asymmetricCfg,
+        autoThrottle: args.includes('--auto-throttle') ? true : activeEngineConfig.autoThrottle,
+        splitVae: splitVal ? splitVal !== 'off' : activeEngineConfig.splitVae,
       };
       const probe = runRealCpuKernelProbe();
       const perf = estimatePerformanceAndQuality(model, cfg, probe.unfusedMs, probe.fusedMs);
@@ -659,7 +699,7 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
       res.json({
         exitCode: 0,
         lines: [
-          `[ecto] Running ${model.id} (${model.modality}, ${model.resolution}, ${cfg.steps} steps)...`,
+          `[ecto] Running ${model.id} (${model.modality}, ${model.resolution}, ${cfg.steps} steps, prefetch=${cfg.predictivePrefetch}, prompt_cache=${cfg.promptCache}, seq_parallel=${cfg.sequenceParallel}, attn=${cfg.sageAttention ? 'sage/sdpa' : 'sdpa'}, motion_merge=${cfg.motionMerge})...`,
           ...perf.stepTrace.map(
             (s) =>
               `  step ${String(s.step).padStart(2, '0')}/${String(perf.stepTrace.length).padStart(2, '0')} | ${String(s.ectoMs).padStart(6)} ms | cache ${String(s.cacheHitRatio).padStart(4)}% | nvme wait ${s.nvmeWaitMs} ms`

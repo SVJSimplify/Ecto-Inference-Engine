@@ -125,6 +125,60 @@ def main():
         checks["max mode: guidance passes ran in parallel"] = mx["ecto"]["dual_device"]["parallel_pairs"] == 7
         checks["max mode: output identical to single device"] = mx["psnr_db"] == 50.0
 
+        sys.path.insert(0, str(RUNNER.parent))
+        from video_runner import choose_memory_plan, resolve_ffmpeg_bin
+
+        t4_hw = {"device": "cuda", "free_vram_gb": 14.7}
+        wan_sizes = {"transformer": 2.8, "text_encoder": 10.6, "vae": 0.5}
+        checks["t4 picks resident plan instead of model offload"] = choose_memory_plan("auto", t4_hw, wan_sizes, 3.0) == "resident"
+        checks["ffmpeg binary resolved"] = resolve_ffmpeg_bin() is not None
+
+        cfg_res = run(wan, tmp / "wan_cfg.mp4", "--frames", "9", "--cache", "off", "--cfg-cache", "auto")
+        checks["cfg-cache skipped late uncond passes"] = cfg_res["ecto"]["cfg_skipped"] > 0
+
+        innov_res = run(
+            wan, tmp / "wan_innov.mp4", "--frames", "9", "--width", "64", "--height", "64",
+            "--cache", "fbc", "--cache-threshold", "0.05",
+            "--asymmetric-cfg", "auto", "--motion-merge", "auto",
+            "--auto-throttle", "--adaptive-precision", "auto",
+        )
+        ei = innov_res["ecto"]
+        checks["asymmetric-cfg ran shallow uncond passes"] = ei["asymmetric_uncond_calls"] > 0
+        checks["motion-merge skipped FFN tokens"] = (ei.get("motion_merge") or {}).get("tokens_skipped", 0) > 0
+        checks["auto-throttle recorded velocity"] = (ei.get("auto_throttle") or {}).get("final_throttle") is not None
+        checks["adaptive precision recorded"] = ei.get("adaptive_precision") is True
+
+        split_res = run(
+            wan, tmp / "wan_split_vae.mp4", "--frames", "5", "--width", "128", "--height", "128",
+            "--steps", "4", "--cache", "off", "--mode", "max", "--split-vae", "on", "--parallel-devices", "cpu,cpu",
+        )
+        es = split_res["ecto"]
+        checks["split-vae decoded across 2 devices"] = (es.get("split_vae") or {}).get("split_decodes", 0) == 1
+        checks["split-vae preserved causal frame count"] = es["frames"] == 5
+
+        prefetch_res = run(
+            wan, tmp / "wan_prefetch.mp4", "--frames", "5", "--steps", "4",
+            "--cache", "off", "--offload", "prefetch",
+        )
+        ep = prefetch_res["ecto"]
+        checks["prefetch offload activated"] = ep.get("memory_plan") == "prefetch"
+        checks["prefetch streamed blocks"] = (ep.get("prefetch") or {}).get("streamed_blocks", 0) > 0
+
+        seq_res = run(
+            wan, tmp / "wan_seq.mp4", "--frames", "9", "--width", "64", "--height", "64",
+            "--cache", "off", "--mode", "max", "--parallel-mode", "sequence", "--parallel-devices", "cpu,cpu", "--compare",
+        )
+        checks["sequence-parallel split FFN across 2 devices"] = (seq_res["ecto"].get("sequence_parallel") or {}).get("split_calls", 0) > 0
+        checks["sequence-parallel identical to single device"] = seq_res.get("psnr_db") == 50.0
+
+        import os
+        cache_dir = tmp / "prompt_cache_store"
+        os.environ["ECTO_PROMPT_CACHE_DIR"] = str(cache_dir)
+        pc1 = run(wan, tmp / "wan_pc1.mp4", "--frames", "5", "--steps", "4", "--cache", "off", "--prompt-cache", "on")
+        pc2 = run(wan, tmp / "wan_pc2.mp4", "--frames", "5", "--steps", "4", "--cache", "off", "--prompt-cache", "on")
+        checks["prompt-cache saved on 1st run"] = (pc1["ecto"].get("prompt_cache") or {}).get("saved") is True
+        checks["prompt-cache hit on 2nd run"] = (pc2["ecto"].get("prompt_cache") or {}).get("hit") is True
+
         ltx = tmp / "tiny-ltx"
         build_ltx(ltx)
         m2 = run(ltx, tmp / "ltx.mp4", "--frames", "16", "--cache", "fbc")

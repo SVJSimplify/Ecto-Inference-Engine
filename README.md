@@ -2,7 +2,9 @@
 
 **Ecto** is a standalone, speed-first AI inference engine written in **Rust (`wgpu` + `axum` + `clap`)** with a **WebGPU & TypeScript Workbench** for benchmarking kernel fusion, step distillation, temporal frame caching, and tiered VRAM/RAM/NVMe streaming across GPUs from **2016 (GTX 10-series, Tesla P100, AMD Polaris)** to modern **Kaggle/Colab T4, L4, RTX 4090, and Apple Silicon**.
 
-## Single-Command Install
+## Single-Command Install (All Speed Gains Included)
+
+Installs Rust, Vulkan/NVIDIA ICD, the full Python speed stack (`diffusers`, `peft`, `hf_transfer`, `torchao`, and optional CUDA `sageattention`), configures `~/.ecto/prompt_cache`, builds `ecto` with **all Wave 1+2+3 optimizations enabled by default**, and installs `ecto-bench` and `ecto-compare` helpers:
 
 **Terminal (Linux / macOS / WSL2):**
 ```bash
@@ -37,10 +39,12 @@ ecto scan --path /kaggle/input
 ecto import ~/.ollama/models/blobs/sha256-... --name my-ollama-model
 ecto import ./weights/model.safetensors
 
-# 4. Generate real MP4 videos & compare Baseline vs Ecto speed/quality
+# 4. Generate real MP4 videos (all Wave 1+2+3 speedups active automatically) & compare engines
 ecto list
 ecto update           # Rebuild the binary (and its embedded video runtime) from GitHub
 ecto run wan-1.3b --prompt "A sailboat crossing calm fjord waters at dawn, gentle waves, golden light" --compare --output out.mp4
+ecto-compare --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers
+ecto-bench   --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers
 ecto bench --compare --gpu auto
 ecto serve --port 7432 --headless
 ```
@@ -62,29 +66,38 @@ What the runtime decides for you:
 - **Precision:** bf16 only on GPUs that run it natively (sm_80+). On a T4, PyTorch reports bf16 as
   supported through emulation, so Ecto uses fp16. Wan's VAE stays in fp32. NaN/Inf latents stop
   the run with a hint instead of writing a black video.
-- **Memory:** all on GPU, model offload, block-level group offload or sequential offload, chosen
-  from free VRAM and component sizes (`--offload` to override).
-- **Step cache:** Diffusers' First-Block Cache by default (`--cache fbc|taylorseer|pab|off`,
-  `--cache-threshold`). Higher thresholds are faster and drift further from the uncached video.
+- **Memory (`--offload`):** `auto` chooses all-on-GPU (`none`), **`resident`** (runs text encoders
+  on GPU once, evicts them to CPU, and keeps the denoiser + VAE 100% GPU-resident), or
+  **`prefetch`** (double-buffered async block prefetching over pinned RAM + CUDA copy streams
+  for 5B–14B models), with `model`, `group`, or `sequential` fallbacks.
+- **Step cache & kernels:** Diffusers' First-Block Cache (`--cache fbc|taylorseer|pab|off`,
+  `--cache-threshold`), SageAttention `INT8` (`--attn auto|sage|radial|sdpa`), Flash / Memory-Efficient
+  SDPA attention, disk prompt-embedding cache (`--prompt-cache auto|on|off`), optional few-step
+  distilled LoRA fusing + fast scheduler (`--lora`, `--lora-scale`, `--scheduler`), late-step CFG reuse
+  (`--cfg-cache auto|aggressive`), asymmetric shallow negative CFG (`--asymmetric-cfg auto|aggressive`),
+  motion-gated FFN token skipping (`--motion-merge auto|aggressive`), live latent-velocity auto-throttle
+  (`--auto-throttle`), step-adaptive precision (`--adaptive-precision auto`), optional `torchao`
+  quantization (`--quantize int8|fp8`), and `torch.compile` (`--compile auto|reduce-overhead`).
 - **Profiling:** text encode, denoise (per step), VAE decode and export times, peak VRAM, printed
   as `ECTO_METRICS_JSON`. `--compare` adds an uncached baseline with SSIM/PSNR.
 
-### Kaggle (GPU T4 x2)
+### Kaggle (GPU T4 x2) & Engine Comparison
 
 ```bash
-pip install -q -U diffusers transformers accelerate ftfy sentencepiece imageio-ffmpeg
+pip install -q -U diffusers transformers accelerate ftfy sentencepiece imageio imageio-ffmpeg
 git clone https://github.com/SVJSimplify/Ecto-Inference-Engine && cd Ecto-Inference-Engine
 # Without building Rust, call the runtime directly:
 python crates/ecto/src/engine/video_runner.py --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
   --prompt "A sailboat crossing calm fjord waters at dawn" --output out.mp4 --compare
-# Full benchmark table (plain vs First-Block Cache vs TaylorSeer):
+# Internal ablation table (plain vs resident + FBC vs prefetch + asym-cfg + motion-merge vs 2-GPU):
 python bench/kaggle_t4_bench.py --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers
+# Head-to-head comparison vs Vanilla Diffusers and any external engine CLI (Cold, Warm, Peak VRAM, SSIM/PSNR):
+python bench/compare_engines.py --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers
 ```
 
-Add `--mode max` to use every resource: on 2 GPUs (Kaggle T4 x2) the two guidance passes run
-at the same time, one per GPU, with output identical to the single-GPU run. It also keeps more
-of the model in VRAM and uses all CPU threads. Models with two experts (Wan 2.2 A14B) and
-models without guidance stay on one GPU.
+Add `--mode max` to use every resource: on 2 GPUs (Kaggle T4 x2) `--parallel-mode auto|hybrid` runs
+dual-GPU guidance passes concurrently (or activates 2-GPU sequence-split FFN on single-pass/distilled
+models where CFG isn't active), and 3D VAE decoding splits spatially across both GPUs (`--split-vae auto|on|off`).
 
 ### Tests
 

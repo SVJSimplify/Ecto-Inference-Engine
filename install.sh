@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
+# Ecto All-In-One High-Speed Installer (Rust CLI + Vulkan + PyTorch Video Speed Stack)
+# Works on Kaggle (GPU T4 x2 / P100), Google Colab, Ubuntu/Debian, macOS, and WSL2.
 set -euo pipefail
 
 REPO_URL="${ECTO_REPO_URL:-https://github.com/SVJSimplify/Ecto-Inference-Engine}"
+ECTO_HOME_DIR="${ECTO_HOME:-$HOME/.ecto}"
+REPO_SRC_DIR="${ECTO_SRC_DIR:-$ECTO_HOME_DIR/src}"
 
+echo "[1/5] Checking Rust toolchain & system GPU dependencies..."
 if ! command -v cargo >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 fi
@@ -12,27 +17,119 @@ if command -v apt-get >/dev/null 2>&1; then
   SUDO=""
   [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && SUDO="sudo"
   $SUDO apt-get update -qq || true
-  $SUDO apt-get install -y -qq libvulkan1 mesa-vulkan-drivers pkg-config build-essential git ffmpeg || true
+  $SUDO apt-get install -y -qq libvulkan1 mesa-vulkan-drivers pkg-config build-essential git ffmpeg python3-pip || true
   if command -v nvidia-smi >/dev/null 2>&1 && [ ! -f /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
     $SUDO mkdir -p /usr/share/vulkan/icd.d || true
     printf '{\n  "file_format_version": "1.0.0",\n  "ICD": {\n    "library_path": "libGLX_nvidia.so.0",\n    "api_version": "1.3"\n  }\n}\n' | $SUDO tee /usr/share/vulkan/icd.d/nvidia_icd.json >/dev/null || true
   fi
 fi
 
+echo "[2/5] Installing Python Wave 1+2+3 video speed stack (Diffusers, PEFT, hf_transfer, torchao/SageAttention)..."
+PY_BIN=""
+if command -v python3 >/dev/null 2>&1; then
+  PY_BIN="python3"
+elif command -v python >/dev/null 2>&1; then
+  PY_BIN="python"
+fi
+
+pip_install() {
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --system -q "$@" 2>/dev/null || uv pip install -q "$@" && return 0
+  fi
+  "$PY_BIN" -m pip install -q --upgrade "$@" 2>/dev/null || "$PY_BIN" -m pip install -q --upgrade --break-system-packages "$@"
+}
+
+if [ -n "$PY_BIN" ]; then
+  if ! "$PY_BIN" -c "import torch" >/dev/null 2>&1; then
+    pip_install torch || true
+  fi
+  pip_install diffusers transformers accelerate safetensors sentencepiece ftfy imageio imageio-ffmpeg pillow numpy peft hf_transfer || true
+  pip_install torchao || true
+  if [ "${ECTO_SKIP_SAGE:-0}" != "1" ] && command -v nvidia-smi >/dev/null 2>&1 && command -v nvcc >/dev/null 2>&1; then
+    echo "      CUDA compiler detected; installing optional SageAttention INT8 kernel (non-fatal if skipped)..."
+    pip_install --no-build-isolation sageattention || true
+  fi
+else
+  echo "      Warning: python3 not found; Rust CLI will still install, install Python 3.10+ for video generation."
+fi
+
+echo "[3/5] Configuring Ecto caches, prompt-cache directory, and fast allocator environment..."
+mkdir -p "$ECTO_HOME_DIR/prompt_cache" "$ECTO_HOME_DIR/models" "$ECTO_HOME_DIR/bench" "$ECTO_HOME_DIR/tests"
+cat <<'__ECTO_ENV_EOF__' > "$ECTO_HOME_DIR/env.sh"
+# Source this file if running Python scripts directly outside `ecto`
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+export ECTO_PROMPT_CACHE_DIR="${ECTO_PROMPT_CACHE_DIR:-$HOME/.ecto/prompt_cache}"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
+if python3 -c "import hf_transfer" >/dev/null 2>&1; then
+  export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
+fi
+__ECTO_ENV_EOF__
+# shellcheck source=/dev/null
+. "$ECTO_HOME_DIR/env.sh" || true
+
+echo "[4/5] Building & installing Ecto binary + benchmark suite..."
+mkdir -p "$ECTO_HOME_DIR/src/engine"
 if [ -f "Cargo.toml" ] && grep -q 'name = "ecto"' Cargo.toml 2>/dev/null; then
   cargo install --path . --force
+  [ -f "bench/kaggle_t4_bench.py" ] && cp -f bench/kaggle_t4_bench.py "$ECTO_HOME_DIR/bench/" || true
+  [ -f "bench/compare_engines.py" ] && cp -f bench/compare_engines.py "$ECTO_HOME_DIR/bench/" || true
+  [ -f "tests/runner_smoke.py" ] && cp -f tests/runner_smoke.py "$ECTO_HOME_DIR/tests/" || true
+  [ -f "crates/ecto/src/engine/video_runner.py" ] && cp -f crates/ecto/src/engine/video_runner.py "$ECTO_HOME_DIR/src/engine/video_runner.py" || true
 else
-  cargo install --git "$REPO_URL" --force
+  if [ -d "$REPO_SRC_DIR/.git" ]; then
+    git -C "$REPO_SRC_DIR" pull --ff-only || true
+  else
+    rm -rf "$REPO_SRC_DIR"
+    git clone --depth 1 "$REPO_URL" "$REPO_SRC_DIR"
+  fi
+  cargo install --path "$REPO_SRC_DIR" --force
+  cp -f "$REPO_SRC_DIR"/bench/*.py "$ECTO_HOME_DIR/bench/" 2>/dev/null || true
+  cp -f "$REPO_SRC_DIR"/tests/*.py "$ECTO_HOME_DIR/tests/" 2>/dev/null || true
+  [ -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" ] && cp -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" "$ECTO_HOME_DIR/src/engine/video_runner.py" || true
 fi
 
 ECTO_BIN="$(command -v ecto || echo "$HOME/.cargo/bin/ecto")"
+mkdir -p "$HOME/.local/bin"
 if [ -x "$ECTO_BIN" ]; then
-  mkdir -p "$HOME/.local/bin"
   cp -f "$ECTO_BIN" "$HOME/.local/bin/ecto" 2>/dev/null || true
   if [ -w "/usr/local/bin" ]; then
     ln -sf "$ECTO_BIN" "/usr/local/bin/ecto" 2>/dev/null || cp -f "$ECTO_BIN" "/usr/local/bin/ecto"
   fi
 fi
 
+# Install 1-command benchmark & engine leaderboard helpers
+if [ -f "$ECTO_HOME_DIR/bench/kaggle_t4_bench.py" ]; then
+  cat <<'__ECTO_BENCH_EOF__' > "$HOME/.local/bin/ecto-bench"
+#!/usr/bin/env bash
+set -euo pipefail
+ECTO_HOME_DIR="${ECTO_HOME:-$HOME/.ecto}"
+[ -f "$ECTO_HOME_DIR/env.sh" ] && . "$ECTO_HOME_DIR/env.sh" || true
+exec python3 "$ECTO_HOME_DIR/bench/kaggle_t4_bench.py" "$@"
+__ECTO_BENCH_EOF__
+  chmod +x "$HOME/.local/bin/ecto-bench"
+  [ -w "/usr/local/bin" ] && ln -sf "$HOME/.local/bin/ecto-bench" "/usr/local/bin/ecto-bench" 2>/dev/null || true
+fi
+
+if [ -f "$ECTO_HOME_DIR/bench/compare_engines.py" ]; then
+  cat <<'__ECTO_CMP_EOF__' > "$HOME/.local/bin/ecto-compare"
+#!/usr/bin/env bash
+set -euo pipefail
+ECTO_HOME_DIR="${ECTO_HOME:-$HOME/.ecto}"
+[ -f "$ECTO_HOME_DIR/env.sh" ] && . "$ECTO_HOME_DIR/env.sh" || true
+exec python3 "$ECTO_HOME_DIR/bench/compare_engines.py" "$@"
+__ECTO_CMP_EOF__
+  chmod +x "$HOME/.local/bin/ecto-compare"
+  [ -w "/usr/local/bin" ] && ln -sf "$HOME/.local/bin/ecto-compare" "/usr/local/bin/ecto-compare" 2>/dev/null || true
+fi
+
+echo "[5/5] Scanning local models & verifying GPU runtime..."
 "$ECTO_BIN" scan || true
 "$ECTO_BIN" bench --compare --gpu auto
+
+echo ""
+echo "Ecto installed with ALL Wave 1+2+3 speedups enabled by default!"
+echo "Try now:"
+echo "  ecto run wan-1.3b --prompt \"A sailboat crossing calm fjord waters at dawn\" --compare --output out.mp4"
+echo "  ecto-compare --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+echo "  ecto-bench   --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers"

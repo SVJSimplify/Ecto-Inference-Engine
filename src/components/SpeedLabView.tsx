@@ -272,6 +272,168 @@ export const SpeedLabView: React.FC<SpeedLabViewProps> = ({
             />
           </label>
 
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">SageAttention INT8</span>
+              <span className="block text-xs text-slate-500">
+                Quantized QK^T attention with SDPA fallback on T4/RTX
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.sageAttention}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, sageAttention: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">Motion-Gated FFN Merge</span>
+              <span className="block text-xs text-slate-500">
+                Skips MLP compute on temporally static 3D tokens
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.motionMerge}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, motionMerge: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">Asymmetric Shallow CFG</span>
+              <span className="block text-xs text-slate-500">
+                Skips alternating middle DiT blocks on uncond pass
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.asymmetricCfg}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, asymmetricCfg: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">Closed-Loop Auto-Throttle</span>
+              <span className="block text-xs text-slate-500">
+                Tightens skipping on fast motion, relaxes on calm scenes
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.autoThrottle}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, autoThrottle: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">Async Block Prefetch</span>
+              <span className="block text-xs text-slate-500">
+                Double-buffers oversized transformer blocks over PCIe streams
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.predictivePrefetch}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, predictivePrefetch: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">Prompt Embedding Cache</span>
+              <span className="block text-xs text-slate-500">
+                Skips 10GB T5/UMT5 encoding on repeat prompts
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.promptCache}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, promptCache: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">Few-Step Distilled LoRA</span>
+              <span className="block text-xs text-slate-500">
+                Fuses CausVid/LCM consistency LoRA for 4–6 step generation
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.fewStepLora}
+              onChange={(e) => {
+                const enabled = e.target.checked;
+                onChangeConfig((prev) => ({
+                  ...prev,
+                  fewStepLora: enabled,
+                  steps: enabled ? 4 : (prev.stepDistillation ? selectedModel.distilledSteps : selectedModel.defaultSteps),
+                }));
+              }}
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          {config.mode === 'video' && (
+            <>
+              <label className="flex items-start justify-between gap-3 cursor-pointer">
+                <div>
+                  <span className="block text-sm font-medium text-slate-800">2-GPU Sequence-Split FFN</span>
+                  <span className="block text-xs text-slate-500">
+                    Splits transformer FFN tokens across dual GPUs in single-pass mode
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={config.sequenceParallel}
+                  onChange={(e) =>
+                    onChangeConfig((prev) => ({...prev, sequenceParallel: e.target.checked}))
+                  }
+                  className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 cursor-pointer">
+                <div>
+                  <span className="block text-sm font-medium text-slate-800">2-GPU Spatial 3D VAE Split</span>
+                  <span className="block text-xs text-slate-500">
+                    Splits latent height across dual GPUs with overlap seam
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={config.splitVae}
+                  onChange={(e) =>
+                    onChangeConfig((prev) => ({...prev, splitVae: e.target.checked}))
+                  }
+                  className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                />
+              </label>
+            </>
+          )}
+
           {/* Steps Slider */}
           <div className="pt-1">
             <div className="flex items-center justify-between text-xs mb-1">
@@ -396,6 +558,15 @@ export const SpeedLabView: React.FC<SpeedLabViewProps> = ({
                 ...prev,
                 kernelFusion: true,
                 flashAttention: true,
+                sageAttention: true,
+                motionMerge: true,
+                asymmetricCfg: true,
+                autoThrottle: true,
+                splitVae: true,
+                predictivePrefetch: true,
+                sequenceParallel: true,
+                promptCache: true,
+                fewStepLora: false,
                 stepDistillation: true,
                 steps: selectedModel.distilledSteps,
                 frameCacheThreshold: 0.07,

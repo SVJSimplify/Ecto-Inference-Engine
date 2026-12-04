@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Compare Ecto head-to-head against Vanilla Diffusers and external engines.
+
+Locks model, prompt, resolution, frame count, steps, and seed across every contender,
+separates cold vs. warm runs, polls peak VRAM, and scores output frames with SSIM / PSNR
+against the uncached Vanilla Diffusers reference.
+
+Example (Kaggle T4 / RTX workstation):
+    python bench/compare_engines.py --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers
+
+Include external engines (ComfyUI headless, FastVideo, Wan2GP, xDiT, etc.) via --external:
+    python bench/compare_engines.py \
+      --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
+      --external "FastVideo=fastvideo-cli --model {model} --prompt {prompt} --seed {seed} --output {output}"
+"""
+
+import argparse
+import json
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNNER = next(
+    (
+        p
+        for p in (
+            ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
+            ROOT / "src" / "engine" / "video_runner.py",
+        )
+        if p.exists()
+    ),
+    ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
+)
+sys.path.insert(0, str(RUNNER.parent))
+
+
+def read_frames(path: str):
+    import imageio.v3 as iio
+
+    return [frame for frame in iio.imiter(path)]
+
+
+def _poll_nvidia_smi_peak(stop_event: threading.Event, peak_holder: dict):
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return
+    while not stop_event.is_set():
+        try:
+            out = subprocess.check_output(
+                [smi, "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            vals = [float(line.strip()) for line in out.splitlines() if line.strip()]
+            if vals:
+                peak_holder["mb"] = max(peak_holder["mb"], max(vals))
+        except Exception:
+            break
+        stop_event.wait(0.25)
+
+
+def run_ecto_variant(label: str, extra_args: list[str], args, out_dir: Path, run_idx: int):
+    slug = label.lower().replace(" ", "_").replace("+", "").replace("(", "").replace(")", "")
+    out_mp4 = out_dir / f"{slug}_r{run_idx}.mp4"
+    metrics_json = out_dir / f"{slug}_r{run_idx}.json"
+    cmd = [
+        sys.executable,
+        str(RUNNER),
+        "--model",
+        args.model,
+        "--prompt",
+        args.prompt,
+        "--steps",
+        str(args.steps),
+        "--frames",
+        str(args.frames),
+        "--width",
+        str(args.width),
+        "--height",
+        str(args.height),
+        "--seed",
+        str(args.seed),
+        "--output",
+        str(out_mp4),
+        "--metrics-json",
+        str(metrics_json),
+        *extra_args,
+    ]
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd)
+    wall_s = round(time.perf_counter() - t0, 2)
+    if proc.returncode != 0 or not metrics_json.exists():
+        return {"label": label, "error": f"exit {proc.returncode}", "wall_s": wall_s}
+    payload = json.loads(metrics_json.read_text())["ecto"]
+    payload["label"] = label
+    payload["wall_s"] = wall_s
+    return payload
+
+
+def run_external_variant(spec: str, args, out_dir: Path, run_idx: int):
+    if "=" not in spec:
+        raise ValueError(f"Invalid --external format '{spec}'; expected Name=command")
+    label, template = spec.split("=", 1)
+    label = label.strip()
+    slug = label.lower().replace(" ", "_")
+    out_mp4 = out_dir / f"ext_{slug}_r{run_idx}.mp4"
+    formatted = template.format(
+        model=shlex.quote(args.model),
+        prompt=shlex.quote(args.prompt),
+        steps=args.steps,
+        frames=args.frames,
+        width=args.width,
+        height=args.height,
+        seed=args.seed,
+        output=shlex.quote(str(out_mp4)),
+    )
+    cmd = shlex.split(formatted)
+
+    stop_evt = threading.Event()
+    peak = {"mb": 0.0}
+    poller = threading.Thread(target=_poll_nvidia_smi_peak, args=(stop_evt, peak), daemon=True)
+    poller.start()
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, shell=False)
+    wall_s = round(time.perf_counter() - t0, 2)
+    stop_evt.set()
+    poller.join(timeout=1.0)
+
+    if proc.returncode != 0 or not out_mp4.exists():
+        return {"label": label, "error": f"exit {proc.returncode}", "wall_s": wall_s}
+    return {
+        "label": label,
+        "wall_s": wall_s,
+        "gen_s": wall_s,
+        "text_encode_s": "-",
+        "denoise_s": "-",
+        "vae_decode_s": "-",
+        "peak_vram_mb": round(peak["mb"], 1),
+        "saved_path": str(out_mp4),
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description="Ecto vs External Engines Leaderboard")
+    p.add_argument("--model", default="Wan-AI/Wan2.1-T2V-1.3B-Diffusers")
+    p.add_argument("--prompt", default="A wooden sailboat crossing calm fjord waters at dawn, gentle waves, cinematic")
+    p.add_argument("--steps", type=int, default=30)
+    p.add_argument("--frames", type=int, default=33)
+    p.add_argument("--width", type=int, default=832)
+    p.add_argument("--height", type=int, default=480)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--runs", type=int, default=2, help="Run twice by default to separate cold (run 1) vs warm (best/last)")
+    p.add_argument("--out", default="ecto_compare")
+    p.add_argument("--external", action="append", default=[], help='External contender: "Name=cmd --model {model} ... --output {output}"')
+    args = p.parse_args()
+
+    import numpy as np
+    from video_runner import compute_video_metrics
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    contenders = [
+        ("Vanilla Diffusers (uncached model offload)", ["--cache", "off", "--offload", "model", "--attn", "sdpa", "--prompt-cache", "off"]),
+        ("Diffusers + SDPA Resident", ["--cache", "off", "--offload", "resident", "--attn", "sdpa", "--prompt-cache", "off"]),
+        ("Ecto Balanced (Wave 1+2+3)", ["--cache", "fbc", "--cache-threshold", "0.05", "--attn", "auto", "--asymmetric-cfg", "auto", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--prompt-cache", "on"]),
+        ("Ecto Max (2-GPU + Split VAE + Hybrid)", ["--mode", "max", "--parallel-mode", "hybrid", "--split-vae", "on", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--prompt-cache", "on"]),
+    ]
+
+    summary_rows = []
+    json_records = []
+    ref_frames = None
+    ref_warm_s = None
+
+    for label, flags in contenders:
+        runs = [run_ecto_variant(label, flags, args, out_dir, i + 1) for i in range(max(1, args.runs))]
+        valid = [r for r in runs if "error" not in r]
+        if not valid:
+            summary_rows.append(f"| {label} | failed ({runs[0].get('error')}) | | | | | |")
+            json_records.append({"label": label, "runs": runs})
+            continue
+        cold = valid[0]
+        warm = valid[-1]
+        if ref_frames is None:
+            ref_frames = read_frames(warm["saved_path"])
+            ref_warm_s = warm["gen_s"]
+            ssim, psnr = ("ref", "ref")
+        else:
+            ssim, psnr = compute_video_metrics(ref_frames, read_frames(warm["saved_path"]), np)
+        speedup = round(ref_warm_s / max(0.01, warm["gen_s"]), 2) if ref_warm_s else "-"
+        summary_rows.append(
+            f"| {label} | {cold['gen_s']}s | {warm['gen_s']}s | {warm['text_encode_s']}s / {warm['denoise_s']}s / {warm['vae_decode_s']}s | "
+            f"{speedup}x | {warm['peak_vram_mb']:.0f} MB | {ssim} / {psnr} |"
+        )
+        json_records.append({"label": label, "cold": cold, "warm": warm, "speedup_x": speedup, "ssim": ssim, "psnr": psnr})
+
+    for spec in args.external:
+        runs = [run_external_variant(spec, args, out_dir, i + 1) for i in range(max(1, args.runs))]
+        valid = [r for r in runs if "error" not in r]
+        if not valid:
+            label = spec.split("=", 1)[0].strip()
+            summary_rows.append(f"| {label} (external) | failed ({runs[0].get('error')}) | | | | | |")
+            json_records.append({"label": label, "external": True, "runs": runs})
+            continue
+        cold = valid[0]
+        warm = valid[-1]
+        ssim, psnr = compute_video_metrics(ref_frames, read_frames(warm["saved_path"]), np) if ref_frames is not None else ("-", "-")
+        speedup = round(ref_warm_s / max(0.01, warm["gen_s"]), 2) if ref_warm_s else "-"
+        summary_rows.append(
+            f"| {warm['label']} (external) | {cold['gen_s']}s | {warm['gen_s']}s | - | {speedup}x | {warm['peak_vram_mb']:.0f} MB | {ssim} / {psnr} |"
+        )
+        json_records.append({"label": warm["label"], "external": True, "cold": cold, "warm": warm, "speedup_x": speedup, "ssim": ssim, "psnr": psnr})
+
+    header = (
+        f"# Ecto Multi-Engine Comparison\n\n"
+        f"Model {args.model} · {args.frames} frames @ {args.width}x{args.height} · {args.steps} steps · seed {args.seed}\n\n"
+        "| Engine / Preset | Cold (s) | Warm (s) | Stages (Enc / Denoise / VAE) | Speed vs Vanilla | Peak VRAM | SSIM % / PSNR dB |\n"
+        "|---|---|---|---|---|---|---|"
+    )
+    report = header + "\n" + "\n".join(summary_rows) + "\n"
+    (out_dir / "compare_results.md").write_text(report)
+    (out_dir / "compare_results.json").write_text(json.dumps(json_records, indent=2))
+    print("\n" + report)
+
+
+if __name__ == "__main__":
+    main()

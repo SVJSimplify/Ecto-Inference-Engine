@@ -75,16 +75,61 @@ enum Commands {
         /// auto | fp32 | fp16 | bf16 (auto never picks emulated bf16, e.g. on a T4)
         #[arg(long, default_value = "auto")]
         precision: String,
-        /// auto | none | model | group | sequential
+        /// auto | none | resident | prefetch | model | group | sequential
         #[arg(long, default_value = "auto")]
         offload: String,
+        /// Attention kernel: auto | sdpa | sage | radial
+        #[arg(long, default_value = "auto")]
+        attn: String,
         /// Step cache: fbc | taylorseer | pab | off
         #[arg(long, default_value = "fbc")]
         cache: String,
         #[arg(long, default_value_t = 0.05)]
         cache_threshold: f32,
-        /// balanced | max (max: guidance split across 2 GPUs, all CPU threads, more VRAM)
-        #[arg(long, default_value = "balanced")]
+        /// Late-step unconditional CFG reuse: off | auto | aggressive
+        #[arg(long, default_value = "auto")]
+        cfg_cache: String,
+        /// Shallow middle-block skip for unconditional CFG pass: off | auto | aggressive
+        #[arg(long, default_value = "auto")]
+        asymmetric_cfg: String,
+        /// Motion-gated FFN token skip: off | auto | aggressive
+        #[arg(long, default_value = "auto")]
+        motion_merge: String,
+        /// Dynamically adjust skipping from live latent velocity (enabled by default)
+        #[arg(long, default_value_t = false)]
+        auto_throttle: bool,
+        /// Disable dynamic latent-velocity auto-throttling
+        #[arg(long, default_value_t = false)]
+        no_auto_throttle: bool,
+        /// Step-adaptive reduced accumulation early, strict late: off | auto
+        #[arg(long, default_value = "auto")]
+        adaptive_precision: String,
+        /// Split 3D VAE decoding spatially across 2 GPUs in max mode: auto | on | off
+        #[arg(long, default_value = "auto")]
+        split_vae: String,
+        /// 2-GPU parallelism in max mode: auto | cfg | sequence | hybrid
+        #[arg(long, default_value = "auto")]
+        parallel_mode: String,
+        /// Disk prompt-embedding cache: auto | on | off
+        #[arg(long, default_value = "auto")]
+        prompt_cache: String,
+        /// Optional few-step distilled LoRA repo or .safetensors path
+        #[arg(long, default_value = "")]
+        lora: String,
+        /// Scale applied when fusing --lora
+        #[arg(long, default_value_t = 1.0)]
+        lora_scale: f32,
+        /// Optional fast scheduler override: auto | unipc | euler | lcm | dpm
+        #[arg(long, default_value = "auto")]
+        scheduler: String,
+        /// Weight-only denoiser quantization (via torchao): off | int8 | fp8
+        #[arg(long, default_value = "off")]
+        quantize: String,
+        /// torch.compile denoiser mode: off | auto | default | reduce-overhead | max-autotune
+        #[arg(long, default_value = "off")]
+        compile: String,
+        /// balanced | max (max: 2-GPU guidance/sequence + VAE split, all CPU threads, more VRAM)
+        #[arg(long, default_value = "max")]
         mode: String,
         #[arg(long, default_value = "auto")]
         gpu: GpuTargetArg,
@@ -94,6 +139,8 @@ enum Commands {
         compare: bool,
         #[arg(long, default_value_t = false)]
         fast_steps: bool,
+        #[arg(long, default_value_t = false)]
+        sync_steps: bool,
         /// Kept for compatibility; the runner is always the one built into the binary
         #[arg(long, default_value_t = false, hide = true)]
         offline: bool,
@@ -118,7 +165,7 @@ enum Commands {
         #[arg(long, default_value_t = 32.0)]
         ram_gb: f32,
     },
-    /// Compare Baseline vs Ecto Time and Quality on your GPU (supports 2016+ GPUs)
+    /// Compare Baseline vs Ecto Time and Quality on your GPU (pass a model alias like wan-1.3b for full video benchmark)
     Bench {
         #[arg(long, default_value = "ecto-video-7b-24fps")]
         model: String,
@@ -219,13 +266,29 @@ async fn main() {
             guidance_scale,
             precision,
             offload,
+            attn,
             cache,
             cache_threshold,
+            cfg_cache,
+            asymmetric_cfg,
+            motion_merge,
+            auto_throttle,
+            no_auto_throttle,
+            adaptive_precision,
+            split_vae,
+            parallel_mode,
+            prompt_cache,
+            lora,
+            lora_scale,
+            scheduler,
+            quantize,
+            compile,
             mode,
             gpu,
             output,
             compare,
             fast_steps,
+            sync_steps,
             offline,
             plan_only,
         } => {
@@ -234,7 +297,22 @@ async fn main() {
                 guidance_scale,
                 precision,
                 offload,
+                attn,
                 cache,
+                cfg_cache,
+                asymmetric_cfg,
+                motion_merge,
+                auto_throttle: !no_auto_throttle || auto_throttle,
+                adaptive_precision,
+                split_vae,
+                parallel_mode,
+                prompt_cache,
+                lora,
+                lora_scale,
+                scheduler,
+                quantize,
+                compile,
+                sync_steps,
                 mode,
             };
             let runtime = EctoRuntime::init(true, gpu, TierBudget::default()).await;
@@ -286,7 +364,7 @@ async fn main() {
             compare,
         } => {
             let runtime = EctoRuntime::init(true, gpu, TierBudget::default()).await;
-            runtime.run_benchmark(&model, compare).await;
+            runtime.run_benchmark(&model, compare, gpu).await;
         }
     }
 }
