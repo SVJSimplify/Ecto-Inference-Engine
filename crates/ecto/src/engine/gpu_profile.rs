@@ -3,7 +3,7 @@ use crate::engine::format_loader::{
 };
 use crate::engine::frame_cache::TemporalFrameCache;
 use crate::engine::memory_tier::TierBudget;
-use crate::engine::video_engine::{execute_real_video_pipeline, VideoRunOptions};
+use crate::engine::video_engine::{execute_real_video_pipeline, RunnerTuning, VideoRunOptions};
 use clap::ValueEnum;
 use rayon::prelude::*;
 use std::path::Path;
@@ -174,6 +174,7 @@ impl EctoRuntime {
         output: &Path,
         compare: bool,
         plan_only: bool,
+        tuning: &RunnerTuning,
     ) {
         println!("[ecto] Adapter : {}", self.adapter_label);
         println!("[ecto] Shader  : {}", self.shader_profile_name());
@@ -208,6 +209,7 @@ impl EctoRuntime {
             output.display()
         );
 
+        let _ = offline; // runner is always embedded; no network sync
         let is_builtin_preset = model.starts_with("ecto-") && resolved.is_none();
         if !plan_only && !is_builtin_preset {
             let opts = VideoRunOptions {
@@ -222,10 +224,10 @@ impl EctoRuntime {
                 seed,
                 cache_threshold: threshold,
                 fast_steps,
-                offline,
                 gpu_target: gpu_target.as_str(),
                 output,
                 compare,
+                tuning,
             };
             match execute_real_video_pipeline(&opts).await {
                 Ok(()) => return,
@@ -242,7 +244,7 @@ impl EctoRuntime {
                 model
             );
             println!(
-                "[ecto] To generate a real MP4 video, pull or pass a real model repo, e.g.:\n  ecto run Wan-AI/Wan2.1-T2V-1.3B-Diffusers --prompt \"{}\" --frames 17 --compare --output {}",
+                "[ecto] To generate a real MP4 video, pull or pass a real model repo, e.g.:\n  ecto run wan-1.3b --prompt \"{}\" --compare --output {}",
                 prompt,
                 output.display()
             );

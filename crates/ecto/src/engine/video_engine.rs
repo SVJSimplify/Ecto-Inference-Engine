@@ -2,13 +2,41 @@ use crate::engine::format_loader::{ecto_home_dir, LocalModelRecord};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 const EMBEDDED_VIDEO_RUNNER: &str = include_str!("video_runner.py");
-const DEFAULT_UPDATE_SERVER: &str =
-    "https://ais-pre-ugedlmdkrgtw5ys6rgjvcn-840646058468.asia-southeast1.run.app";
-const GITHUB_RUNNER_FALLBACK: &str =
-    "https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main/crates/ecto/src/engine/video_runner.py";
+/// Short names for video models that run well on 16 GB GPUs such as a Kaggle T4.
+const MODEL_ALIASES: &[(&str, &str)] = &[
+    ("wan-1.3b", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"),
+    ("wan2.1-1.3b", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"),
+    ("wan2.2-5b", "Wan-AI/Wan2.2-TI2V-5B-Diffusers"),
+    ("ltx", "Lightricks/LTX-Video"),
+    ("ltx-video", "Lightricks/LTX-Video"),
+    ("cogvideox-2b", "THUDM/CogVideoX-2b"),
+];
+
+/// Runner settings that pass straight through to video_runner.py.
+#[derive(Debug, Clone)]
+pub struct RunnerTuning {
+    pub negative_prompt: String,
+    pub guidance_scale: f32,
+    pub precision: String,
+    pub offload: String,
+    pub cache: String,
+    pub mode: String,
+}
+
+impl Default for RunnerTuning {
+    fn default() -> Self {
+        Self {
+            negative_prompt: String::new(),
+            guidance_scale: 0.0,
+            precision: "auto".to_string(),
+            offload: "auto".to_string(),
+            cache: "fbc".to_string(),
+            mode: "balanced".to_string(),
+        }
+    }
+}
 
 pub struct VideoRunOptions<'a> {
     pub model_ref: &'a str,
@@ -22,105 +50,39 @@ pub struct VideoRunOptions<'a> {
     pub seed: u64,
     pub cache_threshold: f32,
     pub fast_steps: bool,
-    pub offline: bool,
     pub gpu_target: &'a str,
     pub output: &'a Path,
     pub compare: bool,
+    pub tuning: &'a RunnerTuning,
 }
 
-fn fnv1a_hex(data: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in data {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{:016x}", hash)
+pub fn resolve_model_alias(model: &str) -> &str {
+    let lower = model.to_ascii_lowercase();
+    MODEL_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == lower)
+        .map(|(_, repo)| *repo)
+        .unwrap_or(model)
 }
 
 fn runner_script_path() -> PathBuf {
     ecto_home_dir().join("runtime").join("ecto_video_runner.py")
 }
 
+/// Writes the runner compiled into this binary. Remote hot-updates were removed: the runner
+/// executes with the user's privileges, so it only changes when the signed-off binary does
+/// (`ecto update` rebuilds from the GitHub repo).
 fn ensure_runner_script() -> Result<PathBuf, String> {
-    let runtime_dir = ecto_home_dir().join("runtime");
-    fs::create_dir_all(&runtime_dir).map_err(|e| format!("Failed creating runtime dir: {}", e))?;
     let script_path = runner_script_path();
-    let embedded_hash_path = runtime_dir.join("embedded.hash");
-    let current_emb_hash = fnv1a_hex(EMBEDDED_VIDEO_RUNNER.as_bytes());
-    let prev_emb_hash = fs::read_to_string(&embedded_hash_path).unwrap_or_default();
-
-    // Only write embedded script when missing or after a fresh Rust binary compile,
-    // so live hot-updated scripts from `ecto update` / auto-sync are preserved.
-    if !script_path.exists() || prev_emb_hash.trim() != current_emb_hash {
+    if let Some(dir) = script_path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("Failed creating runtime dir: {}", e))?;
+    }
+    let current = fs::read(&script_path).unwrap_or_default();
+    if current != EMBEDDED_VIDEO_RUNNER.as_bytes() {
         fs::write(&script_path, EMBEDDED_VIDEO_RUNNER)
             .map_err(|e| format!("Failed writing embedded video runner: {}", e))?;
-        let _ = fs::write(&embedded_hash_path, current_emb_hash);
     }
     Ok(script_path)
-}
-
-fn candidate_runner_urls() -> Vec<String> {
-    let mut urls = Vec::new();
-    if let Ok(custom) = std::env::var("ECTO_UPDATE_URL") {
-        let base = custom.trim().trim_end_matches('/');
-        if !base.is_empty() {
-            if base.ends_with(".py") {
-                urls.push(base.to_string());
-            } else {
-                urls.push(format!("{}/update/video_runner.py", base));
-            }
-        }
-    }
-    urls.push(format!("{}/update/video_runner.py", DEFAULT_UPDATE_SERVER));
-    urls.push(GITHUB_RUNNER_FALLBACK.to_string());
-    urls
-}
-
-/// Checks the Ecto update server (or GitHub raw fallback) for a newer video_runner.py and hot-swaps it.
-pub async fn sync_runner_from_update_server(verbose: bool) -> Result<bool, String> {
-    let script_path = ensure_runner_script()?;
-    let client = reqwest::Client::builder()
-        .user_agent("ecto-updater/0.1.0")
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| format!("HTTP client error: {}", e))?;
-
-    let local_bytes = fs::read(&script_path).unwrap_or_default();
-
-    for url in candidate_runner_urls() {
-        if let Ok(resp) = client.get(&url).send().await {
-            if !resp.status().is_success() {
-                continue;
-            }
-            if let Ok(text) = resp.text().await {
-                // Validate that we received actual Python runner code (not an HTML error/login page)
-                let looks_valid =
-                    text.starts_with("#!/usr/bin/env python3") && text.contains("def main():");
-                if !looks_valid {
-                    continue;
-                }
-                if text.as_bytes() != local_bytes.as_slice() {
-                    let tmp = script_path.with_extension("py.part");
-                    fs::write(&tmp, text.as_bytes())
-                        .map_err(|e| format!("Failed writing updated runner: {}", e))?;
-                    fs::rename(&tmp, &script_path)
-                        .map_err(|e| format!("Failed activating updated runner: {}", e))?;
-                    println!("[ecto update] Hot-updated video runner from {} (no recompile needed)", url);
-                    return Ok(true);
-                }
-                if verbose {
-                    println!("[ecto update] Video runner is already up to date ({})", url);
-                }
-                return Ok(false);
-            }
-        }
-    }
-
-    if verbose {
-        Err("Could not reach update server or GitHub raw fallback".to_string())
-    } else {
-        Ok(false)
-    }
 }
 
 pub fn run_full_rust_self_update() -> Result<(), String> {
@@ -172,55 +134,66 @@ fn resolve_runner_model_arg(opts: &VideoRunOptions<'_>) -> String {
             return rec.name.clone();
         }
     }
-    opts.model_ref.to_string()
+    resolve_model_alias(opts.model_ref).to_string()
+}
+
+pub fn build_runner_args(opts: &VideoRunOptions<'_>, script: &Path) -> Vec<String> {
+    let t = opts.tuning;
+    let mut args: Vec<String> = vec![
+        script.to_string_lossy().to_string(),
+        "--model".into(),
+        resolve_runner_model_arg(opts),
+        "--prompt".into(),
+        opts.prompt.into(),
+        "--steps".into(),
+        opts.steps.to_string(),
+        "--frames".into(),
+        opts.frames.to_string(),
+        "--fps".into(),
+        opts.fps.to_string(),
+        "--width".into(),
+        opts.width.to_string(),
+        "--height".into(),
+        opts.height.to_string(),
+        "--seed".into(),
+        opts.seed.to_string(),
+        "--cache".into(),
+        t.cache.clone(),
+        "--cache-threshold".into(),
+        opts.cache_threshold.to_string(),
+        "--precision".into(),
+        t.precision.clone(),
+        "--offload".into(),
+        t.offload.clone(),
+        "--mode".into(),
+        t.mode.clone(),
+        "--gpu-target".into(),
+        opts.gpu_target.into(),
+        "--output".into(),
+        opts.output.to_string_lossy().to_string(),
+    ];
+    if t.guidance_scale > 0.0 {
+        args.push("--guidance-scale".into());
+        args.push(t.guidance_scale.to_string());
+    }
+    if !t.negative_prompt.is_empty() {
+        args.push("--negative-prompt".into());
+        args.push(t.negative_prompt.clone());
+    }
+    if opts.fast_steps {
+        args.push("--fast-steps".into());
+    }
+    if opts.compare {
+        args.push("--compare".into());
+    }
+    args
 }
 
 pub async fn execute_real_video_pipeline(opts: &VideoRunOptions<'_>) -> Result<(), String> {
-    let auto_disabled = std::env::var("ECTO_AUTO_UPDATE")
-        .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-        .unwrap_or(false);
-    if !opts.offline && !auto_disabled {
-        let _ = sync_runner_from_update_server(false).await;
-    }
-
     let script = ensure_runner_script()?;
     let python = pick_python_bin();
-    let model_arg = resolve_runner_model_arg(opts);
-    let out_str = opts.output.to_string_lossy().to_string();
-
-    let mut cmd = Command::new(python);
-    cmd.arg(&script)
-        .arg("--model")
-        .arg(&model_arg)
-        .arg("--prompt")
-        .arg(opts.prompt)
-        .arg("--steps")
-        .arg(opts.steps.to_string())
-        .arg("--frames")
-        .arg(opts.frames.to_string())
-        .arg("--fps")
-        .arg(opts.fps.to_string())
-        .arg("--width")
-        .arg(opts.width.to_string())
-        .arg("--height")
-        .arg(opts.height.to_string())
-        .arg("--seed")
-        .arg(opts.seed.to_string())
-        .arg("--cache-threshold")
-        .arg(opts.cache_threshold.to_string())
-        .arg("--gpu-target")
-        .arg(opts.gpu_target)
-        .arg("--output")
-        .arg(&out_str);
-
-    if opts.fast_steps {
-        cmd.arg("--fast-steps");
-    }
-    if opts.compare {
-        cmd.arg("--compare");
-    }
-
-    let status = cmd
+    let status = Command::new(python)
+        .args(build_runner_args(opts, &script))
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
@@ -233,4 +206,56 @@ pub async fn execute_real_video_pipeline(opts: &VideoRunOptions<'_>) -> Result<(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_resolve_case_insensitively() {
+        assert_eq!(resolve_model_alias("Wan-1.3B"), "Wan-AI/Wan2.1-T2V-1.3B-Diffusers");
+        assert_eq!(resolve_model_alias("ltx"), "Lightricks/LTX-Video");
+        assert_eq!(resolve_model_alias("org/custom-model"), "org/custom-model");
+    }
+
+    #[test]
+    fn runner_args_pass_tuning_and_alias() {
+        let tuning = RunnerTuning {
+            guidance_scale: 5.0,
+            negative_prompt: "blurry".into(),
+            ..RunnerTuning::default()
+        };
+        let out = PathBuf::from("out.mp4");
+        let opts = VideoRunOptions {
+            model_ref: "wan-1.3b",
+            resolved_record: None,
+            prompt: "a boat",
+            steps: 30,
+            frames: 33,
+            fps: 0,
+            width: 832,
+            height: 480,
+            seed: 1,
+            cache_threshold: 0.05,
+            fast_steps: false,
+            gpu_target: "auto",
+            output: &out,
+            compare: true,
+            tuning: &tuning,
+        };
+        let args = build_runner_args(&opts, Path::new("runner.py"));
+        let joined = args.join(" ");
+        assert!(joined.contains("--model Wan-AI/Wan2.1-T2V-1.3B-Diffusers"));
+        assert!(joined.contains("--guidance-scale 5"));
+        assert!(joined.contains("--negative-prompt blurry"));
+        assert!(joined.contains("--cache fbc"));
+        assert!(joined.ends_with("--compare"));
+    }
+
+    #[test]
+    fn embedded_runner_is_the_real_video_runtime() {
+        assert!(EMBEDDED_VIDEO_RUNNER.contains("VIDEO_FAMILIES"));
+        assert!(!EMBEDDED_VIDEO_RUNNER.contains("run.app"));
+    }
 }
