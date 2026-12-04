@@ -6,7 +6,10 @@
 
 pub mod bench;
 pub mod nn;
+pub mod pipeline;
 pub mod scheduler;
+pub mod umt5;
+pub mod vae;
 pub mod wan;
 pub mod weights;
 

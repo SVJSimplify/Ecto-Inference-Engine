@@ -83,6 +83,12 @@ enum Commands {
         cache: String,
         #[arg(long, default_value_t = 0.05)]
         cache_threshold: f32,
+        /// Run fully in Rust (Candle) with no Python: Wan 2.1 T2V only for now
+        #[arg(long, default_value_t = false)]
+        native: bool,
+        /// Flow shift for --native (3.0 for 480p, 5.0 for 720p)
+        #[arg(long, default_value_t = 3.0)]
+        shift: f64,
         /// balanced | max (max: guidance split across 2 GPUs, all CPU threads, more VRAM)
         #[arg(long, default_value = "balanced")]
         mode: String,
@@ -243,6 +249,8 @@ async fn main() {
             cache,
             cache_threshold,
             mode,
+            native,
+            shift,
             gpu,
             output,
             compare,
@@ -250,6 +258,24 @@ async fn main() {
             offline,
             plan_only,
         } => {
+            if native {
+                run_native(NativeArgs {
+                    model: &model,
+                    prompt: &prompt,
+                    negative_prompt: &negative_prompt,
+                    steps,
+                    frames,
+                    fps,
+                    width,
+                    height,
+                    seed,
+                    guidance_scale,
+                    shift,
+                    precision: &precision,
+                    output: &output,
+                });
+                return;
+            }
             let tuning = RunnerTuning {
                 negative_prompt,
                 guidance_scale,
@@ -338,5 +364,65 @@ async fn main() {
             let runtime = EctoRuntime::init(true, gpu, TierBudget::default()).await;
             runtime.run_benchmark(&model, compare).await;
         }
+    }
+}
+
+struct NativeArgs<'a> {
+    model: &'a str,
+    prompt: &'a str,
+    negative_prompt: &'a str,
+    steps: u32,
+    frames: u32,
+    fps: u32,
+    width: u32,
+    height: u32,
+    seed: u64,
+    guidance_scale: f32,
+    shift: f64,
+    precision: &'a str,
+    output: &'a std::path::Path,
+}
+
+/// `ecto run --native`: the whole Wan pipeline in Rust, no Python.
+fn run_native(a: NativeArgs<'_>) {
+    use ecto::native::pipeline::{resolve_model_dir, run_native_wan, NativeRunOptions};
+    let repo = ecto::engine::video_engine::resolve_model_alias(a.model);
+    let model_dir = match resolve_model_dir(repo) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("[ecto native] {err}");
+            std::process::exit(1);
+        }
+    };
+    let device = ecto::native::best_device(0);
+    let dtype = match a.precision {
+        "fp32" => candle_core::DType::F32,
+        "bf16" => candle_core::DType::BF16,
+        "fp16" => candle_core::DType::F16,
+        _ if device.is_cpu() => candle_core::DType::F32,
+        _ => candle_core::DType::F16,
+    };
+    let snap = |v: u32, default: usize| -> usize {
+        if v == 0 { default } else { ((v as usize) / 16).max(1) * 16 }
+    };
+    let frames = if a.frames == 0 { 33 } else { ((a.frames as usize).saturating_sub(1) / 4) * 4 + 1 };
+    let opts = NativeRunOptions {
+        model_dir,
+        prompt: a.prompt.to_string(),
+        negative_prompt: a.negative_prompt.to_string(),
+        frames: frames.max(1),
+        height: snap(a.height, 480),
+        width: snap(a.width, 832),
+        steps: a.steps as usize,
+        guidance: if a.guidance_scale > 0.0 { a.guidance_scale as f64 } else { 5.0 },
+        shift: a.shift,
+        seed: a.seed,
+        fps: if a.fps == 0 { 16 } else { a.fps as usize },
+        dtype,
+        output: a.output.to_path_buf(),
+    };
+    if let Err(err) = run_native_wan(&opts, &device) {
+        eprintln!("[ecto native] error: {err}");
+        std::process::exit(1);
     }
 }

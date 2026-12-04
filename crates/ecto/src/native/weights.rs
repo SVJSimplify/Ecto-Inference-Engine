@@ -6,7 +6,16 @@ use std::path::{Path, PathBuf};
 
 /// Safetensors files of a Diffusers model folder, handling `*.safetensors.index.json` shards.
 pub fn safetensor_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let index = dir.join("diffusion_pytorch_model.safetensors.index.json");
+    for stem in ["diffusion_pytorch_model", "model"] {
+        if let Some(files) = files_for_stem(dir, stem)? {
+            return Ok(files);
+        }
+    }
+    Err(format!("no safetensors weights in {}", dir.display()))
+}
+
+fn files_for_stem(dir: &Path, stem: &str) -> Result<Option<Vec<PathBuf>>, String> {
+    let index = dir.join(format!("{stem}.safetensors.index.json"));
     if index.exists() {
         let text = std::fs::read_to_string(&index).map_err(|e| e.to_string())?;
         let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
@@ -19,13 +28,10 @@ pub fn safetensor_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
             .collect();
         files.sort();
         files.dedup();
-        return Ok(files);
+        return Ok(Some(files));
     }
-    let single = dir.join("diffusion_pytorch_model.safetensors");
-    if single.exists() {
-        return Ok(vec![single]);
-    }
-    Err(format!("no diffusion_pytorch_model safetensors in {}", dir.display()))
+    let single = dir.join(format!("{stem}.safetensors"));
+    Ok(single.exists().then(|| vec![single]))
 }
 
 /// Memory-maps the weights of a Diffusers model folder, converted to `dtype` on `device`.

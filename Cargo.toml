@@ -22,6 +22,7 @@ path = "crates/ecto/src/lib.rs"
 axum = "0.7"
 candle-core = "0.11"
 candle-nn = "0.11"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 memmap2 = "0.9"
@@ -38,6 +39,7 @@ default = []
 # Native GPU engine backends (build on a machine with the CUDA toolkit / Xcode):
 #   cargo build --release --features cuda
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
+cudnn = ["cuda", "candle-core/cudnn"]
 metal = ["candle-core/metal", "candle-nn/metal"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

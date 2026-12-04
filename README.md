@@ -93,30 +93,40 @@ cargo test                     # Rust: aliases, runner arguments, embedded runti
 python tests/runner_smoke.py   # CPU: tiny random Wan + LTX pipelines -> real MP4s, no downloads
 ```
 
-## Native engine (Rust on Candle, in progress)
+## Native engine (Rust on Candle, no Python)
 
-The goal is for Ecto's own Rust code to do the GPU work instead of PyTorch. Status:
+`ecto run --native` runs the whole Wan 2.1 text-to-video pipeline in Ecto's own Rust code:
+tokenizer, UMT5 text encoder, transformer, flow sampler, VAE decoder and MP4 export.
+Components load one at a time and are freed after use, so peak VRAM is the largest one
+(the UMT5 encoder, ~11 GB in fp16), not their sum.
 
-| Component | Native status |
+| Component | Check against Diffusers / transformers |
 |---|---|
-| Wan 2.1 transformer (T2V) | Done: matches Diffusers to 8e-7 (f32) on fixtures |
-| Flow-matching Euler scheduler | Done: matches Diffusers |
-| UMT5 text encoder | Next |
-| Wan VAE decoder | Next |
-| UniPC scheduler, full `ecto run --native` | After those |
+| UMT5 text encoder | max abs diff 9.5e-7 (f32) |
+| Wan 2.1 transformer (T2V) | 8.3e-7 (f32), 2.4e-3 (f16) |
+| Flow-matching Euler sampler | sigmas and trajectory match |
+| Wan VAE decoder (cached, frame by frame) | 3.2e-6 (f32) |
+| Whole pipeline, same noise | identical pixels (`tests/native_e2e.py`) |
 
-Time the native transformer against PyTorch on the same GPU (Kaggle T4):
+Not native yet: the UniPC sampler Diffusers uses by default for Wan (the native Euler
+sampler needs more steps for similar quality, e.g. `--steps 50`), image-to-video, Wan 2.2,
+step caching and two-GPU guidance.
+
+Kaggle T4:
 
 ```bash
 export CUDA_COMPUTE_CAP=75            # T4
 cargo build --release --features cuda
-huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B-Diffusers --include "transformer/*" --local-dir wan13b
-./target/release/ecto native-bench --transformer wan13b/transformer
-python bench/torch_transformer_bench.py --transformer wan13b/transformer
+huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B-Diffusers
+./target/release/ecto run wan-1.3b --native --steps 50 --prompt "A sailboat at dawn" --output native.mp4
+# Transformer speed only, Rust vs PyTorch on the same inputs:
+./target/release/ecto native-bench --transformer <snapshot>/transformer
+python bench/torch_transformer_bench.py --transformer <snapshot>/transformer
 ```
 
-Parity fixtures live in `crates/ecto/tests/fixtures` (regenerate with
-`python tests/make_native_fixtures.py`); `cargo test` checks them without Python.
+Tests: `cargo test` checks every component against committed fixtures
+(`python tests/make_native_fixtures.py` regenerates them); `python tests/native_e2e.py`
+compares the full pipeline with Diffusers.
 
 ## Web Workbench
 

@@ -2,6 +2,8 @@
 
 use candle_core::{safetensors, DType, Device, Tensor};
 use ecto::native::scheduler::FlowMatchEuler;
+use ecto::native::umt5::{Umt5Config, Umt5Encoder};
+use ecto::native::vae::{WanVaeConfig, WanVaeDecoder};
 use ecto::native::wan::{WanConfig, WanTransformer};
 use ecto::native::weights::{load_var_builder, read_config};
 use std::path::PathBuf;
@@ -53,6 +55,36 @@ fn wan_transformer_f16_stays_close() {
     let diff = max_abs_diff(&out, &io["expected"]);
     eprintln!("wan f16 max abs diff: {diff:e}");
     assert!(diff < 5e-2, "max abs diff {diff}");
+}
+
+#[test]
+fn umt5_encoder_matches_transformers() {
+    let dir = fixture("umt5_tiny");
+    let device = Device::Cpu;
+    let cfg: Umt5Config = read_config(&dir).unwrap();
+    let vb = load_var_builder(&dir, DType::F32, &device).unwrap();
+    let model = Umt5Encoder::new(cfg, vb).unwrap();
+    let io = safetensors::load(dir.join("io.safetensors"), &device).unwrap();
+    let ids = io["ids"].to_dtype(DType::U32).unwrap();
+    let out = model.forward(&ids, &io["mask"]).unwrap();
+    let diff = max_abs_diff(&out, &io["expected"]);
+    eprintln!("umt5 f32 max abs diff: {diff:e}");
+    assert!(diff < 1e-4, "max abs diff {diff}");
+}
+
+#[test]
+fn wan_vae_decoder_matches_diffusers() {
+    let dir = fixture("wan_vae_tiny");
+    let device = Device::Cpu;
+    let cfg: WanVaeConfig = read_config(&dir).unwrap();
+    let vb = load_var_builder(&dir, DType::F32, &device).unwrap();
+    let vae = WanVaeDecoder::new(cfg, vb).unwrap();
+    let io = safetensors::load(dir.join("io.safetensors"), &device).unwrap();
+    let out = vae.decode(&io["latents"]).unwrap();
+    assert_eq!(out.dims(), io["expected"].dims());
+    let diff = max_abs_diff(&out, &io["expected"]);
+    eprintln!("wan vae f32 max abs diff: {diff:e}");
+    assert!(diff < 1e-4, "max abs diff {diff}");
 }
 
 #[test]
