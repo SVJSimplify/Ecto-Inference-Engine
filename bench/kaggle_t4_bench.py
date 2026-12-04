@@ -27,6 +27,8 @@ CONFIGS = [
     ("ecto fbc 0.05", ["--cache", "fbc", "--cache-threshold", "0.05"]),
     ("ecto fbc 0.10", ["--cache", "fbc", "--cache-threshold", "0.10"]),
     ("ecto taylorseer", ["--cache", "taylorseer"]),
+    ("ecto max, no cache (2 GPUs)", ["--mode", "max", "--cache", "off"]),
+    ("ecto max + fbc 0.05 (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.05"]),
 ]
 
 

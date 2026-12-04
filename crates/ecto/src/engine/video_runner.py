@@ -17,13 +17,17 @@ writing a still image.
 """
 
 import argparse
+import copy
 import inspect
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".gif")
@@ -276,11 +280,10 @@ def apply_memory_plan(pipe, plan: str, torch_mod, device: str):
 # ---------------------------------------------------------------- step caching
 
 
-def enable_step_cache(pipe, method: str, threshold: float, diffusers_mod, torch_mod):
-    """Attach a Diffusers cache hook to the denoiser. Returns a label or None."""
+def enable_step_cache(pipe, denoiser, method: str, threshold: float, diffusers_mod, torch_mod):
+    """Attach a Diffusers cache hook to a denoiser. Returns a label or None."""
     if method == "off":
         return None
-    denoiser = getattr(pipe, "transformer", None)
     if denoiser is None or not hasattr(denoiser, "enable_cache"):
         log("Step cache skipped: this diffusers version or model has no cache hooks.")
         return None
@@ -305,6 +308,147 @@ def enable_step_cache(pipe, method: str, threshold: float, diffusers_mod, torch_
     except Exception as exc:
         log(f"Step cache '{method}' not applied: {exc}")
         return None
+
+
+# ---------------------------------------------------------------- max mode: two-device guidance
+
+
+def _map_tensors(obj, fn):
+    if hasattr(obj, "to") and hasattr(obj, "shape"):
+        return fn(obj)
+    if isinstance(obj, dict):
+        return {k: _map_tensors(v, fn) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_map_tensors(v, fn) for v in obj)
+    return obj
+
+
+class DualDeviceCFG:
+    """Runs classifier-free guidance's two denoiser passes on two devices at once.
+
+    Pipelines do guidance one of two ways, and both are handled:
+    - Batched (LTX, CogVideoX): one call with batch 2 -> each device takes half the batch.
+    - Sequential (Wan): a call with the prompt, then the same latents with the negative prompt.
+      The negative embeddings are captured on the first step; from then on, the negative pass
+      starts on the second device as soon as the prompt pass starts. If a later call does not
+      match exactly (same latents, timestep and negative embeddings), it is computed normally.
+    The replica is a full copy of the denoiser on the second device.
+    """
+
+    def __init__(self, torch_mod, replica, device2, use_cache_context: bool):
+        self.torch = torch_mod
+        self.replica = replica
+        self.device2 = torch_mod.device(device2)
+        self.use_cache_context = use_cache_context
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.orig = None
+        self.neg = None
+        self.last_first = None
+        self.pending = None
+        self.stats = {"parallel_pairs": 0, "batch_splits": 0, "serial_calls": 0}
+
+    def install(self, module):
+        self.orig = module.forward
+        module.forward = self
+
+    def _run_replica(self, kwargs, context_name):
+        torch = self.torch
+        device_ctx = torch.cuda.device(self.device2) if self.device2.type == "cuda" else nullcontext()
+        with torch.inference_mode(), device_ctx:
+            kw = _map_tensors(kwargs, lambda t: t.to(self.device2, non_blocking=True))
+            ctx = self.replica.cache_context(context_name) if self.use_cache_context else nullcontext()
+            with ctx:
+                return self.replica(**kw)
+
+    @staticmethod
+    def _sample(out):
+        if isinstance(out, tuple):
+            return out[0], lambda s: (s,) + tuple(out[1:])
+        if hasattr(out, "sample"):
+            return out.sample, lambda s: out.__class__(sample=s)
+        return out, lambda s: s
+
+    def __call__(self, *args, **kwargs):
+        hs = kwargs.get("hidden_states")
+        if args or hs is None:
+            self.stats["serial_calls"] += 1
+            return self.orig(*args, **kwargs)
+        batch = hs.shape[0]
+        if batch >= 2 and batch % 2 == 0:
+            return self._split(kwargs, batch)
+        return self._paired(kwargs)
+
+    def _split(self, kwargs, batch):
+        half = batch // 2
+
+        def part(obj, lo, hi):
+            return _map_tensors(obj, lambda t: t[lo:hi] if t.ndim > 0 and t.shape[0] == batch else t)
+
+        future = self.pool.submit(self._run_replica, part(kwargs, half, batch), "cond_uncond")
+        out0 = self.orig(**part(kwargs, 0, half))
+        out1 = future.result()
+        s0, rebuild = self._sample(out0)
+        s1, _ = self._sample(out1)
+        self.stats["batch_splits"] += 1
+        return rebuild(self.torch.cat([s0, s1.to(s0.device)], dim=0))
+
+    def _paired(self, kwargs):
+        hs, t, ehs = kwargs["hidden_states"], kwargs.get("timestep"), kwargs.get("encoder_hidden_states")
+        pend = self.pending
+        if pend is not None and hs is pend["hs"] and t is pend["t"] and ehs is self.neg:
+            self.pending, self.last_first = None, None
+            self.stats["parallel_pairs"] += 1
+            out = pend["future"].result()
+            s, rebuild = self._sample(out)
+            return rebuild(s.to(hs.device))
+        if pend is not None:
+            pend["future"].result()  # drop a prefetch that did not match
+            self.pending = None
+        if self.last_first is not None and hs is self.last_first[0] and t is self.last_first[1]:
+            # Second pass of a step that was not prefetched: learn the negative embeddings.
+            self.neg, self.last_first = ehs, None
+            self.stats["serial_calls"] += 1
+            out = self._run_replica(kwargs, "uncond")
+            s, rebuild = self._sample(out)
+            return rebuild(s.to(hs.device))
+        self.last_first = (hs, t)
+        if self.neg is not None:
+            future = self.pool.submit(self._run_replica, dict(kwargs, encoder_hidden_states=self.neg), "uncond")
+            self.pending = {"hs": hs, "t": t, "future": future}
+        return self.orig(**kwargs)
+
+
+def parse_parallel_devices(args, hw):
+    if args.parallel_devices:
+        return [d.strip() for d in args.parallel_devices.split(",") if d.strip()]
+    if hw["device"] == "cuda" and hw["gpu_count"] >= 2:
+        return ["cuda:0", "cuda:1"]
+    return []
+
+
+def prepare_dual_device(pipe, args, hw, torch_mod):
+    """Create the denoiser replica for max mode, or return None with a reason."""
+    devices = parse_parallel_devices(args, hw)
+    denoiser = getattr(pipe, "transformer", None)
+    if len(devices) < 2:
+        log("Max mode: one GPU found, so guidance runs on one device.")
+        return None
+    if denoiser is None:
+        log("Max mode: no transformer denoiser; two-device guidance skipped.")
+        return None
+    if getattr(pipe, "transformer_2", None) is not None:
+        log("Max mode: two-expert model (transformer_2); two-device guidance skipped.")
+        return None
+    need_gb = module_gb(denoiser) + 1.5
+    dev2 = torch_mod.device(devices[1])
+    if dev2.type == "cuda":
+        free_b, _ = torch_mod.cuda.mem_get_info(dev2.index or 0)
+        if free_b / GB < need_gb:
+            log(f"Max mode: {devices[1]} has {free_b / GB:.1f} GB free, needs ~{need_gb:.1f} GB; skipped.")
+            return None
+    replica = copy.deepcopy(denoiser).to(dev2)
+    replica.eval()
+    return DualDeviceCFG(torch_mod, replica, devices[1], use_cache_context=hasattr(replica, "cache_context"))
 
 
 # ---------------------------------------------------------------- profiling
@@ -504,10 +648,13 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
 
     sizes = component_sizes(pipe)
     frames, height, width, shape_note = resolve_shape(args, spec)
+    max_mode = mode == "ecto" and args.mode == "max"
+    dual = prepare_dual_device(pipe, args, hw, torch_mod) if max_mode else None
     if mode == "baseline":
         plan = choose_memory_plan("auto", hw, sizes, args.reserve_gb)
     else:
-        plan = choose_memory_plan(args.offload, hw, sizes, args.reserve_gb)
+        reserve = min(args.reserve_gb, 2.0) if max_mode else args.reserve_gb
+        plan = choose_memory_plan(args.offload, hw, sizes, reserve)
     plan = apply_memory_plan(pipe, plan, torch_mod, device)
 
     cache_label = None
@@ -516,13 +663,21 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if device == "cuda":
             torch_mod.backends.cuda.matmul.allow_tf32 = True
             torch_mod.backends.cudnn.allow_tf32 = True
+            torch_mod.backends.cudnn.benchmark = max_mode
         vae = getattr(pipe, "vae", None)
         if vae is not None and (plan in ("group", "sequential") or width * height >= 720 * 1280):
             if hasattr(vae, "enable_tiling"):
                 vae.enable_tiling()
         if args.fast_steps and args.steps > 10:
             run_steps = max(8, round(args.steps * 0.80))
-        cache_label = enable_step_cache(pipe, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
+        denoiser = getattr(pipe, "transformer", None)
+        cache_label = enable_step_cache(pipe, denoiser, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
+        if dual is not None:
+            if cache_label:
+                enable_step_cache(pipe, dual.replica, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
+            else:
+                dual.use_cache_context = False
+            dual.install(denoiser)
     load_s = time.perf_counter() - t_load0
 
     params = inspect.signature(pipe.__call__).parameters
@@ -559,6 +714,11 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             f"Plan: family={family or 'generic'} | {type(pipe).__name__} | dtype={str(dtype).replace('torch.', '')} "
             f"({dtype_reason}) | memory={plan} | components={sizes} | cache={cache_label or 'off'}"
         )
+        if max_mode:
+            log(
+                f"Max mode: guidance on {'2 devices (' + str(dual.device2) + ' replica)' if dual else '1 device'}, "
+                f"{torch_mod.get_num_threads()} CPU threads, VRAM reserve {min(args.reserve_gb, 2.0)} GB"
+            )
         log(f"Shape: {frames if is_video else 1} frames @ {width or 'default'}x{height or 'default'}, {fps} fps, {run_steps} steps")
         if shape_note:
             log(f"Adjusted to valid sizes: {shape_note}")
@@ -600,6 +760,10 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     denoise_s = max(0.0, gen_s - encode_s - decode_s)
 
     pipe_name = type(pipe).__name__
+    dual_stats = dict(dual.stats) if dual is not None else None
+    if dual is not None:
+        dual.pool.shutdown(wait=True)
+        del dual
     del pipe
     if device == "cuda":
         torch_mod.cuda.empty_cache()
@@ -626,6 +790,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "export_s": round(export_s, 2),
         "step_ms": step_ms,
         "peak_vram_mb": peak_vram_mb,
+        "run_mode": args.mode if mode == "ecto" else "baseline",
+        "dual_device": dual_stats,
         "motion_score": compute_motion_score(frames_u8, np_mod),
         "saved_path": saved_path,
         "_frames_u8": frames_u8,
@@ -657,6 +823,9 @@ def build_parser():
     p.add_argument("--fast-steps", action="store_true")
     p.add_argument("--gpu-target", default="auto")
     p.add_argument("--output", default="ecto_output.mp4")
+    p.add_argument("--mode", choices=["balanced", "max"], default="balanced",
+                   help="max: use every GPU (guidance split across 2 GPUs), all CPU threads, more VRAM")
+    p.add_argument("--parallel-devices", default="", help=argparse.SUPPRESS)
     p.add_argument("--compare", action="store_true", help="also run an uncached baseline and report speed + SSIM/PSNR")
     p.add_argument("--metrics-json", default="", help="write metrics to this file")
     return p
@@ -670,6 +839,8 @@ def main():
     import torch
     from PIL import Image
 
+    if args.mode == "max":
+        torch.set_num_threads(os.cpu_count() or torch.get_num_threads())
     hw = detect_hardware(torch, args.gpu_target)
     cc = f"sm_{hw['cc'][0]}{hw['cc'][1]}" if hw["cc"] else hw["device"]
     log(f"Device: {hw['name']} ({cc}, {hw['gpu_count']} GPU, {hw['free_vram_gb']}/{hw['total_vram_gb']} GB free)")

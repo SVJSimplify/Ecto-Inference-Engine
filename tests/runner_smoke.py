@@ -120,6 +120,11 @@ def main():
             )
             checks["mp4 really has 9 frames (ffprobe)"] = probe.stdout.strip() == "9"
 
+        mx = run(wan, tmp / "wan_max.mp4", "--frames", "9", "--cache", "off", "--mode", "max",
+                 "--parallel-devices", "cpu,cpu", "--compare")
+        checks["max mode: guidance passes ran in parallel"] = mx["ecto"]["dual_device"]["parallel_pairs"] == 7
+        checks["max mode: output identical to single device"] = mx["psnr_db"] == 50.0
+
         ltx = tmp / "tiny-ltx"
         build_ltx(ltx)
         m2 = run(ltx, tmp / "ltx.mp4", "--frames", "16", "--cache", "fbc")

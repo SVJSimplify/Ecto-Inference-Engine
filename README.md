@@ -81,7 +81,10 @@ python crates/ecto/src/engine/video_runner.py --model Wan-AI/Wan2.1-T2V-1.3B-Dif
 python bench/kaggle_t4_bench.py --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers
 ```
 
-Ecto uses one GPU today; the second T4 is idle.
+Add `--mode max` to use every resource: on 2 GPUs (Kaggle T4 x2) the two guidance passes run
+at the same time, one per GPU, with output identical to the single-GPU run. It also keeps more
+of the model in VRAM and uses all CPU threads. Models with two experts (Wan 2.2 A14B) and
+models without guidance stay on one GPU.
 
 ### Tests
 

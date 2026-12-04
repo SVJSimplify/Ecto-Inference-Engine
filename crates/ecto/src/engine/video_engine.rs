@@ -22,6 +22,7 @@ pub struct RunnerTuning {
     pub precision: String,
     pub offload: String,
     pub cache: String,
+    pub mode: String,
 }
 
 impl Default for RunnerTuning {
@@ -32,6 +33,7 @@ impl Default for RunnerTuning {
             precision: "auto".to_string(),
             offload: "auto".to_string(),
             cache: "fbc".to_string(),
+            mode: "balanced".to_string(),
         }
     }
 }
@@ -163,6 +165,8 @@ pub fn build_runner_args(opts: &VideoRunOptions<'_>, script: &Path) -> Vec<Strin
         t.precision.clone(),
         "--offload".into(),
         t.offload.clone(),
+        "--mode".into(),
+        t.mode.clone(),
         "--gpu-target".into(),
         opts.gpu_target.into(),
         "--output".into(),

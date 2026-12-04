@@ -83,6 +83,9 @@ enum Commands {
         cache: String,
         #[arg(long, default_value_t = 0.05)]
         cache_threshold: f32,
+        /// balanced | max (max: guidance split across 2 GPUs, all CPU threads, more VRAM)
+        #[arg(long, default_value = "balanced")]
+        mode: String,
         #[arg(long, default_value = "auto")]
         gpu: GpuTargetArg,
         #[arg(long, default_value = "ecto_output.mp4")]
@@ -218,6 +221,7 @@ async fn main() {
             offload,
             cache,
             cache_threshold,
+            mode,
             gpu,
             output,
             compare,
@@ -231,6 +235,7 @@ async fn main() {
                 precision,
                 offload,
                 cache,
+                mode,
             };
             let runtime = EctoRuntime::init(true, gpu, TierBudget::default()).await;
             runtime
