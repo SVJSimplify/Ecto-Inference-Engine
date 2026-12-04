@@ -1976,7 +1976,11 @@ if [ -n "$PY_BIN" ]; then
   pip_install diffusers transformers accelerate safetensors sentencepiece ftfy imageio imageio-ffmpeg pillow numpy peft hf_transfer || true
   pip_install torchao || true
   if [ "\${ECTO_SKIP_SAGE:-0}" != "1" ] && command -v nvidia-smi >/dev/null 2>&1 && command -v nvcc >/dev/null 2>&1; then
-    pip_install --no-build-isolation sageattention || true
+    GPU_CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+    CC_MAJOR="\${GPU_CC%%.*}"
+    if [ "\${ECTO_FORCE_SAGE:-0}" = "1" ] || { [ -n "$CC_MAJOR" ] && [ "$CC_MAJOR" -ge 8 ] 2>/dev/null; }; then
+      pip_install --no-build-isolation sageattention || true
+    fi
   fi
 fi
 
@@ -2618,9 +2622,15 @@ def maybe_quantize_module(mod, method: str, label: str) -> str | None:
         return None
 
 
+def supports_sage_auto(hw) -> bool:
+    """SageAttention INT8 Triton kernels require Ampere+ (sm_80+); T4 (sm_75) hits MLIR lowering bugs."""
+    cc = hw.get("cc")
+    return hw.get("device") == "cuda" and cc is not None and cc[0] >= 8
+
+
 @contextmanager
 def fast_attention_context(torch_mod, hw, attn_mode: str):
-    """Prefer SageAttention INT8 (if installed & requested) or Flash/Mem-Efficient/CuDNN SDPA."""
+    """Prefer SageAttention INT8 (Ampere+ sm_80+, or explicit --attn sage) with safe CUDA SDPA fallback."""
     if hw["device"] != "cuda":
         yield "cpu-sdpa"
         return
@@ -2631,13 +2641,21 @@ def fast_attention_context(torch_mod, hw, attn_mode: str):
     orig_sdpa = F.scaled_dot_product_attention
     active_label = "sdpa"
 
-    if attn_mode in ("auto", "sage"):
+    if attn_mode == "auto" and not supports_sage_auto(hw):
+        cc = hw.get("cc")
+        if cc is not None:
+            log(f"Attention: using CUDA SDPA (SageAttention INT8 auto-skipped on sm_{cc[0]}{cc[1]}; requires sm_80+).")
+    elif attn_mode in ("auto", "sage"):
         try:
             from sageattention import sageattn
 
+            sage_disabled = False
+
             def ecto_sage_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kwargs):
+                nonlocal sage_disabled
                 if (
-                    attn_mask is None
+                    not sage_disabled
+                    and attn_mask is None
                     and dropout_p == 0.0
                     and query.is_cuda
                     and query.dtype in (torch_mod.float16, torch_mod.bfloat16)
@@ -2645,8 +2663,11 @@ def fast_attention_context(torch_mod, hw, attn_mode: str):
                 ):
                     try:
                         return sageattn(query, key, value, tensor_layout="HND", is_causal=is_causal, sm_scale=scale)
-                    except Exception:
-                        pass
+                    except BaseException as exc:
+                        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                            raise
+                        sage_disabled = True
+                        log(f"SageAttention failed ({exc}); falling back to PyTorch SDPA.")
                 return orig_sdpa(
                     query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
                     is_causal=is_causal, scale=scale, **kwargs,
@@ -4015,13 +4036,12 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             if not prompt_cache_ctrl.install():
                 prompt_cache_ctrl = None
 
+        # Clone clean transformer replica for 2-GPU CFG BEFORE attaching step-cache hooks so each GPU gets independent cache state.
         tr_denoiser = getattr(pipe, "transformer", None)
-        cache_label = enable_step_cache(pipe, tr_denoiser, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
-
-        # Install 2-GPU Sequence-Split FFN before MotionGatedFFN so active tokens distribute cleanly across both GPUs.
         devices = parse_parallel_devices(args, hw)
         parallel_mode = getattr(args, "parallel_mode", "auto")
         dual = prepare_dual_device(pipe, plan, args, hw, torch_mod) if (max_mode and parallel_mode in ("auto", "cfg", "hybrid")) else None
+        cache_label = enable_step_cache(pipe, tr_denoiser, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
         if (
             max_mode
             and len(devices) >= 2
@@ -4813,8 +4833,14 @@ if [ -n "$PY_BIN" ]; then
   pip_install diffusers transformers accelerate safetensors sentencepiece ftfy imageio imageio-ffmpeg pillow numpy peft hf_transfer || true
   pip_install torchao || true
   if [ "\${ECTO_SKIP_SAGE:-0}" != "1" ] && command -v nvidia-smi >/dev/null 2>&1 && command -v nvcc >/dev/null 2>&1; then
-    echo "      CUDA compiler detected; installing optional SageAttention INT8 kernel..."
-    pip_install --no-build-isolation sageattention || true
+    GPU_CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+    CC_MAJOR="\${GPU_CC%%.*}"
+    if [ "\${ECTO_FORCE_SAGE:-0}" = "1" ] || { [ -n "$CC_MAJOR" ] && [ "$CC_MAJOR" -ge 8 ] 2>/dev/null; }; then
+      echo "      Ampere+ CUDA GPU detected (sm_\${GPU_CC}); installing optional SageAttention INT8 kernel..."
+      pip_install --no-build-isolation sageattention || true
+    else
+      echo "      Skipping SageAttention on pre-Ampere GPU (compute_cap=\${GPU_CC:-unknown}; CUDA SDPA is faster & stable)."
+    fi
   fi
 else
   echo "      Warning: python3 not found; Rust CLI will still build."

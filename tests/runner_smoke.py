@@ -126,11 +126,14 @@ def main():
         checks["max mode: output identical to single device"] = mx["psnr_db"] == 50.0
 
         sys.path.insert(0, str(RUNNER.parent))
-        from video_runner import choose_memory_plan, resolve_ffmpeg_bin
+        from video_runner import choose_memory_plan, resolve_ffmpeg_bin, supports_sage_auto
 
-        t4_hw = {"device": "cuda", "free_vram_gb": 14.7}
+        t4_hw = {"device": "cuda", "cc": (7, 5), "free_vram_gb": 14.7}
+        ampere_hw = {"device": "cuda", "cc": (8, 6), "free_vram_gb": 24.0}
         wan_sizes = {"transformer": 2.8, "text_encoder": 10.6, "vae": 0.5}
         checks["t4 picks resident plan instead of model offload"] = choose_memory_plan("auto", t4_hw, wan_sizes, 3.0) == "resident"
+        checks["sageattention auto-skipped on T4 sm_75"] = supports_sage_auto(t4_hw) is False
+        checks["sageattention auto-enabled on Ampere sm_86"] = supports_sage_auto(ampere_hw) is True
         checks["ffmpeg binary resolved"] = resolve_ffmpeg_bin() is not None
 
         cfg_res = run(wan, tmp / "wan_cfg.mp4", "--frames", "9", "--cache", "off", "--cfg-cache", "auto")

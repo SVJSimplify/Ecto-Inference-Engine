@@ -46,8 +46,14 @@ if [ -n "$PY_BIN" ]; then
   pip_install diffusers transformers accelerate safetensors sentencepiece ftfy imageio imageio-ffmpeg pillow numpy peft hf_transfer || true
   pip_install torchao || true
   if [ "${ECTO_SKIP_SAGE:-0}" != "1" ] && command -v nvidia-smi >/dev/null 2>&1 && command -v nvcc >/dev/null 2>&1; then
-    echo "      CUDA compiler detected; installing optional SageAttention INT8 kernel (non-fatal if skipped)..."
-    pip_install --no-build-isolation sageattention || true
+    GPU_CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+    CC_MAJOR="${GPU_CC%%.*}"
+    if [ "${ECTO_FORCE_SAGE:-0}" = "1" ] || { [ -n "$CC_MAJOR" ] && [ "$CC_MAJOR" -ge 8 ] 2>/dev/null; }; then
+      echo "      Ampere+ CUDA GPU detected (sm_${GPU_CC}); installing optional SageAttention INT8 kernel..."
+      pip_install --no-build-isolation sageattention || true
+    else
+      echo "      Skipping SageAttention on pre-Ampere GPU (compute_cap=${GPU_CC:-unknown}; CUDA SDPA is faster & stable)."
+    fi
   fi
 else
   echo "      Warning: python3 not found; Rust CLI will still install, install Python 3.10+ for video generation."
