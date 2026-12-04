@@ -5,7 +5,7 @@ use ecto::engine::format_loader::{
 use ecto::engine::gpu_profile::{EctoRuntime, GpuTargetArg};
 use ecto::engine::memory_tier::TierBudget;
 use ecto::engine::model_puller::pull_model;
-use ecto::engine::video_engine::{run_full_rust_self_update, sync_runner_from_update_server};
+use ecto::engine::video_engine::{run_full_rust_self_update, RunnerTuning};
 use ecto::server;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,16 +48,20 @@ enum Commands {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Generate video (.mp4/.gif) or image (.png) on any pulled, HF, Ollama, or local model
+    /// Generate video (.mp4/.gif) with a real video model (aliases: wan-1.3b, wan2.2-5b, ltx, cogvideox-2b)
     Run {
         model: String,
         #[arg(long, default_value = "A wooden sailboat crossing calm fjord waters at dawn, cinematic")]
         prompt: String,
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value = "")]
+        negative_prompt: String,
+        #[arg(long, default_value_t = 30)]
         steps: u32,
-        #[arg(long, default_value_t = 16)]
+        /// Frame count; 0 uses the model's T4-friendly default. Snapped to the model's valid counts.
+        #[arg(long, default_value_t = 0)]
         frames: u32,
-        #[arg(long, default_value_t = 8)]
+        /// Output fps; 0 uses the model's native fps
+        #[arg(long, default_value_t = 0)]
         fps: u32,
         #[arg(long, default_value_t = 0)]
         width: u32,
@@ -65,7 +69,19 @@ enum Commands {
         height: u32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        #[arg(long, default_value_t = 0.07)]
+        /// Guidance scale; 0 keeps the model default
+        #[arg(long, default_value_t = 0.0)]
+        guidance_scale: f32,
+        /// auto | fp32 | fp16 | bf16 (auto never picks emulated bf16, e.g. on a T4)
+        #[arg(long, default_value = "auto")]
+        precision: String,
+        /// auto | none | model | group | sequential
+        #[arg(long, default_value = "auto")]
+        offload: String,
+        /// Step cache: fbc | taylorseer | pab | off
+        #[arg(long, default_value = "fbc")]
+        cache: String,
+        #[arg(long, default_value_t = 0.05)]
         cache_threshold: f32,
         #[arg(long, default_value = "auto")]
         gpu: GpuTargetArg,
@@ -75,14 +91,16 @@ enum Commands {
         compare: bool,
         #[arg(long, default_value_t = false)]
         fast_steps: bool,
-        #[arg(long, default_value_t = false)]
+        /// Kept for compatibility; the runner is always the one built into the binary
+        #[arg(long, default_value_t = false, hide = true)]
         offline: bool,
         #[arg(long, default_value_t = false)]
         plan_only: bool,
     },
-    /// Hot-update the video inference runtime instantly (or pass --full to recompile Rust binary)
+    /// Rebuild the Ecto binary (and its embedded video runtime) from the GitHub repo
     Update {
-        #[arg(long, default_value_t = false)]
+        /// Kept for compatibility; update always rebuilds
+        #[arg(long, default_value_t = false, hide = true)]
         full: bool,
     },
     /// List built-in profiles and all pulled / discovered local models
@@ -188,12 +206,17 @@ async fn main() {
         Commands::Run {
             model,
             prompt,
+            negative_prompt,
             steps,
             frames,
             fps,
             width,
             height,
             seed,
+            guidance_scale,
+            precision,
+            offload,
+            cache,
             cache_threshold,
             gpu,
             output,
@@ -202,6 +225,13 @@ async fn main() {
             offline,
             plan_only,
         } => {
+            let tuning = RunnerTuning {
+                negative_prompt,
+                guidance_scale,
+                precision,
+                offload,
+                cache,
+            };
             let runtime = EctoRuntime::init(true, gpu, TierBudget::default()).await;
             runtime
                 .run_cli_inference(
@@ -220,18 +250,14 @@ async fn main() {
                     &output,
                     compare,
                     plan_only,
+                    &tuning,
                 )
                 .await;
         }
-        Commands::Update { full } => {
-            if let Err(err) = sync_runner_from_update_server(true).await {
-                eprintln!("[ecto update] Runtime sync note: {}", err);
-            }
-            if full {
-                if let Err(err) = run_full_rust_self_update() {
-                    eprintln!("[ecto update] Full update error: {}", err);
-                    std::process::exit(1);
-                }
+        Commands::Update { full: _ } => {
+            if let Err(err) = run_full_rust_self_update() {
+                eprintln!("[ecto update] Update error: {}", err);
+                std::process::exit(1);
             }
         }
         Commands::List => {

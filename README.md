@@ -38,13 +38,56 @@ ecto import ~/.ollama/models/blobs/sha256-... --name my-ollama-model
 ecto import ./weights/model.safetensors
 
 # 4. Generate real MP4 videos & compare Baseline vs Ecto speed/quality
-# (`ecto run` automatically hot-syncs runtime updates from the Ecto Update Server — zero recompile needed!)
 ecto list
-ecto update           # Instant (<1s) runtime hot-update without reinstalling
-ecto update --full    # Recompile Rust CLI binary too when needed
-ecto run Wan-AI/Wan2.1-T2V-1.3B-Diffusers --prompt "A sailboat crossing calm fjord waters at dawn, gentle waves, golden light" --frames 17 --compare --output out.mp4
+ecto update           # Rebuild the binary (and its embedded video runtime) from GitHub
+ecto run wan-1.3b --prompt "A sailboat crossing calm fjord waters at dawn, gentle waves, golden light" --compare --output out.mp4
 ecto bench --compare --gpu auto
 ecto serve --port 7432 --headless
+```
+
+## Real video generation (Kaggle T4 and other GPUs)
+
+`ecto run` drives real text-to-video models through Diffusers. Image-only models are refused
+when you ask for a video file instead of silently writing a still image.
+
+| Alias | Model | Valid frames | Native fps | T4 default |
+|---|---|---|---|---|
+| `wan-1.3b` | Wan-AI/Wan2.1-T2V-1.3B-Diffusers | 4k+1 | 16 | 33 frames, 832x480 |
+| `ltx` | Lightricks/LTX-Video | 8k+1 | 24 | 49 frames, 704x480 |
+| `wan2.2-5b` | Wan-AI/Wan2.2-TI2V-5B-Diffusers | 4k+1 | 16 | group offload on 16 GB |
+| `cogvideox-2b` | THUDM/CogVideoX-2b | 4k+1 | 8 | 49 frames, 720x480 |
+
+What the runtime decides for you:
+
+- **Precision:** bf16 only on GPUs that run it natively (sm_80+). On a T4, PyTorch reports bf16 as
+  supported through emulation, so Ecto uses fp16. Wan's VAE stays in fp32. NaN/Inf latents stop
+  the run with a hint instead of writing a black video.
+- **Memory:** all on GPU, model offload, block-level group offload or sequential offload, chosen
+  from free VRAM and component sizes (`--offload` to override).
+- **Step cache:** Diffusers' First-Block Cache by default (`--cache fbc|taylorseer|pab|off`,
+  `--cache-threshold`). Higher thresholds are faster and drift further from the uncached video.
+- **Profiling:** text encode, denoise (per step), VAE decode and export times, peak VRAM, printed
+  as `ECTO_METRICS_JSON`. `--compare` adds an uncached baseline with SSIM/PSNR.
+
+### Kaggle (GPU T4 x2)
+
+```bash
+pip install -q -U diffusers transformers accelerate ftfy sentencepiece imageio-ffmpeg
+git clone https://github.com/SVJSimplify/Ecto-Inference-Engine && cd Ecto-Inference-Engine
+# Without building Rust, call the runtime directly:
+python crates/ecto/src/engine/video_runner.py --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
+  --prompt "A sailboat crossing calm fjord waters at dawn" --output out.mp4 --compare
+# Full benchmark table (plain vs First-Block Cache vs TaylorSeer):
+python bench/kaggle_t4_bench.py --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers
+```
+
+Ecto uses one GPU today; the second T4 is idle.
+
+### Tests
+
+```bash
+cargo test                     # Rust: aliases, runner arguments, embedded runtime
+python tests/runner_smoke.py   # CPU: tiny random Wan + LTX pipelines -> real MP4s, no downloads
 ```
 
 ## Web Workbench

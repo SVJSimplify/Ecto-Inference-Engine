@@ -150,39 +150,6 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
     res.send(script);
   });
 
-  // Live Update Server: lets installed Ecto binaries hot-sync video_runner.py without recompiling Rust
-  app.get('/update/video_runner.py', (_req, res) => {
-    const runnerPath = path.resolve(__dirname, 'crates', 'ecto', 'src', 'engine', 'video_runner.py');
-    if (!fs.existsSync(runnerPath)) {
-      res.status(404).send('# video_runner.py not found on server');
-      return;
-    }
-    res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.sendFile(runnerPath);
-  });
-
-  app.get('/update/manifest.json', (_req, res) => {
-    const runnerPath = path.resolve(__dirname, 'crates', 'ecto', 'src', 'engine', 'video_runner.py');
-    let runnerSha256 = '';
-    let updatedAt = new Date().toISOString();
-    if (fs.existsSync(runnerPath)) {
-      const buf = fs.readFileSync(runnerPath);
-      runnerSha256 = crypto.createHash('sha256').update(buf).digest('hex');
-      updatedAt = fs.statSync(runnerPath).mtime.toISOString();
-    }
-    res.json({
-      engine: 'ecto',
-      rust_version: '0.1.0',
-      runner_sha256: runnerSha256,
-      runner_url: '/update/video_runner.py',
-      install_url: '/install.sh',
-      github_runner_url:
-        'https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main/crates/ecto/src/engine/video_runner.py',
-      updated_at: updatedAt,
-    });
-  });
-
   // Health & runtime capability probe
   app.get('/v1/ecto/health', (_req, res) => {
     res.json({
