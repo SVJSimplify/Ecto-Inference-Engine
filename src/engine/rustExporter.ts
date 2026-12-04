@@ -1318,6 +1318,34 @@ pub struct EctoRuntime {
     queue: Option<wgpu::Queue>,
 }
 
+fn detect_cuda_gpus() -> Option<(String, bool)> {
+    let out = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name,compute_cap,memory.total", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .map(|l| l.split(',').map(|s| s.trim()).collect())
+        .filter(|cols| cols.len() >= 3 && !cols[0].is_empty())
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let count = rows.len();
+    let name = rows[0][0];
+    let cc = rows[0][1];
+    let cc_major: u32 = cc.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mem_gb = rows[0][2].parse::<f64>().unwrap_or(0.0) / 1024.0;
+    let is_modern = cc_major >= 7;
+    let count_suffix = if count > 1 { format!(" x{}", count) } else { String::new() };
+    let label = format!("CUDA: {}{} (sm_{}, {:.1} GB/GPU)", name, count_suffix, cc.replace('.', ""), mem_gb);
+    Some((label, is_modern))
+}
+
 impl EctoRuntime {
     pub async fn init(headless: bool, target: GpuTargetArg, budget: TierBudget) -> Self {
         let _ = headless; // Headless compute requests adapter with compatible_surface: None
@@ -1334,6 +1362,8 @@ impl EctoRuntime {
             })
             .await;
 
+        let cuda_info = detect_cuda_gpus();
+
         if let Some(ad) = adapter {
             let info = ad.get_info();
             let limits = ad.limits();
@@ -1345,6 +1375,8 @@ impl EctoRuntime {
                 GpuTargetArg::Auto => {
                     if is_hardware_gpu && supports_f16 && limits.max_compute_workgroup_storage_size >= 32768 {
                         ShaderProfile::Modern32KbFp16
+                    } else if let Some((_, true)) = cuda_info {
+                        ShaderProfile::Modern32KbFp16
                     } else {
                         ShaderProfile::Legacy16KbFp32
                     }
@@ -1353,11 +1385,17 @@ impl EctoRuntime {
 
             let req = ad.request_device(&wgpu::DeviceDescriptor::default(), None).await;
             if let Ok((device, queue)) = req {
-                let suffix = if is_hardware_gpu { "" } else { " — CPU Software Vulkan (enable Kaggle GPU / nvidia_icd.json)" };
+                let (label, gpu_active) = if is_hardware_gpu {
+                    (format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type), true)
+                } else if let Some((ref cuda_label, _)) = cuda_info {
+                    (format!("{} [headless Vulkan: {}]", cuda_label, info.name), true)
+                } else {
+                    (format!("{} ({:?}, {:?}) — CPU Software Vulkan", info.name, info.backend, info.device_type), false)
+                };
                 return Self {
-                    adapter_label: format!("{} ({:?}, {:?}){}", info.name, info.backend, info.device_type, suffix),
+                    adapter_label: label,
                     profile,
-                    has_gpu: is_hardware_gpu,
+                    has_gpu: gpu_active,
                     budget,
                     device: Some(device),
                     queue: Some(queue),
@@ -1365,9 +1403,25 @@ impl EctoRuntime {
             }
         }
 
+        if let Some((cuda_label, is_modern)) = cuda_info {
+            let profile = match target {
+                GpuTargetArg::Pascal2016 => ShaderProfile::Legacy16KbFp32,
+                GpuTargetArg::TuringT4 | GpuTargetArg::ModernAda => ShaderProfile::Modern32KbFp16,
+                GpuTargetArg::Auto => if is_modern { ShaderProfile::Modern32KbFp16 } else { ShaderProfile::Legacy16KbFp32 },
+            };
+            return Self {
+                adapter_label: cuda_label,
+                profile,
+                has_gpu: true,
+                budget,
+                device: None,
+                queue: None,
+            };
+        }
+
         // Safe CPU Rayon fallback when running in GPU-less test containers
         Self {
-            adapter_label: "CPU Rayon Fallback (No Vulkan/Metal GPU found)".to_string(),
+            adapter_label: "CPU Rayon Fallback (No Vulkan/CUDA/Metal GPU found)".to_string(),
             profile: ShaderProfile::Legacy16KbFp32,
             has_gpu: false,
             budget,
@@ -1486,6 +1540,7 @@ impl EctoRuntime {
         let _ = offline;
         let is_builtin_preset = model.starts_with("ecto-") && resolved.is_none();
         if !plan_only && !is_builtin_preset {
+            println!("[ecto] Launching accelerated PyTorch/CUDA video runtime (first run downloads weights if not cached)...");
             let opts = VideoRunOptions {
                 model_ref: model,
                 resolved_record: resolved.as_ref(),
@@ -2683,16 +2738,20 @@ def fast_attention_context(torch_mod, hw, attn_mode: str):
     if attn_mode == "radial":
         active_label = "radial-sdpa"
 
+    ctx = nullcontext()
     try:
         from torch.nn.attention import SDPBackend, sdpa_kernel
 
         backends = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.CUDNN_ATTENTION, SDPBackend.MATH]
         if not hw["pascal_safe"]:
             backends.insert(0, SDPBackend.FLASH_ATTENTION)
-        with sdpa_kernel(backends):
-            yield active_label
+        ctx = sdpa_kernel(backends)
     except Exception:
-        yield active_label
+        ctx = nullcontext()
+
+    try:
+        with ctx:
+            yield active_label
     finally:
         if patched_sage:
             F.scaled_dot_product_attention = orig_sdpa
@@ -3461,6 +3520,10 @@ def prepare_dual_device(pipe, plan: str, args, hw, torch_mod):
             log(f"Max mode: {devices[1]} has {free_b / GB:.1f} GB free, needs ~{need_gb:.1f} GB; skipped.")
             return None
     replica = copy.deepcopy(denoiser).to(dev2)
+    for mod in replica.modules():
+        for attr_name, attr_val in list(vars(mod).items()):
+            if isinstance(attr_val, torch_mod.Tensor) and attr_val.device != dev2:
+                setattr(mod, attr_name, attr_val.to(dev2))
     replica.eval()
     return DualDeviceCFG(torch_mod, replica, devices[1], use_cache_context=hasattr(replica, "cache_context"))
 

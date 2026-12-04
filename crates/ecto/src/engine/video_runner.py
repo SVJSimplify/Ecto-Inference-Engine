@@ -308,16 +308,20 @@ def fast_attention_context(torch_mod, hw, attn_mode: str):
     if attn_mode == "radial":
         active_label = "radial-sdpa"
 
+    ctx = nullcontext()
     try:
         from torch.nn.attention import SDPBackend, sdpa_kernel
 
         backends = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.CUDNN_ATTENTION, SDPBackend.MATH]
         if not hw["pascal_safe"]:
             backends.insert(0, SDPBackend.FLASH_ATTENTION)
-        with sdpa_kernel(backends):
-            yield active_label
+        ctx = sdpa_kernel(backends)
     except Exception:
-        yield active_label
+        ctx = nullcontext()
+
+    try:
+        with ctx:
+            yield active_label
     finally:
         if patched_sage:
             F.scaled_dot_product_attention = orig_sdpa
@@ -1086,6 +1090,10 @@ def prepare_dual_device(pipe, plan: str, args, hw, torch_mod):
             log(f"Max mode: {devices[1]} has {free_b / GB:.1f} GB free, needs ~{need_gb:.1f} GB; skipped.")
             return None
     replica = copy.deepcopy(denoiser).to(dev2)
+    for mod in replica.modules():
+        for attr_name, attr_val in list(vars(mod).items()):
+            if isinstance(attr_val, torch_mod.Tensor) and attr_val.device != dev2:
+                setattr(mod, attr_name, attr_val.to(dev2))
     replica.eval()
     return DualDeviceCFG(torch_mod, replica, devices[1], use_cache_context=hasattr(replica, "cache_context"))
 

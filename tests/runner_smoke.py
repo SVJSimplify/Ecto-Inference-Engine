@@ -126,15 +126,37 @@ def main():
         checks["max mode: output identical to single device"] = mx["psnr_db"] == 50.0
 
         sys.path.insert(0, str(RUNNER.parent))
-        from video_runner import choose_memory_plan, resolve_ffmpeg_bin, supports_sage_auto
+        import torch
+        from video_runner import choose_memory_plan, fast_attention_context, resolve_ffmpeg_bin, supports_sage_auto
 
-        t4_hw = {"device": "cuda", "cc": (7, 5), "free_vram_gb": 14.7}
-        ampere_hw = {"device": "cuda", "cc": (8, 6), "free_vram_gb": 24.0}
+        t4_hw = {"device": "cuda", "cc": (7, 5), "free_vram_gb": 14.7, "pascal_safe": False}
+        ampere_hw = {"device": "cuda", "cc": (8, 6), "free_vram_gb": 24.0, "pascal_safe": False}
         wan_sizes = {"transformer": 2.8, "text_encoder": 10.6, "vae": 0.5}
         checks["t4 picks resident plan instead of model offload"] = choose_memory_plan("auto", t4_hw, wan_sizes, 3.0) == "resident"
         checks["sageattention auto-skipped on T4 sm_75"] = supports_sage_auto(t4_hw) is False
         checks["sageattention auto-enabled on Ampere sm_86"] = supports_sage_auto(ampere_hw) is True
         checks["ffmpeg binary resolved"] = resolve_ffmpeg_bin() is not None
+
+        prop_ok = False
+        try:
+            with fast_attention_context(torch, {"device": "cpu", "cc": None, "pascal_safe": True}, "auto"):
+                raise RuntimeError("probe")
+        except RuntimeError as exc:
+            prop_ok = str(exc) == "probe"
+        checks["fast_attention_context propagates exceptions cleanly"] = prop_ok
+
+        mx_fbc = subprocess.run(
+            [
+                sys.executable, str(RUNNER), "--model", str(wan), "--prompt", "a boat on the sea at dawn",
+                "--steps", "6", "--frames", "5", "--width", "32", "--height", "32",
+                "--cache", "fbc", "--motion-merge", "auto", "--mode", "max", "--parallel-devices", "cpu,cpu",
+                "--output", str(tmp / "wan_max_fbc.mp4"),
+            ],
+            capture_output=True, text=True,
+        )
+        checks["max mode + fbc has zero duplicate-hook warnings"] = (
+            mx_fbc.returncode == 0 and "not applied" not in (mx_fbc.stdout + mx_fbc.stderr)
+        )
 
         cfg_res = run(wan, tmp / "wan_cfg.mp4", "--frames", "9", "--cache", "off", "--cfg-cache", "auto")
         checks["cfg-cache skipped late uncond passes"] = cfg_res["ecto"]["cfg_skipped"] > 0
