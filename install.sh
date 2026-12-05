@@ -67,9 +67,7 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 export ECTO_PROMPT_CACHE_DIR="${ECTO_PROMPT_CACHE_DIR:-$HOME/.ecto/prompt_cache}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
-if python3 -c "import hf_transfer" >/dev/null 2>&1; then
-  export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
-fi
+export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
 __ECTO_ENV_EOF__
 # shellcheck source=/dev/null
 . "$ECTO_HOME_DIR/env.sh" || true

@@ -175,17 +175,43 @@ def pick_dtype(torch_mod, hw, requested: str):
 # ---------------------------------------------------------------- model loading & family
 
 
-def load_pipeline(diffusers_mod, model_ref: str, dtype):
+def _dtype_kwarg(diffusers_mod, dtype):
+    try:
+        parts = [int(x) for x in re.findall(r"\d+", getattr(diffusers_mod, "__version__", "0.0"))[:2]]
+        if tuple(parts) >= (0, 35):
+            return {"dtype": dtype}
+    except Exception:
+        pass
+    return {"torch_dtype": dtype}
+
+
+def load_pipeline(diffusers_mod, model_ref: str, dtype, skip_attrs=None):
+    dkw = _dtype_kwarg(diffusers_mod, dtype)
     p = Path(model_ref)
     if p.is_file() and p.suffix.lower() in (".safetensors", ".ckpt", ".pt", ".bin"):
         for cls_name in ("StableDiffusionXLPipeline", "StableDiffusionPipeline"):
             cls = getattr(diffusers_mod, cls_name, None)
             if cls is not None and hasattr(cls, "from_single_file"):
                 try:
+                    return cls.from_single_file(str(p), **dkw)
+                except TypeError:
                     return cls.from_single_file(str(p), torch_dtype=dtype)
                 except Exception:
                     pass
-    return diffusers_mod.DiffusionPipeline.from_pretrained(model_ref, torch_dtype=dtype)
+    if skip_attrs:
+        try:
+            return diffusers_mod.DiffusionPipeline.from_pretrained(model_ref, **dkw, **skip_attrs)
+        except TypeError:
+            try:
+                return diffusers_mod.DiffusionPipeline.from_pretrained(model_ref, torch_dtype=dtype, **skip_attrs)
+            except Exception:
+                pass
+        except Exception:
+            pass
+    try:
+        return diffusers_mod.DiffusionPipeline.from_pretrained(model_ref, **dkw)
+    except TypeError:
+        return diffusers_mod.DiffusionPipeline.from_pretrained(model_ref, torch_dtype=dtype)
 
 
 def detect_family(pipe):
@@ -660,6 +686,7 @@ class MotionGatedFFNController:
         self.state = {}
         self.tokens_total = 0
         self.tokens_skipped = 0
+        self.replica_ctrl = None
 
     def install(self):
         blocks = getattr(self.denoiser, "blocks", None) or getattr(self.denoiser, "transformer_blocks", None)
@@ -726,8 +753,10 @@ class MotionGatedFFNController:
         return installed > 0
 
     def stats(self):
-        pct = round((self.tokens_skipped / max(1, self.tokens_total)) * 100.0, 1)
-        return {"skipped_pct": pct, "tokens_skipped": self.tokens_skipped, "tokens_total": self.tokens_total}
+        total = self.tokens_total + (self.replica_ctrl.tokens_total if self.replica_ctrl is not None else 0)
+        skipped = self.tokens_skipped + (self.replica_ctrl.tokens_skipped if self.replica_ctrl is not None else 0)
+        pct = round((skipped / max(1, total)) * 100.0, 1)
+        return {"skipped_pct": pct, "tokens_skipped": skipped, "tokens_total": total}
 
 
 class AsymmetricCfgWrapper:
@@ -1318,6 +1347,51 @@ def _unpack_tensors_device(obj, target_dev, torch_mod):
     return obj
 
 
+def _prompt_cache_path(model_ref: str, pipe_name: str, dtype, args) -> tuple[Path, str]:
+    base_dir = os.environ.get("ECTO_PROMPT_CACHE_DIR") or str(
+        Path(os.environ.get("ECTO_HOME", str(Path.home() / ".ecto"))) / "prompt_cache"
+    )
+    cache_dir = Path(base_dir)
+    payload = json.dumps(
+        {
+            "v": 1,
+            "model": str(model_ref),
+            "pipe": str(pipe_name),
+            "dtype": str(dtype),
+            "prompt": args.prompt,
+            "negative_prompt": args.negative_prompt,
+            "guidance_scale": float(args.guidance_scale),
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    key = hashlib.sha256(payload).hexdigest()
+    if not re.fullmatch(r"[0-9a-f]{64}", key):
+        raise ValueError("invalid prompt cache key")
+    return cache_dir / f"{key}.pt", key
+
+
+def _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype):
+    if getattr(args, "prompt_cache", "auto") == "off" or getattr(args, "lora", ""):
+        return None
+    p = Path(args.model)
+    if p.is_file() and p.suffix.lower() in (".safetensors", ".ckpt", ".pt", ".bin"):
+        return None
+    try:
+        cfg = diffusers_mod.DiffusionPipeline.load_config(args.model)
+        pipe_name = cfg.get("_class_name")
+        if not pipe_name:
+            return None
+        cache_path, _ = _prompt_cache_path(args.model, pipe_name, dtype, args)
+        if not cache_path.is_file():
+            return None
+        # Verify the cached prompt tensor file loads cleanly before skipping text_encoder shards.
+        torch_mod.load(str(cache_path), map_location="cpu", weights_only=True)
+        skip = {attr: None for attr in TEXT_ENCODER_ATTRS if attr in cfg}
+        return skip or None
+    except Exception:
+        return None
+
+
 class PromptEmbeddingCache:
     """Wave 3: Caches text-encoder embeddings by canonical SHA-256 key under ~/.ecto/prompt_cache."""
 
@@ -1327,26 +1401,8 @@ class PromptEmbeddingCache:
         self.default_device = default_device
         self.hit = False
         self.saved = False
-        base_dir = os.environ.get("ECTO_PROMPT_CACHE_DIR") or str(
-            Path(os.environ.get("ECTO_HOME", str(Path.home() / ".ecto"))) / "prompt_cache"
-        )
-        self.cache_dir = Path(base_dir)
-        payload = json.dumps(
-            {
-                "v": 1,
-                "model": str(model_ref),
-                "pipe": type(pipe).__name__,
-                "dtype": str(dtype),
-                "prompt": args.prompt,
-                "negative_prompt": args.negative_prompt,
-                "guidance_scale": float(args.guidance_scale),
-            },
-            sort_keys=True,
-        ).encode("utf-8")
-        self.key = hashlib.sha256(payload).hexdigest()
-        if not re.fullmatch(r"[0-9a-f]{64}", self.key):
-            raise ValueError("invalid prompt cache key")
-        self.cache_path = self.cache_dir / f"{self.key}.pt"
+        self.cache_path, self.key = _prompt_cache_path(model_ref, type(pipe).__name__, dtype, args)
+        self.cache_dir = self.cache_path.parent
 
     def install(self):
         orig_encode = getattr(self.pipe, "encode_prompt", None)
@@ -1631,7 +1687,10 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     dtype, dtype_reason = pick_dtype(torch_mod, hw, precision)
 
     t_load0 = time.perf_counter()
-    pipe = load_pipeline(diffusers_mod, args.model, dtype)
+    skip_te = _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype) if mode == "ecto" else None
+    if skip_te:
+        log("Prompt cache hit detected; skipping text encoder weights during load.")
+    pipe = load_pipeline(diffusers_mod, args.model, dtype, skip_attrs=skip_te)
     family, spec = detect_family(pipe)
     is_video = is_video_pipeline(pipe)
     want_video = Path(args.output).suffix.lower() in VIDEO_EXTS
@@ -1690,7 +1749,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if vae is not None:
             if hasattr(vae, "enable_slicing"):
                 vae.enable_slicing()
-            if (plan in ("resident", "prefetch", "group", "sequential") or width * height >= 720 * 1280) and hasattr(vae, "enable_tiling"):
+            denoiser_vae_gb = sum(sizes.get(k, 0.0) for k in (*DENOISER_ATTRS, "vae"))
+            tight_vram = device == "cuda" and (hw["free_vram_gb"] - denoiser_vae_gb) < max(4.0, reserve + 1.0)
+            if (plan in ("prefetch", "group", "sequential") or width * height >= 720 * 1280 or tight_vram) and hasattr(vae, "enable_tiling"):
                 vae.enable_tiling()
         if args.fast_steps and args.steps > 10:
             run_steps = max(8, round(args.steps * 0.80))
@@ -1744,6 +1805,11 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 enable_step_cache(pipe, dual.replica, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
             else:
                 dual.use_cache_context = False
+            if motion_ctrl is not None:
+                rep_motion = MotionGatedFFNController(torch_mod, dual.replica, args.motion_merge, throttle)
+                if rep_motion.install():
+                    MotionStepTracker(dual.replica, rep_motion).install()
+                    motion_ctrl.replica_ctrl = rep_motion
             dual.install(tr_denoiser)
         else:
             if denoiser is not None and args.asymmetric_cfg != "off":
@@ -1985,9 +2051,7 @@ def build_parser():
 def main():
     args = build_parser().parse_args()
     ensure_runtime_deps()
-    import importlib.util
-    if importlib.util.find_spec("hf_transfer") is not None:
-        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import diffusers

@@ -15,6 +15,7 @@ Add --include-bf16 to also time the bf16 recipe from model cards (emulated on a 
 import argparse
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -47,16 +48,16 @@ def _load_compute_video_metrics():
     return compute_video_metrics
 
 CONFIGS = [
-    ("plain (model offload, no cache)", ["--cache", "off", "--offload", "model"]),
-    ("ecto resident (no cache)", ["--cache", "off"]),
-    ("ecto resident + fbc 0.05", ["--cache", "fbc", "--cache-threshold", "0.05"]),
-    ("ecto resident + fbc 0.10", ["--cache", "fbc", "--cache-threshold", "0.10"]),
+    ("plain (model offload, no cache)", ["--cache", "off", "--offload", "model", "--prompt-cache", "off"]),
+    ("ecto resident (no cache)", ["--cache", "off", "--prompt-cache", "off"]),
+    ("ecto resident + fbc 0.05", ["--cache", "fbc", "--cache-threshold", "0.05", "--prompt-cache", "off"]),
+    ("ecto resident + fbc 0.10", ["--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off"]),
     ("ecto resident + fbc + cfg-cache", ["--cache", "fbc", "--cache-threshold", "0.05", "--cfg-cache", "auto"]),
     ("ecto + asym-cfg + motion-merge + throttle", ["--cache", "fbc", "--cache-threshold", "0.05", "--asymmetric-cfg", "auto", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto"]),
     ("ecto + prefetch + prompt-cache", ["--offload", "prefetch", "--prompt-cache", "on", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle"]),
     ("ecto taylorseer", ["--cache", "taylorseer"]),
-    ("ecto max, no cache (2 GPUs)", ["--mode", "max", "--cache", "off"]),
-    ("ecto max + fbc + split-vae + hybrid (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--split-vae", "on", "--prompt-cache", "on"]),
+    ("ecto max, no cache (2 GPUs)", ["--mode", "max", "--cache", "off", "--prompt-cache", "off"]),
+    ("ecto max + full stack (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--split-vae", "on", "--prompt-cache", "on"]),
 ]
 
 
@@ -67,7 +68,7 @@ def read_frames(path: str):
 
 
 def run_config(label, extra, args, out_dir: Path):
-    slug = label.replace(" ", "_").replace("(", "").replace(")", "").replace(".", "")
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", label).strip("_").lower()
     out = out_dir / f"{slug}.mp4"
     metrics = out_dir / f"{slug}.json"
     cmd = [
