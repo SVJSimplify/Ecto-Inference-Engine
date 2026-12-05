@@ -17,6 +17,7 @@ Include external engines (ComfyUI headless, FastVideo, Wan2GP, xDiT, etc.) via -
 import argparse
 import importlib.util
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -44,21 +45,78 @@ RUNNER = next((p for p in RUNNER_CANDIDATES if p.exists()), RUNNER_CANDIDATES[0]
 sys.path.insert(0, str(RUNNER.parent))
 
 
-def _load_compute_video_metrics():
+def _load_runner_helpers():
     if RUNNER.exists():
         spec = importlib.util.spec_from_file_location("video_runner", RUNNER)
         if spec is not None and spec.loader is not None:
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            return mod.compute_video_metrics
-    from video_runner import compute_video_metrics
-    return compute_video_metrics
+            return mod.compute_video_metrics, mod.resolve_ffmpeg_bin
+    try:
+        from video_runner import compute_video_metrics, resolve_ffmpeg_bin
+        return compute_video_metrics, resolve_ffmpeg_bin
+    except ImportError as exc:
+        searched = ", ".join(str(p) for p in RUNNER_CANDIDATES[:5])
+        raise SystemExit(
+            f"[ecto compare] Could not find video_runner.py ({exc}). Searched: {searched}"
+        )
 
 
-def read_frames(path: str):
-    import imageio.v3 as iio
+def read_frames(path: str, resolve_ffmpeg_fn=None):
+    import numpy as np
 
-    return [frame for frame in iio.imiter(path)]
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Video file not found: {path}")
+
+    try:
+        import imageio.v3 as iio
+
+        return [np.asarray(frame) for frame in iio.imiter(path)]
+    except Exception:
+        pass
+
+    try:
+        import imageio_ffmpeg
+
+        reader = imageio_ffmpeg.read_frames(path)
+        meta = next(reader)
+        w, h = int(meta["size"][0]), int(meta["size"][1])
+        frames = [np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)).copy() for raw in reader]
+        if frames:
+            return frames
+    except Exception:
+        pass
+
+    try:
+        import imageio.v2 as iio2
+
+        with iio2.get_reader(path, "ffmpeg") as rdr:
+            return [np.asarray(f) for f in rdr]
+    except Exception:
+        pass
+
+    ff = resolve_ffmpeg_fn() if resolve_ffmpeg_fn else None
+    if ff:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path],
+            capture_output=True, text=True,
+        )
+        if probe.returncode == 0 and "x" in probe.stdout:
+            w_s, h_s = probe.stdout.strip().splitlines()[0].split("x")
+            w, h = int(w_s), int(h_s)
+            raw = subprocess.check_output(
+                [ff, "-v", "error", "-i", path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                stderr=subprocess.DEVNULL,
+            )
+            stride = w * h * 3
+            if stride > 0:
+                return [
+                    np.frombuffer(raw[i : i + stride], dtype=np.uint8).reshape((h, w, 3)).copy()
+                    for i in range(0, len(raw) - stride + 1, stride)
+                ]
+
+    raise RuntimeError(f"Could not decode video frames from {path}; install imageio-ffmpeg or ffmpeg.")
 
 
 def _poll_nvidia_smi_peak(stop_event: threading.Event, peak_holder: dict):
@@ -80,15 +138,70 @@ def _poll_nvidia_smi_peak(stop_event: threading.Event, peak_holder: dict):
         stop_event.wait(0.25)
 
 
-def run_ecto_variant(label: str, extra_args: list[str], args, out_dir: Path, run_idx: int):
-    slug = label.lower().replace(" ", "_").replace("+", "").replace("(", "").replace(")", "")
+def _ensure_local_snapshot(model_ref: str) -> tuple[str, bool]:
+    """Ensure model weights are cached locally once before launching contender subprocesses."""
+    import os
+
+    p = Path(model_ref)
+    if p.exists():
+        return str(p), True
+    if "/" not in model_ref or model_ref.startswith(("http://", "https://")):
+        return model_ref, False
+    try:
+        from huggingface_hub import snapshot_download
+
+        try:
+            snap = snapshot_download(repo_id=model_ref, local_files_only=True)
+            if Path(snap).is_dir() and (Path(snap) / "model_index.json").is_file():
+                print(f"[ecto compare] Using local cached model snapshot (no re-download): {snap}", flush=True)
+                return str(snap), True
+        except Exception:
+            pass
+        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+        print(f"[ecto compare] Downloading '{model_ref}' once into local HF cache...", flush=True)
+        snap = snapshot_download(repo_id=model_ref)
+        return str(snap), True
+    except Exception as exc:
+        print(f"[ecto compare] Snapshot pre-resolve skipped ({exc}); runner will resolve directly.", flush=True)
+        return model_ref, False
+
+
+def _compare_sig(args, extra_args, run_idx: int):
+    return {
+        "model": args.model,
+        "prompt": args.prompt,
+        "steps": args.steps,
+        "frames": args.frames,
+        "width": args.width,
+        "height": args.height,
+        "seed": args.seed,
+        "run_idx": run_idx,
+        "flags": list(extra_args),
+    }
+
+
+def run_ecto_variant(label: str, extra_args: list[str], args, out_dir: Path, run_idx: int, model_path: str, local_only: bool):
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", label).strip("_").lower() or "ecto"
     out_mp4 = out_dir / f"{slug}_r{run_idx}.mp4"
     metrics_json = out_dir / f"{slug}_r{run_idx}.json"
+    meta_file = out_dir / f"{slug}_r{run_idx}.meta.json"
+    sig = _compare_sig(args, extra_args, run_idx)
+    if getattr(args, "resume", False) and metrics_json.exists() and out_mp4.exists() and meta_file.exists():
+        try:
+            if json.loads(meta_file.read_text()) == sig:
+                print(f"  [resumed run {run_idx} from {metrics_json.name}]", flush=True)
+                payload = json.loads(metrics_json.read_text())["ecto"]
+                payload["label"] = label
+                payload.setdefault("wall_s", payload.get("gen_s", 0.0))
+                return payload
+        except Exception:
+            pass
+
     cmd = [
         sys.executable,
         str(RUNNER),
         "--model",
-        args.model,
+        model_path,
         "--prompt",
         args.prompt,
         "--steps",
@@ -107,11 +220,15 @@ def run_ecto_variant(label: str, extra_args: list[str], args, out_dir: Path, run
         str(metrics_json),
         *extra_args,
     ]
+    if local_only:
+        cmd.append("--local-files-only")
     t0 = time.perf_counter()
     proc = subprocess.run(cmd)
     wall_s = round(time.perf_counter() - t0, 2)
     if proc.returncode != 0 or not metrics_json.exists():
-        return {"label": label, "error": f"exit {proc.returncode}", "wall_s": wall_s}
+        reason = f"exit {proc.returncode}" if proc.returncode != 0 else "no metrics JSON"
+        return {"label": label, "error": reason, "wall_s": wall_s}
+    meta_file.write_text(json.dumps(sig))
     payload = json.loads(metrics_json.read_text())["ecto"]
     payload["label"] = label
     payload["wall_s"] = wall_s
@@ -123,7 +240,7 @@ def run_external_variant(spec: str, args, out_dir: Path, run_idx: int):
         raise ValueError(f"Invalid --external format '{spec}'; expected Name=command")
     label, template = spec.split("=", 1)
     label = label.strip()
-    slug = label.lower().replace(" ", "_")
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", label).strip("_").lower() or "ext"
     out_mp4 = out_dir / f"ext_{slug}_r{run_idx}.mp4"
     formatted = template.format(
         model=shlex.quote(args.model),
@@ -148,7 +265,8 @@ def run_external_variant(spec: str, args, out_dir: Path, run_idx: int):
     poller.join(timeout=1.0)
 
     if proc.returncode != 0 or not out_mp4.exists():
-        return {"label": label, "error": f"exit {proc.returncode}", "wall_s": wall_s}
+        reason = f"exit {proc.returncode}" if proc.returncode != 0 else "no output video"
+        return {"label": label, "error": reason, "wall_s": wall_s}
     return {
         "label": label,
         "wall_s": wall_s,
@@ -187,6 +305,19 @@ def _format_gpus(payload: dict) -> str:
     return "1 GPU" if payload.get("active_gpus", 1) == 1 else f"{payload.get('active_gpus', 1)} GPUs"
 
 
+def _flush_report(out_dir: Path, args, summary_rows: list[str], json_records: list[dict]) -> str:
+    header = (
+        f"# Ecto Multi-Engine Comparison\n\n"
+        f"Model {args.model} · {args.frames} frames @ {args.width}x{args.height} · {args.steps} steps · seed {args.seed}\n\n"
+        "| Engine / Preset | Cold (s) | Warm (s) | Stages (Enc / Denoise / VAE) | Speed vs Vanilla | Peak VRAM | GPUs | SSIM % / PSNR dB |\n"
+        "|---|---|---|---|---|---|---|---|"
+    )
+    report = header + "\n" + "\n".join(summary_rows) + "\n"
+    (out_dir / "compare_results.md").write_text(report)
+    (out_dir / "compare_results.json").write_text(json.dumps(json_records, indent=2))
+    return report
+
+
 def main():
     p = argparse.ArgumentParser(description="Ecto vs External Engines Leaderboard")
     p.add_argument("--model", default="Wan-AI/Wan2.1-T2V-1.3B-Diffusers")
@@ -198,53 +329,83 @@ def main():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--runs", type=int, default=2, help="Run twice by default to separate cold (run 1) vs warm (best/last)")
     p.add_argument("--max-only", action="store_true", help="Run only Ecto Max (2-GPU) and any --external contenders")
+    p.add_argument("--quick", action="store_true", help="Fast sanity benchmark (12 steps, 17 frames, 512x320, 1 run unless --runs specified)")
+    p.add_argument("--resume", action="store_true", help="Reuse matching completed contender runs in --out")
     p.add_argument("--out", default="ecto_compare")
     p.add_argument("--external", action="append", default=[], help='External contender: "Name=cmd --model {model} ... --output {output}"')
     args = p.parse_args()
 
+    if args.quick:
+        if args.steps == 30:
+            args.steps = 12
+        if args.frames == 33:
+            args.frames = 17
+        if args.width == 832:
+            args.width = 512
+        if args.height == 480:
+            args.height = 320
+
     import numpy as np
-    compute_video_metrics = _load_compute_video_metrics()
+    compute_video_metrics, resolve_ffmpeg_bin = _load_runner_helpers()
+    model_path, local_only = _ensure_local_snapshot(args.model)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     contenders = [
-        ("Vanilla Diffusers (uncached model offload)", ["--cache", "off", "--offload", "model", "--attn", "sdpa", "--prompt-cache", "off"], "1 GPU (cuda:0 baseline)"),
-        ("Diffusers + SDPA Resident", ["--cache", "off", "--offload", "resident", "--attn", "sdpa", "--prompt-cache", "off"], "1 GPU (cuda:0 baseline)"),
-        ("Ecto Balanced (Wave 1+2+3)", ["--cache", "fbc", "--cache-threshold", "0.05", "--attn", "auto", "--asymmetric-cfg", "auto", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--prompt-cache", "on"], "1 GPU (cuda:0 balanced)"),
+        ("Vanilla Diffusers (uncached model offload)", ["--mode", "balanced", "--cache", "off", "--offload", "model", "--attn", "sdpa", "--prompt-cache", "off", "--kv-cache", "off", "--rope-cache", "off", "--schedule-cache", "off", "--fast-shards", "off"], "1 GPU (cuda:0 baseline)"),
+        ("Diffusers + SDPA Resident", ["--mode", "balanced", "--cache", "off", "--offload", "resident", "--attn", "sdpa", "--prompt-cache", "off", "--kv-cache", "off", "--rope-cache", "off", "--schedule-cache", "off", "--fast-shards", "off"], "1 GPU (cuda:0 baseline)"),
+        ("Ecto Balanced (Wave 1+2+3)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.05", "--attn", "auto", "--asymmetric-cfg", "auto", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--prompt-cache", "on"], "1 GPU (cuda:0 balanced)"),
         ("Ecto Max (2-GPU + Split VAE + Hybrid)", ["--mode", "max", "--parallel-mode", "hybrid", "--split-vae", "on", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--prompt-cache", "on"], "2 GPUs (cuda:0 + cuda:1)"),
     ]
     if args.max_only:
-        contenders = [c for c in contenders if "--mode" in c[1]]
+        contenders = [c for c in contenders if "max" in c[1]]
 
     summary_rows = []
     json_records = []
     ref_frames = None
     ref_warm_s = None
+    ref_attempted = False
     total_contenders = len(contenders) + len(args.external)
 
     for idx, (label, flags, gpu_note) in enumerate(contenders, start=1):
         print(f"\n=== [{idx}/{total_contenders}] {label} [{gpu_note}] ===", flush=True)
-        runs = [run_ecto_variant(label, flags, args, out_dir, i + 1) for i in range(max(1, args.runs))]
+        runs = [run_ecto_variant(label, flags, args, out_dir, i + 1, model_path, local_only) for i in range(max(1, args.runs))]
         valid = [r for r in runs if "error" not in r]
         if not valid:
+            if not ref_attempted:
+                ref_attempted = True
             summary_rows.append(f"| {label} | failed ({runs[0].get('error')}) | | | | | | |")
             json_records.append({"label": label, "runs": runs})
+            _flush_report(out_dir, args, summary_rows, json_records)
             continue
         cold = valid[0]
         warm = valid[-1]
-        if ref_frames is None:
-            ref_frames = read_frames(warm["saved_path"])
-            ref_warm_s = warm["gen_s"]
-            ssim, psnr = ("ref", "ref")
+        if not ref_attempted:
+            ref_attempted = True
+            try:
+                ref_frames = read_frames(warm["saved_path"], resolve_ffmpeg_bin)
+                ref_warm_s = warm["gen_s"]
+                ssim, psnr = ("ref", "ref")
+            except Exception as exc:
+                print(f"[ecto compare] Warning: could not decode reference video '{warm.get('saved_path')}': {exc}", flush=True)
+                ref_warm_s = warm["gen_s"]
+                ssim, psnr = ("err", "err")
+        elif ref_frames is not None:
+            try:
+                ssim, psnr = compute_video_metrics(ref_frames, read_frames(warm["saved_path"], resolve_ffmpeg_bin), np)
+            except Exception as exc:
+                print(f"[ecto compare] Warning: metric calc failed for '{label}': {exc}", flush=True)
+                ssim, psnr = ("err", "err")
         else:
-            ssim, psnr = compute_video_metrics(ref_frames, read_frames(warm["saved_path"]), np)
-        speedup = round(ref_warm_s / max(0.01, warm["gen_s"]), 2) if ref_warm_s else "-"
+            ssim, psnr = ("no-ref", "no-ref")
+        speedup = f"{round(ref_warm_s / max(0.01, warm['gen_s']), 2)}x" if ref_warm_s else "-"
         summary_rows.append(
             f"| {label} | {cold['gen_s']}s | {warm['gen_s']}s | {warm['text_encode_s']}s / {warm['denoise_s']}s / {warm['vae_decode_s']}s | "
-            f"{speedup}x | {_format_vram(warm)} | {_format_gpus(warm)} | {ssim} / {psnr} |"
+            f"{speedup} | {_format_vram(warm)} | {_format_gpus(warm)} | {ssim} / {psnr} |"
         )
-        json_records.append({"label": label, "cold": cold, "warm": warm, "speedup_x": speedup, "ssim": ssim, "psnr": psnr})
+        json_records.append({"label": label, "cold": cold, "warm": warm, "speedup": speedup, "ssim": ssim, "psnr": psnr})
+        _flush_report(out_dir, args, summary_rows, json_records)
 
     for ext_i, spec in enumerate(args.external, start=len(contenders) + 1):
         ext_label = spec.split("=", 1)[0].strip() if "=" in spec else spec
@@ -255,25 +416,26 @@ def main():
             label = spec.split("=", 1)[0].strip()
             summary_rows.append(f"| {label} (external) | failed ({runs[0].get('error')}) | | | | | | |")
             json_records.append({"label": label, "external": True, "runs": runs})
+            _flush_report(out_dir, args, summary_rows, json_records)
             continue
         cold = valid[0]
         warm = valid[-1]
-        ssim, psnr = compute_video_metrics(ref_frames, read_frames(warm["saved_path"]), np) if ref_frames is not None else ("-", "-")
-        speedup = round(ref_warm_s / max(0.01, warm["gen_s"]), 2) if ref_warm_s else "-"
+        if ref_frames is not None:
+            try:
+                ssim, psnr = compute_video_metrics(ref_frames, read_frames(warm["saved_path"], resolve_ffmpeg_bin), np)
+            except Exception as exc:
+                print(f"[ecto compare] Warning: metric calc failed for '{ext_label}': {exc}", flush=True)
+                ssim, psnr = ("err", "err")
+        else:
+            ssim, psnr = ("-", "-")
+        speedup = f"{round(ref_warm_s / max(0.01, warm['gen_s']), 2)}x" if ref_warm_s else "-"
         summary_rows.append(
-            f"| {warm['label']} (external) | {cold['gen_s']}s | {warm['gen_s']}s | - | {speedup}x | {warm['peak_vram_mb']:.0f} MB | external | {ssim} / {psnr} |"
+            f"| {warm['label']} (external) | {cold['gen_s']}s | {warm['gen_s']}s | - | {speedup} | {warm['peak_vram_mb']:.0f} MB | external | {ssim} / {psnr} |"
         )
-        json_records.append({"label": warm["label"], "external": True, "cold": cold, "warm": warm, "speedup_x": speedup, "ssim": ssim, "psnr": psnr})
+        json_records.append({"label": warm["label"], "external": True, "cold": cold, "warm": warm, "speedup": speedup, "ssim": ssim, "psnr": psnr})
+        _flush_report(out_dir, args, summary_rows, json_records)
 
-    header = (
-        f"# Ecto Multi-Engine Comparison\n\n"
-        f"Model {args.model} · {args.frames} frames @ {args.width}x{args.height} · {args.steps} steps · seed {args.seed}\n\n"
-        "| Engine / Preset | Cold (s) | Warm (s) | Stages (Enc / Denoise / VAE) | Speed vs Vanilla | Peak VRAM | GPUs | SSIM % / PSNR dB |\n"
-        "|---|---|---|---|---|---|---|---|"
-    )
-    report = header + "\n" + "\n".join(summary_rows) + "\n"
-    (out_dir / "compare_results.md").write_text(report)
-    (out_dir / "compare_results.json").write_text(json.dumps(json_records, indent=2))
+    report = _flush_report(out_dir, args, summary_rows, json_records)
     print("\n" + report)
 
 

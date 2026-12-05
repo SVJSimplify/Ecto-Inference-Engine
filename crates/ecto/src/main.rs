@@ -5,7 +5,7 @@ use ecto::engine::format_loader::{
 use ecto::engine::gpu_profile::{EctoRuntime, GpuTargetArg};
 use ecto::engine::memory_tier::TierBudget;
 use ecto::engine::model_puller::pull_model;
-use ecto::engine::video_engine::{run_fast_patch_update, run_full_rust_self_update, RunnerTuning};
+use ecto::engine::video_engine::{manage_prompt_cache, run_fast_patch_update, run_full_rust_self_update, RunnerTuning};
 use ecto::server;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -107,12 +107,30 @@ enum Commands {
         /// Split 3D VAE decoding spatially across 2 GPUs in max mode: auto | on | off
         #[arg(long, default_value = "auto")]
         split_vae: String,
-        /// 2-GPU parallelism in max mode: auto | cfg | sequence | model | pipeline | hybrid
+        /// GPU parallelism: auto | single | data | cfg | sequence | model | pipeline | hybrid | async
         #[arg(long, default_value = "auto")]
         parallel_mode: String,
+        /// Pre-initialize CUDA contexts across multiple GPUs: auto | on | off
+        #[arg(long, default_value = "auto")]
+        init_multi_cuda: String,
         /// Disk prompt-embedding cache: auto | on | off
         #[arg(long, default_value = "auto")]
         prompt_cache: String,
+        /// Static cross-attention K/V cache across denoising steps: auto | on | off
+        #[arg(long, default_value = "auto")]
+        kv_cache: String,
+        /// Static 3D RoPE positional embedding cache: auto | on | off
+        #[arg(long, default_value = "auto")]
+        rope_cache: String,
+        /// Cosine schedule-aware FirstBlockCache thresholds: auto | on | off
+        #[arg(long, default_value = "auto")]
+        schedule_cache: String,
+        /// Parallel CPU safetensors page-cache warming & pinned buffers: auto | on | off
+        #[arg(long, default_value = "auto")]
+        fast_shards: String,
+        /// Load strictly from local cached snapshots without Hugging Face Hub HTTP calls
+        #[arg(long, default_value_t = false)]
+        local_files_only: bool,
         /// Optional few-step distilled LoRA repo or .safetensors path
         #[arg(long, default_value = "")]
         lora: String,
@@ -122,7 +140,7 @@ enum Commands {
         /// Optional fast scheduler override: auto | unipc | euler | lcm | dpm
         #[arg(long, default_value = "auto")]
         scheduler: String,
-        /// Weight-only denoiser quantization (via torchao): off | int8 | fp8
+        /// Weight-only quantization (via torchao): off | int8 | fp8 | int8-te
         #[arg(long, default_value = "off")]
         quantize: String,
         /// torch.compile denoiser mode: off | auto | default | reduce-overhead | max-autotune
@@ -182,6 +200,15 @@ enum Commands {
         gpu: GpuTargetArg,
         #[arg(long, default_value_t = true)]
         compare: bool,
+    },
+    /// Inspect or prune the global cross-project prompt embedding cache (~/.ecto/prompt_cache)
+    Cache {
+        /// stats | prune
+        #[arg(default_value = "stats")]
+        action: String,
+        /// Maximum cache size in GB when running `ecto cache prune`
+        #[arg(long, default_value_t = 5.0)]
+        max_gb: f64,
     },
 }
 
@@ -286,7 +313,13 @@ async fn main() {
             adaptive_precision,
             split_vae,
             parallel_mode,
+            init_multi_cuda,
             prompt_cache,
+            kv_cache,
+            rope_cache,
+            schedule_cache,
+            fast_shards,
+            local_files_only,
             lora,
             lora_scale,
             scheduler,
@@ -315,7 +348,13 @@ async fn main() {
                 adaptive_precision,
                 split_vae,
                 parallel_mode,
+                init_multi_cuda,
                 prompt_cache,
+                kv_cache,
+                rope_cache,
+                schedule_cache,
+                fast_shards,
+                local_files_only,
                 lora,
                 lora_scale,
                 scheduler,
@@ -380,6 +419,12 @@ async fn main() {
         } => {
             let runtime = EctoRuntime::init(true, gpu, TierBudget::default()).await;
             runtime.run_benchmark(&model, compare, gpu).await;
+        }
+        Commands::Cache { action, max_gb } => {
+            if let Err(err) = manage_prompt_cache(&action, max_gb) {
+                eprintln!("[ecto cache] Error: {}", err);
+                std::process::exit(1);
+            }
         }
     }
 }

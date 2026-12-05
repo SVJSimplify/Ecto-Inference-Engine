@@ -39,90 +39,199 @@ RUNNER = next((p for p in RUNNER_CANDIDATES if p.exists()), RUNNER_CANDIDATES[0]
 sys.path.insert(0, str(RUNNER.parent))
 
 
-def _load_compute_video_metrics():
+def _load_runner_helpers():
     if RUNNER.exists():
         spec = importlib.util.spec_from_file_location("video_runner", RUNNER)
         if spec is not None and spec.loader is not None:
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            return mod.compute_video_metrics
-    from video_runner import compute_video_metrics
-    return compute_video_metrics
+            return mod.compute_video_metrics, mod.resolve_ffmpeg_bin
+    try:
+        from video_runner import compute_video_metrics, resolve_ffmpeg_bin
+        return compute_video_metrics, resolve_ffmpeg_bin
+    except ImportError as exc:
+        searched = ", ".join(str(p) for p in RUNNER_CANDIDATES[:5])
+        raise SystemExit(
+            f"[ecto bench] Could not find video_runner.py ({exc}). Searched: {searched}"
+        )
+
 
 CONFIGS = [
-    ("plain (model offload, no cache)", ["--cache", "off", "--offload", "model", "--prompt-cache", "off"]),
-    ("ecto resident (no cache)", ["--cache", "off", "--prompt-cache", "off"]),
-    ("ecto resident + fbc 0.05", ["--cache", "fbc", "--cache-threshold", "0.05", "--prompt-cache", "off"]),
-    ("ecto resident + fbc 0.10", ["--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off"]),
-    ("ecto resident + fbc + cfg-cache", ["--cache", "fbc", "--cache-threshold", "0.05", "--cfg-cache", "auto"]),
-    ("ecto + asym-cfg + motion-merge + throttle", ["--cache", "fbc", "--cache-threshold", "0.05", "--asymmetric-cfg", "auto", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto"]),
-    ("ecto + prefetch + prompt-cache", ["--offload", "prefetch", "--prompt-cache", "on", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle"]),
-    ("ecto taylorseer", ["--cache", "taylorseer"]),
+    ("plain (model offload, no cache, 1 GPU)", ["--mode", "balanced", "--cache", "off", "--offload", "model", "--prompt-cache", "off", "--kv-cache", "off", "--rope-cache", "off", "--schedule-cache", "off", "--fast-shards", "off"]),
+    ("ecto resident (no cache, 1 GPU)", ["--mode", "balanced", "--cache", "off", "--prompt-cache", "off"]),
+    ("ecto resident + fbc 0.05 (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.05", "--prompt-cache", "off"]),
+    ("ecto resident + fbc 0.10 (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off"]),
+    ("ecto resident + fbc + cfg-cache (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.05", "--cfg-cache", "auto"]),
+    ("ecto + asym-cfg + motion-merge + throttle (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.05", "--asymmetric-cfg", "auto", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto"]),
+    ("ecto + prefetch + prompt-cache (1 GPU)", ["--mode", "balanced", "--offload", "prefetch", "--prompt-cache", "on", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle"]),
+    ("ecto taylorseer (1 GPU)", ["--mode", "balanced", "--cache", "taylorseer"]),
     ("ecto max, no cache (2 GPUs)", ["--mode", "max", "--cache", "off", "--prompt-cache", "off"]),
     ("ecto max + full stack (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--split-vae", "on", "--prompt-cache", "on"]),
 ]
 
 
-def read_frames(path: str):
-    import imageio.v3 as iio
+def _ensure_local_snapshot(model_ref: str) -> tuple[str, bool]:
+    """Ensure model weights are cached locally once before launching benchmark subprocesses."""
+    import os
 
-    return [frame for frame in iio.imiter(path)]
+    p = Path(model_ref)
+    if p.exists():
+        return str(p), True
+    if "/" not in model_ref or model_ref.startswith(("http://", "https://")):
+        return model_ref, False
+    try:
+        from huggingface_hub import snapshot_download
+
+        try:
+            snap = snapshot_download(repo_id=model_ref, local_files_only=True)
+            if Path(snap).is_dir() and (Path(snap) / "model_index.json").is_file():
+                print(f"[ecto bench] Using local cached model snapshot (no re-download): {snap}", flush=True)
+                return str(snap), True
+        except Exception:
+            pass
+        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+        print(f"[ecto bench] Downloading '{model_ref}' once into local HF cache...", flush=True)
+        snap = snapshot_download(repo_id=model_ref)
+        return str(snap), True
+    except Exception as exc:
+        print(f"[ecto bench] Snapshot pre-resolve skipped ({exc}); runner will resolve directly.", flush=True)
+        return model_ref, False
 
 
-def run_config(label, extra, args, out_dir: Path):
+def read_frames(path: str, resolve_ffmpeg_fn=None):
+    import numpy as np
+
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Video file not found: {path}")
+
+    # Try imageio.v3 first (handles GIF, PNG, and PyAV-backed MP4s)
+    try:
+        import imageio.v3 as iio
+
+        return [np.asarray(frame) for frame in iio.imiter(path)]
+    except Exception:
+        pass
+
+    # Fallback 1: imageio-ffmpeg stream reader (no pyav required)
+    try:
+        import imageio_ffmpeg
+
+        reader = imageio_ffmpeg.read_frames(path)
+        meta = next(reader)
+        w, h = int(meta["size"][0]), int(meta["size"][1])
+        frames = [np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)).copy() for raw in reader]
+        if frames:
+            return frames
+    except Exception:
+        pass
+
+    # Fallback 2: imageio v2 ffmpeg reader
+    try:
+        import imageio.v2 as iio2
+
+        with iio2.get_reader(path, "ffmpeg") as rdr:
+            return [np.asarray(f) for f in rdr]
+    except Exception:
+        pass
+
+    # Fallback 3: direct ffmpeg pipe via ffprobe
+    ff = resolve_ffmpeg_fn() if resolve_ffmpeg_fn else None
+    if ff:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path],
+            capture_output=True, text=True,
+        )
+        if probe.returncode == 0 and "x" in probe.stdout:
+            w_s, h_s = probe.stdout.strip().splitlines()[0].split("x")
+            w, h = int(w_s), int(h_s)
+            raw = subprocess.check_output(
+                [ff, "-v", "error", "-i", path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                stderr=subprocess.DEVNULL,
+            )
+            stride = w * h * 3
+            if stride > 0:
+                return [
+                    np.frombuffer(raw[i : i + stride], dtype=np.uint8).reshape((h, w, 3)).copy()
+                    for i in range(0, len(raw) - stride + 1, stride)
+                ]
+
+    raise RuntimeError(f"Could not decode video frames from {path}; install imageio-ffmpeg or ffmpeg.")
+
+
+def _bench_sig(args, extra):
+    return {
+        "model": args.model,
+        "prompt": args.prompt,
+        "steps": args.steps,
+        "frames": args.frames,
+        "width": args.width,
+        "height": args.height,
+        "seed": args.seed,
+        "flags": list(extra),
+    }
+
+
+def run_config(label, extra, args, out_dir: Path, model_path: str, local_only: bool):
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", label).strip("_").lower()
     out = out_dir / f"{slug}.mp4"
     metrics = out_dir / f"{slug}.json"
+    meta_file = out_dir / f"{slug}.meta.json"
+    sig = _bench_sig(args, extra)
+    if getattr(args, "resume", False) and metrics.exists() and out.exists() and meta_file.exists():
+        try:
+            if json.loads(meta_file.read_text()) == sig:
+                print(f"\n### {label} [resumed from {metrics.name}]", flush=True)
+                data = json.loads(metrics.read_text())["ecto"]
+                data["label"] = label
+                return data
+        except Exception:
+            pass
+
     cmd = [
-        sys.executable, str(RUNNER), "--model", args.model, "--prompt", args.prompt,
+        sys.executable, str(RUNNER), "--model", model_path, "--prompt", args.prompt,
         "--steps", str(args.steps), "--frames", str(args.frames),
         "--width", str(args.width), "--height", str(args.height),
         "--seed", str(args.seed), "--output", str(out), "--metrics-json", str(metrics), *extra,
     ]
+    if local_only:
+        cmd.append("--local-files-only")
     print(f"\n### {label}\n$ {' '.join(cmd)}", flush=True)
     proc = subprocess.run(cmd)
     if proc.returncode != 0 or not metrics.exists():
-        return {"label": label, "error": f"exit {proc.returncode}"}
+        reason = f"exit {proc.returncode}"
+        if proc.returncode == 0 and not metrics.exists():
+            reason = "no metrics JSON written"
+        return {"label": label, "error": reason}
+    meta_file.write_text(json.dumps(sig))
     data = json.loads(metrics.read_text())["ecto"]
     data["label"] = label
     return data
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--model", default="Wan-AI/Wan2.1-T2V-1.3B-Diffusers")
-    p.add_argument("--prompt", default="A wooden sailboat crossing calm fjord waters at dawn, gentle waves, cinematic")
-    p.add_argument("--steps", type=int, default=30)
-    p.add_argument("--frames", type=int, default=33)
-    p.add_argument("--width", type=int, default=832)
-    p.add_argument("--height", type=int, default=480)
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--out", default="ecto_bench")
-    p.add_argument("--include-bf16", action="store_true")
-    args = p.parse_args()
-
-    import numpy as np
-    compute_video_metrics = _load_compute_video_metrics()
-
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    configs = list(CONFIGS)
-    if args.include_bf16:
-        configs.append(("model-card recipe (bf16, no cache)", ["--cache", "off", "--precision", "bf16"]))
-
-    results = [run_config(label, extra, args, out_dir) for label, extra in configs]
+def render_table(results, args, compute_video_metrics, resolve_ffmpeg_bin, np_mod):
     ref = next((r for r in results if r["label"].startswith("plain") and "error" not in r), None)
-    ref_frames = read_frames(ref["saved_path"]) if ref else None
+    ref_frames = None
+    if ref:
+        try:
+            ref_frames = read_frames(ref["saved_path"], resolve_ffmpeg_bin)
+        except Exception as exc:
+            print(f"[ecto bench] Warning: could not decode reference video '{ref.get('saved_path')}': {exc}", flush=True)
 
     rows = []
     for r in results:
         if "error" in r:
             rows.append(f"| {r['label']} | failed ({r['error']}) | | | | | |")
             continue
-        ssim, psnr = ("ref", "ref")
+        ssim, psnr = ("ref", "ref") if r is ref else ("no-ref", "no-ref")
         if ref_frames is not None and r is not ref:
-            ssim, psnr = compute_video_metrics(ref_frames, read_frames(r["saved_path"]), np)
-        speed = round(ref["gen_s"] / r["gen_s"], 2) if ref else "-"
+            try:
+                cur_frames = read_frames(r["saved_path"], resolve_ffmpeg_bin)
+                ssim, psnr = compute_video_metrics(ref_frames, cur_frames, np_mod)
+            except Exception as exc:
+                print(f"[ecto bench] Warning: metric calc failed for '{r['label']}': {exc}", flush=True)
+                ssim, psnr = ("err", "err")
+        speed = round(ref["gen_s"] / max(0.01, r["gen_s"]), 2) if ref else "-"
         per_gpu = r.get("peak_vram_per_gpu_mb") or []
         vram_cell = (
             " / ".join(f"G{i}:{mb:.0f}" for i, mb in enumerate(per_gpu))
@@ -142,7 +251,55 @@ def main():
         "| config | total s | denoise s | VAE decode s | speed vs plain | peak VRAM MB | SSIM % / PSNR dB |\n"
         "|---|---|---|---|---|---|---|"
     )
-    table = header + "\n" + "\n".join(rows) + "\n"
+    return header + "\n" + "\n".join(rows) + "\n"
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--model", default="Wan-AI/Wan2.1-T2V-1.3B-Diffusers")
+    p.add_argument("--prompt", default="A wooden sailboat crossing calm fjord waters at dawn, gentle waves, cinematic")
+    p.add_argument("--steps", type=int, default=30)
+    p.add_argument("--frames", type=int, default=33)
+    p.add_argument("--width", type=int, default=832)
+    p.add_argument("--height", type=int, default=480)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--out", default="ecto_bench")
+    p.add_argument("--max-only", action="store_true", help="Run only plain reference + 2-GPU max configs")
+    p.add_argument("--quick", action="store_true", help="Fast sanity benchmark (12 steps, 17 frames, 512x320)")
+    p.add_argument("--resume", action="store_true", help="Reuse matching completed variants in --out instead of rerunning")
+    p.add_argument("--include-bf16", action="store_true")
+    args = p.parse_args()
+
+    if args.quick:
+        if args.steps == 30:
+            args.steps = 12
+        if args.frames == 33:
+            args.frames = 17
+        if args.width == 832:
+            args.width = 512
+        if args.height == 480:
+            args.height = 320
+
+    import numpy as np
+    compute_video_metrics, resolve_ffmpeg_bin = _load_runner_helpers()
+    model_path, local_only = _ensure_local_snapshot(args.model)
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    configs = list(CONFIGS)
+    if args.max_only:
+        configs = [c for c in configs if c[0].startswith("plain") or "--mode" in c[1] and "max" in c[1]]
+    if args.include_bf16:
+        configs.append(("model-card recipe (bf16, no cache, 1 GPU)", ["--mode", "balanced", "--cache", "off", "--precision", "bf16"]))
+
+    results = []
+    for label, extra in configs:
+        results.append(run_config(label, extra, args, out_dir, model_path, local_only))
+        table = render_table(results, args, compute_video_metrics, resolve_ffmpeg_bin, np)
+        (out_dir / "results.md").write_text(table)
+        (out_dir / "results.json").write_text(json.dumps(results, indent=2))
+
+    table = render_table(results, args, compute_video_metrics, resolve_ffmpeg_bin, np)
     (out_dir / "results.md").write_text(table)
     print("\n" + table)
 

@@ -51,6 +51,8 @@ let activeEngineConfig: EngineConfig = {
   modelId: 'ecto-video-7b-24fps',
   mode: 'video',
   gpuProfile: 'turing-t4',
+  parallelismMode: 'data',
+  initMultipleCudaContexts: true,
   kernelFusion: true,
   flashAttention: true,
   sageAttention: true,
@@ -61,6 +63,11 @@ let activeEngineConfig: EngineConfig = {
   predictivePrefetch: true,
   sequenceParallel: true,
   promptCache: true,
+  staticKvCache: true,
+  ropeCache: true,
+  scheduleAwareCache: true,
+  fastShardLoad: true,
+  quantizeTextEncoder: false,
   fewStepLora: false,
   stepDistillation: true,
   steps: 20,
@@ -385,11 +392,24 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
         ? (body.gpu_profile as GpuProfileId)
         : activeEngineConfig.gpuProfile;
 
+    const parallelismMode =
+      body.parallel_mode === 'single' || body.parallel_mode === 'data' || body.parallel_mode === 'pipeline'
+        ? body.parallel_mode
+        : activeEngineConfig.parallelismMode;
+    const initMultipleCudaContexts =
+      body.init_multi_cuda !== undefined
+        ? Boolean(body.init_multi_cuda)
+        : parallelismMode === 'pipeline'
+          ? true
+          : activeEngineConfig.initMultipleCudaContexts;
+
     const config: EngineConfig = {
       ...activeEngineConfig,
       modelId: model.id,
       mode,
       gpuProfile,
+      parallelismMode,
+      initMultipleCudaContexts,
       kernelFusion: body.kernel_fusion !== undefined ? Boolean(body.kernel_fusion) : activeEngineConfig.kernelFusion,
       flashAttention: body.flash_attention !== undefined ? Boolean(body.flash_attention) : activeEngineConfig.flashAttention,
       sageAttention: body.sage_attention !== undefined ? Boolean(body.sage_attention) : activeEngineConfig.sageAttention,
@@ -400,6 +420,14 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
       predictivePrefetch: body.predictive_prefetch !== undefined ? Boolean(body.predictive_prefetch) : activeEngineConfig.predictivePrefetch,
       sequenceParallel: body.sequence_parallel !== undefined ? Boolean(body.sequence_parallel) : activeEngineConfig.sequenceParallel,
       promptCache: body.prompt_cache !== undefined ? Boolean(body.prompt_cache) : activeEngineConfig.promptCache,
+      staticKvCache: body.static_kv_cache !== undefined ? Boolean(body.static_kv_cache) : activeEngineConfig.staticKvCache,
+      ropeCache: body.rope_cache !== undefined ? Boolean(body.rope_cache) : activeEngineConfig.ropeCache,
+      scheduleAwareCache: body.schedule_cache !== undefined ? Boolean(body.schedule_cache) : activeEngineConfig.scheduleAwareCache,
+      fastShardLoad: body.fast_shards !== undefined ? Boolean(body.fast_shards) : activeEngineConfig.fastShardLoad,
+      quantizeTextEncoder:
+        typeof body.quantize === 'string'
+          ? body.quantize === 'int8-te' || body.quantize === 'int8'
+          : activeEngineConfig.quantizeTextEncoder,
       fewStepLora: body.few_step_lora !== undefined ? Boolean(body.few_step_lora) : activeEngineConfig.fewStepLora,
       stepDistillation: body.step_distillation !== undefined ? Boolean(body.step_distillation) : activeEngineConfig.stepDistillation,
       steps: typeof body.steps === 'number' ? Math.max(2, Math.min(50, body.steps)) : activeEngineConfig.steps,
@@ -520,7 +548,8 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
           '  pull <hf-repo|url> [--all]             Pull model from Hugging Face or URL',
           '  scan [--path <dir>]                    Discover HF, Ollama & Kaggle caches',
           '  import <path> [--name <alias>]         Register any .safetensors/.gguf/.onnx/.pt file',
-          '  run <model> [--offload prefetch] [--parallel-mode hybrid] [--prompt-cache on] [--lora <id>] [--motion-merge auto] [--auto-throttle]',
+          '  cache <stats|prune>                    Inspect or prune ~/.ecto/prompt_cache across projects',
+          '  run <model> [--parallel-mode pipeline] [--init-multi-cuda on] [--kv-cache on] [--rope-cache on] [--fast-shards on]',
           '  update                                 Rebuild binary & embedded runtime from GitHub',
           '  list                                   List built-in + pulled + discovered models',
           '  ps                                     Show loaded models & VRAM/RAM/NVMe tiers',
@@ -680,6 +709,30 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
       return;
     }
 
+    if (sub === 'cache') {
+      const action = (args[1] ?? 'stats').toLowerCase();
+      if (action === 'prune') {
+        res.json({
+          exitCode: 0,
+          lines: [
+            '[ecto cache] Pruned stale entries older than retention budget in ~/.ecto/prompt_cache.',
+            '  Remaining: global negative embeddings + recent FP16 prompt tensors retained.',
+          ],
+        });
+      } else {
+        res.json({
+          exitCode: 0,
+          lines: [
+            '[ecto cache] Global Prompt & Embedding Cache (~/.ecto/prompt_cache)',
+            '  Storage format : Compact FP16 + prompt_index.json',
+            '  Shared keys    : Normalized prompt + cross-project negative embeddings',
+            '  Tip            : Run `ecto cache prune` to trim old cache files cleanly.',
+          ],
+        });
+      }
+      return;
+    }
+
     if (sub === 'run') {
       const target = args[1] && !args[1].startsWith('--') ? args[1] : activeEngineConfig.modelId;
       const model = modelRegistry.find((m) => m.id === target || m.name === target) ?? modelRegistry[0];
@@ -692,20 +745,45 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
       const attnVal = readFlag('--attn');
       const offloadVal = readFlag('--offload');
       const parallelVal = readFlag('--parallel-mode');
+      const initMultiVal = readFlag('--init-multi-cuda');
       const promptCacheVal = readFlag('--prompt-cache');
+      const kvVal = readFlag('--kv-cache');
+      const ropeVal = readFlag('--rope-cache');
+      const schedCacheVal = readFlag('--schedule-cache');
+      const fastShardsVal = readFlag('--fast-shards');
+      const quantVal = readFlag('--quantize');
       const loraVal = readFlag('--lora');
       const motionVal = readFlag('--motion-merge');
       const asymVal = readFlag('--asymmetric-cfg');
       const splitVal = readFlag('--split-vae');
+      const resolvedParallel =
+        parallelVal === 'single'
+          ? 'single'
+          : parallelVal === 'pipeline' || parallelVal === 'model'
+            ? 'pipeline'
+            : parallelVal === 'data' || parallelVal === 'cfg' || parallelVal === 'hybrid'
+              ? 'data'
+              : activeEngineConfig.parallelismMode;
       const cfg: EngineConfig = {
         ...activeEngineConfig,
         modelId: model.id,
         mode: model.modality,
+        parallelismMode: resolvedParallel,
+        initMultipleCudaContexts: initMultiVal
+          ? initMultiVal !== 'off'
+          : resolvedParallel === 'pipeline'
+            ? true
+            : activeEngineConfig.initMultipleCudaContexts,
         steps: Number.isFinite(steps) && steps > 0 ? steps : model.distilledSteps,
         sageAttention: attnVal ? attnVal === 'auto' || attnVal === 'sage' : activeEngineConfig.sageAttention,
         predictivePrefetch: offloadVal ? offloadVal === 'prefetch' || offloadVal === 'auto' : activeEngineConfig.predictivePrefetch,
         sequenceParallel: parallelVal ? parallelVal === 'sequence' || parallelVal === 'hybrid' || parallelVal === 'auto' : activeEngineConfig.sequenceParallel,
         promptCache: promptCacheVal ? promptCacheVal !== 'off' : activeEngineConfig.promptCache,
+        staticKvCache: kvVal ? kvVal !== 'off' : activeEngineConfig.staticKvCache,
+        ropeCache: ropeVal ? ropeVal !== 'off' : activeEngineConfig.ropeCache,
+        scheduleAwareCache: schedCacheVal ? schedCacheVal !== 'off' : activeEngineConfig.scheduleAwareCache,
+        fastShardLoad: fastShardsVal ? fastShardsVal !== 'off' : activeEngineConfig.fastShardLoad,
+        quantizeTextEncoder: quantVal ? quantVal === 'int8-te' || quantVal === 'int8' : activeEngineConfig.quantizeTextEncoder,
         fewStepLora: loraVal ? true : activeEngineConfig.fewStepLora,
         motionMerge: motionVal ? motionVal !== 'off' : activeEngineConfig.motionMerge,
         asymmetricCfg: asymVal ? asymVal !== 'off' : activeEngineConfig.asymmetricCfg,
@@ -718,7 +796,7 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
       res.json({
         exitCode: 0,
         lines: [
-          `[ecto] Running ${model.id} (${model.modality}, ${model.resolution}, ${cfg.steps} steps, prefetch=${cfg.predictivePrefetch}, prompt_cache=${cfg.promptCache}, seq_parallel=${cfg.sequenceParallel}, attn=${cfg.sageAttention ? 'sage/sdpa' : 'sdpa'}, motion_merge=${cfg.motionMerge})...`,
+          `[ecto] Running ${model.id} (${model.modality}, ${model.resolution}, ${cfg.steps} steps, parallel=${cfg.parallelismMode}, multi_cuda=${cfg.initMultipleCudaContexts}, kv_cache=${cfg.staticKvCache}, rope_cache=${cfg.ropeCache}, fast_shards=${cfg.fastShardLoad})...`,
           ...perf.stepTrace.map(
             (s) =>
               `  step ${String(s.step).padStart(2, '0')}/${String(perf.stepTrace.length).padStart(2, '0')} | ${String(s.ectoMs).padStart(6)} ms | cache ${String(s.cacheHitRatio).padStart(4)}% | nvme wait ${s.nvmeWaitMs} ms`

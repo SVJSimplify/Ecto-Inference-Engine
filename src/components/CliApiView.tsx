@@ -40,6 +40,8 @@ export const CliApiView: React.FC<CliApiViewProps> = ({
         prompt: 'A wooden sailboat crossing calm fjord waters at dawn',
         steps: config.steps,
         frames: config.frames,
+        parallel_mode: config.parallelismMode,
+        init_multi_cuda: config.initMultipleCudaContexts,
         frame_cache_threshold: config.frameCacheThreshold,
         sage_attention: config.sageAttention,
         motion_merge: config.motionMerge,
@@ -49,6 +51,11 @@ export const CliApiView: React.FC<CliApiViewProps> = ({
         predictive_prefetch: config.predictivePrefetch,
         sequence_parallel: config.sequenceParallel,
         prompt_cache: config.promptCache,
+        static_kv_cache: config.staticKvCache,
+        rope_cache: config.ropeCache,
+        schedule_cache: config.scheduleAwareCache,
+        fast_shards: config.fastShardLoad,
+        quantize: config.quantizeTextEncoder ? 'int8-te' : 'off',
         few_step_lora: config.fewStepLora,
         gpu_profile: config.gpuProfile,
         stream: true,
@@ -192,6 +199,8 @@ export const CliApiView: React.FC<CliApiViewProps> = ({
             prompt: 'A wooden sailboat crossing calm fjord waters at dawn',
             steps: config.steps,
             frames: config.frames,
+            parallel_mode: config.parallelismMode,
+            init_multi_cuda: config.initMultipleCudaContexts,
             frame_cache_threshold: config.frameCacheThreshold,
             sage_attention: config.sageAttention,
             motion_merge: config.motionMerge,
@@ -201,6 +210,11 @@ export const CliApiView: React.FC<CliApiViewProps> = ({
             predictive_prefetch: config.predictivePrefetch,
             sequence_parallel: config.sequenceParallel,
             prompt_cache: config.promptCache,
+            static_kv_cache: config.staticKvCache,
+            rope_cache: config.ropeCache,
+            schedule_cache: config.scheduleAwareCache,
+            fast_shards: config.fastShardLoad,
+            quantize: config.quantizeTextEncoder ? 'int8-te' : 'off',
             few_step_lora: config.fewStepLora,
             gpu_profile: config.gpuProfile,
             stream: true,
@@ -215,6 +229,8 @@ export const CliApiView: React.FC<CliApiViewProps> = ({
           {
             modelId: config.modelId,
             gpuProfile: config.gpuProfile,
+            parallelismMode: config.parallelismMode,
+            initMultipleCudaContexts: config.initMultipleCudaContexts,
             kernelFusion: config.kernelFusion,
             flashAttention: config.flashAttention,
             sageAttention: config.sageAttention,
@@ -225,6 +241,11 @@ export const CliApiView: React.FC<CliApiViewProps> = ({
             predictivePrefetch: config.predictivePrefetch,
             sequenceParallel: config.sequenceParallel,
             promptCache: config.promptCache,
+            staticKvCache: config.staticKvCache,
+            ropeCache: config.ropeCache,
+            scheduleAwareCache: config.scheduleAwareCache,
+            fastShardLoad: config.fastShardLoad,
+            quantizeTextEncoder: config.quantizeTextEncoder,
             fewStepLora: config.fewStepLora,
             stepDistillation: config.stepDistillation,
           },
@@ -303,12 +324,21 @@ export const CliApiView: React.FC<CliApiViewProps> = ({
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
 
+  const cliParallelFlag =
+    config.parallelismMode === 'pipeline'
+      ? 'pipeline'
+      : config.parallelismMode === 'single'
+        ? 'single'
+        : config.sequenceParallel
+          ? 'hybrid'
+          : 'cfg';
+
   const snippetContent: Record<SnippetTab, string> = {
     cli: `# Terminal commands (works in this workspace via npm run ecto, or native Rust binary)
 npm run ecto -- list
 npm run ecto -- ps
-npm run ecto -- bench --gpu ${config.gpuProfile}
-ecto run wan-1.3b --steps ${config.steps} --offload ${config.predictivePrefetch ? 'prefetch' : 'resident'} --attn ${config.sageAttention ? 'sage' : 'sdpa'} --motion-merge ${config.motionMerge ? 'auto' : 'off'} --asymmetric-cfg ${config.asymmetricCfg ? 'auto' : 'off'}${config.autoThrottle ? ' --auto-throttle' : ''} --parallel-mode ${config.sequenceParallel ? 'hybrid' : 'cfg'} --prompt-cache ${config.promptCache ? 'on' : 'off'} --split-vae ${config.splitVae ? 'auto' : 'off'}`,
+ecto cache stats
+ecto run wan-1.3b --steps ${config.steps} --offload ${config.predictivePrefetch ? 'prefetch' : 'resident'} --attn ${config.sageAttention ? 'sage' : 'sdpa'} --motion-merge ${config.motionMerge ? 'auto' : 'off'} --asymmetric-cfg ${config.asymmetricCfg ? 'auto' : 'off'}${config.autoThrottle ? ' --auto-throttle' : ''} --parallel-mode ${cliParallelFlag} --init-multi-cuda ${config.initMultipleCudaContexts ? 'on' : 'off'} --prompt-cache ${config.promptCache ? 'on' : 'off'} --kv-cache ${config.staticKvCache ? 'on' : 'off'} --rope-cache ${config.ropeCache ? 'on' : 'off'} --schedule-cache ${config.scheduleAwareCache ? 'on' : 'off'} --fast-shards ${config.fastShardLoad ? 'on' : 'off'} --split-vae ${config.splitVae ? 'auto' : 'off'}${config.quantizeTextEncoder ? ' --quantize int8-te' : ''}`,
     curl: `curl -N ${origin}/v1/ecto/infer \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -317,6 +347,8 @@ ecto run wan-1.3b --steps ${config.steps} --offload ${config.predictivePrefetch 
     "prompt": "Sunlit alpine ridge with drifting mist",
     "steps": ${config.steps},
     "frames": ${config.frames},
+    "parallel_mode": "${config.parallelismMode}",
+    "init_multi_cuda": ${config.initMultipleCudaContexts},
     "sage_attention": ${config.sageAttention},
     "motion_merge": ${config.motionMerge},
     "asymmetric_cfg": ${config.asymmetricCfg},
@@ -324,14 +356,19 @@ ecto run wan-1.3b --steps ${config.steps} --offload ${config.predictivePrefetch 
     "predictive_prefetch": ${config.predictivePrefetch},
     "sequence_parallel": ${config.sequenceParallel},
     "prompt_cache": ${config.promptCache},
+    "static_kv_cache": ${config.staticKvCache},
+    "rope_cache": ${config.ropeCache},
+    "schedule_cache": ${config.scheduleAwareCache},
+    "fast_shards": ${config.fastShardLoad},
+    "quantize": "${config.quantizeTextEncoder ? 'int8-te' : 'off'}",
     "gpu_profile": "${config.gpuProfile}",
     "stream": true
   }'`,
     colab: `# Zero-download one-paste installer (works in Kaggle, Google Colab, Linux, macOS):
 ${generateOneLineInstallerCommand({crateName: 'ecto', serverPort: 7432, config}, 'notebook')}
 
-# Or if your Ecto server URL is public:
-# !curl -fsSL ${origin}/install.sh | bash`,
+# Fast resume benchmark (uses local HF snapshot without re-fetching):
+# !ecto-bench --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers --quick --resume`,
   };
 
   const copyActiveSnippet = async () => {
@@ -445,10 +482,11 @@ ${generateOneLineInstallerCommand({crateName: 'ecto', serverPort: 7432, config},
             {[
               'ecto list',
               'ecto scan',
+              'ecto cache stats',
               'ecto pull black-forest-labs/FLUX.1-schnell',
               'ecto ps',
               `ecto bench --gpu ${config.gpuProfile}`,
-              `ecto run ${config.modelId} --steps ${config.steps} --offload prefetch --prompt-cache on --parallel-mode hybrid --asymmetric-cfg auto --motion-merge auto --auto-throttle`,
+              `ecto run ${config.modelId} --steps ${config.steps} --offload prefetch --prompt-cache on --parallel-mode ${cliParallelFlag} --init-multi-cuda ${config.initMultipleCudaContexts ? 'on' : 'off'} --kv-cache on --rope-cache on --fast-shards on`,
             ].map((cmd) => (
               <button
                 key={cmd}

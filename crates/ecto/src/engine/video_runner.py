@@ -185,9 +185,100 @@ def _dtype_kwarg(diffusers_mod, dtype):
     return {"torch_dtype": dtype}
 
 
-def load_pipeline(diffusers_mod, model_ref: str, dtype, skip_attrs=None):
-    dkw = _dtype_kwarg(diffusers_mod, dtype)
+def _resolve_local_model_dir(model_ref: str, local_only: bool = False) -> tuple[str, bool]:
+    """Resolve model_ref to an existing local folder/file without network hits whenever already cached."""
     p = Path(model_ref)
+    if p.exists():
+        return str(p), True
+
+    ecto_home = Path(os.environ.get("ECTO_HOME", str(Path.home() / ".ecto")))
+    safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "--", model_ref.strip("/"))
+    for cand in (ecto_home / "models" / model_ref.split("/")[-1], ecto_home / "models" / safe_slug):
+        if cand.exists() and ((cand / "model_index.json").is_file() or any(cand.glob("*.safetensors"))):
+            return str(cand), True
+
+    if "/" in model_ref and not model_ref.startswith(("http://", "https://")):
+        try:
+            from huggingface_hub import snapshot_download
+
+            snap = snapshot_download(repo_id=model_ref, local_files_only=True)
+            snap_p = Path(snap)
+            if snap_p.is_dir() and (snap_p / "model_index.json").is_file():
+                # Ensure weights referenced by model_index.json actually exist on disk before skipping network.
+                idx_data = json.loads((snap_p / "model_index.json").read_text())
+                complete = True
+                for k, v in idx_data.items():
+                    if k.startswith("_") or not isinstance(v, list):
+                        continue
+                    sub_dir = snap_p / k
+                    if sub_dir.is_dir():
+                        cfg_file = sub_dir / "config.json"
+                        if cfg_file.exists():
+                            has_weights = any(sub_dir.glob("*.safetensors")) or any(sub_dir.glob("*.bin")) or k == "scheduler"
+                            if not has_weights and not (sub_dir / "tokenizer_config.json").exists():
+                                complete = False
+                                break
+                if complete:
+                    return str(snap_p), True
+        except Exception:
+            pass
+
+    if local_only:
+        raise FileNotFoundError(
+            f"Local cached snapshot not found for '{model_ref}'. Run once without --local-files-only to download."
+        )
+    return model_ref, False
+
+
+def _analyze_and_prefetch_model_shards(model_dir: str, skip_attrs=None, fast_shards: bool = True):
+    """Inspect component safetensors footprints and warm active shards into OS page cache in parallel."""
+    root = Path(model_dir)
+    if not root.is_dir():
+        return {}
+    skip_set = set(skip_attrs.keys()) if isinstance(skip_attrs, dict) else set()
+    comp_gb = {}
+    shard_paths = []
+    for sub in sorted(root.iterdir()):
+        if not sub.is_dir():
+            continue
+        files = [f for f in sub.iterdir() if f.is_file() and f.suffix.lower() in (".safetensors", ".bin")]
+        if not files:
+            continue
+        total_b = sum(f.stat().st_size for f in files)
+        comp_gb[sub.name] = round(total_b / GB, 2)
+        if sub.name not in skip_set:
+            shard_paths.extend(f for f in files if f.suffix.lower() == ".safetensors")
+
+    if comp_gb:
+        summary = ", ".join(
+            f"{k}={v}GB{'(skipped)' if k in skip_set else ''}"
+            for k, v in comp_gb.items()
+        )
+        log(f"Weight profile: {summary}")
+
+    if fast_shards and shard_paths:
+        def _warm_file(fp: Path):
+            try:
+                with fp.open("rb") as fh:
+                    while fh.read(4 * 1024 * 1024):
+                        pass
+            except Exception:
+                pass
+
+        with ThreadPoolExecutor(max_workers=min(4, len(shard_paths))) as pool:
+            list(pool.map(_warm_file, shard_paths))
+    return comp_gb
+
+
+def load_pipeline(diffusers_mod, model_ref: str, dtype, skip_attrs=None, local_files_only: bool = False, fast_shards: bool = True):
+    dkw = _dtype_kwarg(diffusers_mod, dtype)
+    resolved_ref, is_local = _resolve_local_model_dir(model_ref, local_only=local_files_only)
+    if is_local and Path(resolved_ref).is_dir() and resolved_ref != model_ref:
+        log(f"Using cached local snapshot (zero HF network fetch): {resolved_ref}")
+    if Path(resolved_ref).is_dir():
+        _analyze_and_prefetch_model_shards(resolved_ref, skip_attrs=skip_attrs, fast_shards=fast_shards)
+
+    p = Path(resolved_ref)
     if p.is_file() and p.suffix.lower() in (".safetensors", ".ckpt", ".pt", ".bin"):
         for cls_name in ("StableDiffusionXLPipeline", "StableDiffusionPipeline"):
             cls = getattr(diffusers_mod, cls_name, None)
@@ -198,20 +289,22 @@ def load_pipeline(diffusers_mod, model_ref: str, dtype, skip_attrs=None):
                     return cls.from_single_file(str(p), torch_dtype=dtype)
                 except Exception:
                     pass
+
+    local_kw = {"local_files_only": True} if (local_files_only or is_local) else {}
     if skip_attrs:
         try:
-            return diffusers_mod.DiffusionPipeline.from_pretrained(model_ref, **dkw, **skip_attrs)
+            return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, **dkw, **skip_attrs, **local_kw)
         except TypeError:
             try:
-                return diffusers_mod.DiffusionPipeline.from_pretrained(model_ref, torch_dtype=dtype, **skip_attrs)
+                return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, **skip_attrs, **local_kw)
             except Exception:
                 pass
         except Exception:
             pass
     try:
-        return diffusers_mod.DiffusionPipeline.from_pretrained(model_ref, **dkw)
+        return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, **dkw, **local_kw)
     except TypeError:
-        return diffusers_mod.DiffusionPipeline.from_pretrained(model_ref, torch_dtype=dtype)
+        return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, **local_kw)
 
 
 def detect_family(pipe):
@@ -467,6 +560,7 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
                 if parked_denoiser:
                     _move_attrs(pipe, DENOISER_ATTRS, device)
 
+        resident_encode.__wrapped__ = getattr(orig_encode, "__wrapped__", orig_encode)
         pipe.encode_prompt = resident_encode
 
     vae = getattr(pipe, "vae", None)
@@ -475,7 +569,7 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
         def safe_decode(*a, **kw):
             free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
             offloaded_for_vae = False
-            if free_gb < 9.5:
+            if free_gb < 5.5:
                 _move_attrs(pipe, DENOISER_ATTRS, "cpu")
                 torch_mod.cuda.empty_cache()
                 offloaded_for_vae = True
@@ -634,17 +728,18 @@ def apply_memory_plan(pipe, plan: str, torch_mod, device: str, reserve_gb: float
 # ---------------------------------------------------------------- step caching & Ecto speed innovations
 
 
-def enable_step_cache(pipe, denoiser, method: str, threshold: float, diffusers_mod, torch_mod):
-    """Attach a Diffusers cache hook to a denoiser. Returns a label or None."""
+def enable_step_cache(pipe, denoiser, method: str, threshold: float, diffusers_mod, torch_mod, schedule_aware: bool = True, total_steps: int = 30):
+    """Attach a Diffusers cache hook to a denoiser. Returns (label, schedule_controller)."""
     if method == "off":
-        return None
+        return None, None
     if denoiser is None or not hasattr(denoiser, "enable_cache"):
         log("Step cache skipped: this diffusers version or model has no cache hooks.")
-        return None
+        return None, None
     try:
+        cfg = None
         if method == "fbc":
             cfg = diffusers_mod.FirstBlockCacheConfig(threshold=threshold)
-            label = f"first-block-cache(threshold={threshold})"
+            label = f"first-block-cache(threshold={threshold}{', schedule=cosine' if schedule_aware else ''})"
         elif method == "taylorseer":
             cfg = diffusers_mod.TaylorSeerCacheConfig(taylor_factors_dtype=torch_mod.float32)
             label = "taylorseer"
@@ -658,10 +753,211 @@ def enable_step_cache(pipe, denoiser, method: str, threshold: float, diffusers_m
         else:
             raise ValueError(f"unknown cache method {method}")
         denoiser.enable_cache(cfg)
-        return label
+        sched_ctrl = None
+        if method == "fbc" and schedule_aware and hasattr(cfg, "threshold"):
+            sched_ctrl = ScheduleAwareCacheWrapper(denoiser, cfg, threshold, total_steps)
+            sched_ctrl.install()
+        return label, sched_ctrl
     except Exception as exc:
         log(f"Step cache '{method}' not applied: {exc}")
-        return None
+        return None, None
+
+
+class ScheduleAwareCacheWrapper:
+    """Adjusts FirstBlockCache threshold along a cosine progress curve (strict early, relaxed late)."""
+
+    def __init__(self, denoiser, cache_cfg, base_threshold: float, total_steps: int):
+        self.denoiser = denoiser
+        self.cache_cfg = cache_cfg
+        self.base_threshold = float(base_threshold)
+        self.total_steps = max(1, int(total_steps))
+        self.orig = denoiser.forward
+        self.step_idx = 0
+        self.last_t_key = None
+        self.updates = 0
+        self.min_thresh = self.base_threshold
+        self.max_thresh = self.base_threshold
+
+    def install(self):
+        self.denoiser.forward = self
+
+    def __call__(self, *args, **kwargs):
+        t = kwargs.get("timestep") if "timestep" in kwargs else (args[1] if len(args) > 1 else None)
+        try:
+            key = round(float(t.detach().flatten()[0].item()), 6) if hasattr(t, "detach") else round(float(t), 6)
+        except Exception:
+            key = str(t)
+        if key != self.last_t_key:
+            self.step_idx += 1
+            self.last_t_key = key
+            progress = min(1.0, max(0.0, (self.step_idx - 1) / max(1, self.total_steps - 1)))
+            if progress < 0.25:
+                scale = 0.40
+            elif progress >= 0.70:
+                scale = 1.35
+            else:
+                # Smooth cosine ramp from 0.75 to 1.15 in middle trajectory
+                mid_p = (progress - 0.25) / 0.45
+                scale = 0.75 + 0.40 * (0.5 * (1.0 - math.cos(math.pi * mid_p)))
+            cur_thresh = min(0.25, max(0.005, round(self.base_threshold * scale, 5)))
+            try:
+                self.cache_cfg.threshold = cur_thresh
+                self.updates += 1
+                self.min_thresh = min(self.min_thresh, cur_thresh)
+                self.max_thresh = max(self.max_thresh, cur_thresh)
+            except Exception:
+                pass
+        return self.orig(*args, **kwargs)
+
+    def stats(self):
+        return {
+            "base_threshold": self.base_threshold,
+            "min_threshold": round(self.min_thresh, 5),
+            "max_threshold": round(self.max_thresh, 5),
+            "updates": self.updates,
+        }
+
+
+class StaticCrossAttnKVCache:
+    """Lossless elimination of repeated cross-attention text K/V projections across denoising steps."""
+
+    def __init__(self, denoiser):
+        self.denoiser = denoiser
+        self.hits = 0
+        self.misses = 0
+        self.wrapped_layers = 0
+        self._patched = []
+
+    def install(self) -> bool:
+        if self.denoiser is None:
+            return False
+        targets = []
+        for mod_name, mod in self.denoiser.named_modules():
+            lower_name = mod_name.lower()
+            if not ("attn2" in lower_name or "cross" in lower_name):
+                continue
+            for proj_attr in ("to_k", "to_v", "add_k_proj", "add_v_proj"):
+                proj = getattr(mod, proj_attr, None)
+                if proj is not None and callable(getattr(proj, "forward", None)):
+                    targets.append((mod, proj_attr, proj))
+        if not targets:
+            return False
+
+        ctrl = self
+        for _parent, _attr, proj in targets:
+            orig_fwd = proj.forward
+            local_cache = {}
+            order = []
+
+            def make_cached_proj(fn, cache_dict, key_order):
+                def cached_proj(x, *a, **kw):
+                    if a or kw or not hasattr(x, "data_ptr"):
+                        return fn(x, *a, **kw)
+                    k = (
+                        x.data_ptr(),
+                        x.storage_offset(),
+                        getattr(x, "_version", 0),
+                        tuple(x.shape),
+                        str(x.device),
+                        str(x.dtype),
+                    )
+                    entry = cache_dict.get(k)
+                    if entry is not None and entry[0] is x:
+                        ctrl.hits += 1
+                        return entry[1]
+                    ctrl.misses += 1
+                    out = fn(x)
+                    if len(key_order) >= 4:
+                        old_k = key_order.pop(0)
+                        cache_dict.pop(old_k, None)
+                    cache_dict[k] = (x, out.detach() if hasattr(out, "detach") else out)
+                    key_order.append(k)
+                    return out
+
+                return cached_proj
+
+            proj.forward = make_cached_proj(orig_fwd, local_cache, order)
+            self._patched.append((proj, orig_fwd))
+            self.wrapped_layers += 1
+        return self.wrapped_layers > 0
+
+    def stats(self):
+        return {
+            "wrapped_projections": self.wrapped_layers,
+            "hits": self.hits,
+            "misses": self.misses,
+        }
+
+
+class StaticRoPECache:
+    """Lossless cache for 3D Rotary Positional Embedding (cos, sin) tables across steps 1..N."""
+
+    def __init__(self, denoiser):
+        self.denoiser = denoiser
+        self.hits = 0
+        self.misses = 0
+        self.wrapped_modules = 0
+
+    def install(self) -> bool:
+        if self.denoiser is None:
+            return False
+        candidates = []
+        for name, mod in self.denoiser.named_modules():
+            cls_name = type(mod).__name__.lower()
+            if (name.endswith("rope") or "rotary" in cls_name or "rope" in cls_name) and callable(getattr(mod, "forward", None)):
+                if all(mod is not existing for existing in candidates):
+                    candidates.append(mod)
+        if not candidates:
+            return False
+
+        ctrl = self
+        for rope_mod in candidates:
+            orig_fwd = rope_mod.forward
+            cache_dict = {}
+            order = []
+
+            def make_cached_rope(fn, cdict, korder):
+                def cached_rope(*args, **kwargs):
+                    sig_parts = []
+                    for a in args:
+                        if hasattr(a, "shape") and hasattr(a, "device") and hasattr(a, "dtype"):
+                            sig_parts.append(("T", tuple(a.shape), str(a.device), str(a.dtype)))
+                        elif isinstance(a, (int, float, str, bool, tuple)):
+                            sig_parts.append(("S", a))
+                        else:
+                            return fn(*args, **kwargs)
+                    for kw_k in sorted(kwargs.keys()):
+                        v = kwargs[kw_k]
+                        if hasattr(v, "shape") and hasattr(v, "device") and hasattr(v, "dtype"):
+                            sig_parts.append((kw_k, "T", tuple(v.shape), str(v.device), str(v.dtype)))
+                        elif isinstance(v, (int, float, str, bool, tuple)):
+                            sig_parts.append((kw_k, "S", v))
+                        else:
+                            return fn(*args, **kwargs)
+                    key = tuple(sig_parts)
+                    if key in cdict:
+                        ctrl.hits += 1
+                        return cdict[key]
+                    ctrl.misses += 1
+                    out = fn(*args, **kwargs)
+                    if len(korder) >= 4:
+                        cdict.pop(korder.pop(0), None)
+                    cdict[key] = out
+                    korder.append(key)
+                    return out
+
+                return cached_rope
+
+            rope_mod.forward = make_cached_rope(orig_fwd, cache_dict, order)
+            self.wrapped_modules += 1
+        return self.wrapped_modules > 0
+
+    def stats(self):
+        return {
+            "wrapped_modules": self.wrapped_modules,
+            "hits": self.hits,
+            "misses": self.misses,
+        }
 
 
 def _sample_parts(out):
@@ -745,6 +1041,7 @@ class MotionGatedFFNController:
             def make_wrapped(bid: int, orig):
                 def wrapped(x, *args, **kwargs):
                     key = (bid, ctrl.step_slot, x.shape[0]) if hasattr(x, "shape") and len(x.shape) > 0 else (bid, ctrl.step_slot, 0)
+                    has_vram = not x.is_cuda or (ctrl.torch.cuda.mem_get_info(x.device)[0] / GB) >= 3.0
                     if (
                         args
                         or kwargs
@@ -754,35 +1051,37 @@ class MotionGatedFFNController:
                         or x.shape[1] < 16
                     ):
                         out = orig(x, *args, **kwargs)
-                        if not args and not kwargs and hasattr(x, "shape") and hasattr(out, "shape"):
-                            if key in ctrl.state or not x.is_cuda or (ctrl.torch.cuda.mem_get_info(x.device)[0] / GB) >= 1.5:
-                                ctrl.state[key] = (x.detach(), out.detach())
+                        if not args and not kwargs and hasattr(x, "shape") and hasattr(out, "shape") and x.shape == out.shape:
+                            if key in ctrl.state or has_vram:
+                                ctrl.state[key] = (x[..., ::8].detach(), out.detach())
                         return out
 
                     prev = ctrl.state.get(key)
+                    x_sig = x[..., ::8]
                     if (
                         prev is None
-                        or prev[0].shape != x.shape
+                        or prev[0].shape != x_sig.shape
                         or prev[1].shape != x.shape
                         or prev[0].device != x.device
                         or prev[1].device != x.device
                         or prev[1].dtype != x.dtype
                     ):
                         out = orig(x)
-                        if key in ctrl.state or not x.is_cuda or (ctrl.torch.cuda.mem_get_info(x.device)[0] / GB) >= 1.5:
-                            ctrl.state[key] = (x.detach(), out.detach())
+                        if (key in ctrl.state or has_vram) and hasattr(out, "shape") and out.shape == x.shape:
+                            ctrl.state[key] = (x_sig.detach(), out.detach())
                         return out
 
-                    prev_x, prev_out = prev
+                    prev_sig, prev_out = prev
                     eff_skip = min(0.58, max(0.0, ctrl.base_skip * ctrl.throttle.aggressiveness))
                     seq_len = x.shape[1]
                     k_active = max(4, min(seq_len, int(round(seq_len * (1.0 - eff_skip)))))
-                    if k_active >= seq_len:
+                    if eff_skip < 0.12 or k_active >= seq_len:
                         out = orig(x)
-                        ctrl.state[key] = (x.detach(), out.detach())
+                        if key in ctrl.state or has_vram:
+                            ctrl.state[key] = (x_sig.detach(), out.detach())
                         return out
 
-                    delta = (x - prev_x).abs().mean(dim=-1).float()
+                    delta = (x_sig - prev_sig).abs().mean(dim=-1).float()
                     if k_active <= 2048:
                         _, active_idx = ctrl.torch.topk(delta, k_active, dim=1, largest=True, sorted=False)
                     else:
@@ -797,7 +1096,8 @@ class MotionGatedFFNController:
 
                     ctrl.tokens_total += x.shape[0] * seq_len
                     ctrl.tokens_skipped += x.shape[0] * (seq_len - k_active)
-                    ctrl.state[key] = (x.detach(), out.detach())
+                    if key in ctrl.state or has_vram:
+                        ctrl.state[key] = (x_sig.detach(), out.detach())
                     return out
 
                 return wrapped
@@ -1099,14 +1399,52 @@ class DualDeviceCFG:
 
         return {k: move_val(k, v) for k, v in kwargs.items()}
 
+    def _move_ready_tensor(self, ten):
+        if not hasattr(ten, "device") or ten.device == self.device2:
+            return ten
+        src_dev = ten.device
+        if src_dev.type == "cuda" and self.device2.type == "cuda":
+            use_p2p = os.environ.get("ECTO_CUDA_P2P", "0") == "1"
+            if not use_p2p:
+                return ten.detach().cpu().to(self.device2)
+        return ten.to(self.device2)
+
+    def _to_dev2_ready(self, kwargs, use_cached_neg: bool = False):
+        def move_val(k, v):
+            if use_cached_neg and k == "encoder_hidden_states" and self.neg_dev2 is not None:
+                return self.neg_dev2
+            return _map_tensors(v, self._move_ready_tensor)
+
+        return {k: move_val(k, v) for k, v in kwargs.items()}
+
+    def _record_src_event(self, ten):
+        if hasattr(ten, "device") and ten.device.type == "cuda":
+            evt = self.torch.cuda.Event()
+            evt.record(self.torch.cuda.current_stream(ten.device))
+            return evt
+        return None
+
+    def _prepare_and_run(self, kwargs, ready_evt, use_cached_neg: bool, context_name: str):
+        torch = self.torch
+        if ready_evt is not None:
+            ready_evt.synchronize()
+        kw = self._to_dev2_ready(kwargs, use_cached_neg=use_cached_neg)
+        device_ctx = torch.cuda.device(self.device2) if self.device2.type == "cuda" else nullcontext()
+        with torch.inference_mode(), device_ctx:
+            ctx = self.replica.cache_context(context_name) if self.use_cache_context else nullcontext()
+            with ctx:
+                out = self.replica(**kw)
+            if self.device2.type == "cuda":
+                torch.cuda.synchronize(self.device2)
+            return out
+
     def _run_replica(self, kwargs, context_name):
         torch = self.torch
         device_ctx = torch.cuda.device(self.device2) if self.device2.type == "cuda" else nullcontext()
         with torch.inference_mode(), device_ctx:
-            kw = _map_tensors(kwargs, lambda t: _safe_move_tensor(t, self.device2, torch))
             ctx = self.replica.cache_context(context_name) if self.use_cache_context else nullcontext()
             with ctx:
-                out = self.replica(**kw)
+                out = self.replica(**kwargs)
             if self.device2.type == "cuda":
                 torch.cuda.synchronize(self.device2)
             return out
@@ -1154,8 +1492,9 @@ class DualDeviceCFG:
         def part(obj, lo, hi):
             return _map_tensors(obj, lambda t: t[lo:hi] if t.ndim > 0 and t.shape[0] == batch else t)
 
-        kw2 = self._to_dev2(part(kwargs, half, batch))
-        future = self.pool.submit(self._run_replica, kw2, "cond_uncond")
+        hs = kwargs["hidden_states"]
+        ready_evt = self._record_src_event(hs)
+        future = self.pool.submit(self._prepare_and_run, part(kwargs, half, batch), ready_evt, False, "cond_uncond")
         out0 = self.orig(**part(kwargs, 0, half))
         out1 = future.result()
         s0, rebuild = _sample_parts(out0)
@@ -1184,8 +1523,8 @@ class DualDeviceCFG:
             return rebuild(_safe_move_tensor(s, hs.device, self.torch))
         self.last_first = (hs, t)
         if self.neg is not None:
-            kw2 = self._to_dev2(kwargs, use_cached_neg=True)
-            future = self.pool.submit(self._run_replica, kw2, "uncond")
+            ready_evt = self._record_src_event(hs)
+            future = self.pool.submit(self._prepare_and_run, dict(kwargs), ready_evt, True, "uncond")
             self.pending = {"hs": hs, "t": t, "future": future}
         return self.orig(**kwargs)
 
@@ -1487,9 +1826,13 @@ def install_split_vae_decode(pipe, args, hw, torch_mod):
                     torch_mod.cuda.synchronize(dev2)
                 return out_b
 
-        fut = pool.submit(run_bot)
-        out_top = orig_decode(top_lat, *a, **kw)
-        out_bot = fut.result()
+        try:
+            fut = pool.submit(run_bot)
+            out_top = orig_decode(top_lat, *a, **kw)
+            out_bot = fut.result()
+        except Exception as exc:
+            log(f"Split VAE decode fallback to single GPU ({exc}).")
+            return orig_decode(latents, *a, **kw)
 
         top_px, rebuild = _sample_parts(out_top)
         bot_px, _ = _sample_parts(out_bot)
@@ -1625,19 +1968,53 @@ def _unpack_tensors_device(obj, target_dev, torch_mod):
     return obj
 
 
-def _prompt_cache_path(model_ref: str, pipe_name: str, dtype, args) -> tuple[Path, str]:
+def _normalize_prompt_key(text: str) -> str:
+    if os.environ.get("ECTO_GLOBAL_CACHE", "1") == "0":
+        return text
+    return " ".join((text or "").strip().split())
+
+
+def _prompt_cache_dir() -> Path:
     base_dir = os.environ.get("ECTO_PROMPT_CACHE_DIR") or str(
         Path(os.environ.get("ECTO_HOME", str(Path.home() / ".ecto"))) / "prompt_cache"
     )
-    cache_dir = Path(base_dir)
+    return Path(base_dir)
+
+
+def _update_prompt_index(cache_dir: Path, entry_key: str, meta: dict):
+    index_path = cache_dir / "prompt_index.json"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        data = {}
+        if index_path.is_file():
+            try:
+                loaded = json.loads(index_path.read_text())
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        existing = data.get(entry_key) or {}
+        hits = int(existing.get("hits", 0)) + int(meta.pop("hit_inc", 0))
+        data[entry_key] = {**existing, **meta, "hits": hits, "updated_at": int(time.time())}
+        tmp_path = cache_dir / f".prompt_index.{os.getpid()}.tmp"
+        tmp_path.write_text(json.dumps(data, indent=2))
+        os.replace(tmp_path, index_path)
+    except Exception:
+        pass
+
+
+def _prompt_cache_path(model_ref: str, pipe_name: str, dtype, args) -> tuple[Path, str]:
+    cache_dir = _prompt_cache_dir()
+    norm_prompt = _normalize_prompt_key(args.prompt)
+    norm_neg = _normalize_prompt_key(args.negative_prompt)
     payload = json.dumps(
         {
             "v": 1,
             "model": str(model_ref),
             "pipe": str(pipe_name),
             "dtype": str(dtype),
-            "prompt": args.prompt,
-            "negative_prompt": args.negative_prompt,
+            "prompt": norm_prompt,
+            "negative_prompt": norm_neg,
             "guidance_scale": float(args.guidance_scale),
         },
         sort_keys=True,
@@ -1648,6 +2025,26 @@ def _prompt_cache_path(model_ref: str, pipe_name: str, dtype, args) -> tuple[Pat
     return cache_dir / f"{key}.pt", key
 
 
+def _neg_prompt_cache_path(model_ref: str, pipe_name: str, dtype, args) -> tuple[Path, str]:
+    cache_dir = _prompt_cache_dir()
+    norm_neg = _normalize_prompt_key(args.negative_prompt)
+    payload = json.dumps(
+        {
+            "v": 1,
+            "kind": "neg_prompt",
+            "model": str(model_ref),
+            "pipe": str(pipe_name),
+            "dtype": str(dtype),
+            "negative_prompt": norm_neg,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    key = hashlib.sha256(payload).hexdigest()
+    if not re.fullmatch(r"[0-9a-f]{64}", key):
+        raise ValueError("invalid negative prompt cache key")
+    return cache_dir / f"neg_{key}.pt", key
+
+
 def _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype):
     if getattr(args, "prompt_cache", "auto") == "off" or getattr(args, "lora", ""):
         return None
@@ -1655,7 +2052,8 @@ def _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype):
     if p.is_file() and p.suffix.lower() in (".safetensors", ".ckpt", ".pt", ".bin"):
         return None
     try:
-        cfg = diffusers_mod.DiffusionPipeline.load_config(args.model)
+        resolved_ref, is_local = _resolve_local_model_dir(args.model, local_only=getattr(args, "local_files_only", False))
+        cfg = diffusers_mod.DiffusionPipeline.load_config(resolved_ref, local_files_only=(getattr(args, "local_files_only", False) or is_local))
         pipe_name = cfg.get("_class_name")
         if not pipe_name:
             return None
@@ -1671,21 +2069,33 @@ def _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype):
 
 
 class PromptEmbeddingCache:
-    """Wave 3: Caches text-encoder embeddings by canonical SHA-256 key under ~/.ecto/prompt_cache."""
+    """Wave 3: Caches normalized global text-encoder embeddings (full + cross-prompt negative embeddings) on disk."""
 
     def __init__(self, pipe, torch_mod, model_ref: str, dtype, default_device: str, args):
         self.pipe = pipe
         self.torch = torch_mod
+        self.model_ref = model_ref
+        self.prompt_preview = _normalize_prompt_key(args.prompt)[:80]
         self.default_device = default_device
         self.hit = False
+        self.neg_hit = False
         self.saved = False
-        self.cache_path, self.key = _prompt_cache_path(model_ref, type(pipe).__name__, dtype, args)
+        pipe_name = type(pipe).__name__
+        self.cache_path, self.key = _prompt_cache_path(model_ref, pipe_name, dtype, args)
+        self.neg_cache_path, self.neg_key = _neg_prompt_cache_path(model_ref, pipe_name, dtype, args)
         self.cache_dir = self.cache_path.parent
 
     def install(self):
         orig_encode = getattr(self.pipe, "encode_prompt", None)
         if orig_encode is None:
             return False
+        raw_fn = orig_encode
+        while hasattr(raw_fn, "__wrapped__"):
+            raw_fn = raw_fn.__wrapped__
+        try:
+            orig_params = set(inspect.signature(raw_fn).parameters)
+        except Exception:
+            orig_params = set()
         cache = self
 
         def cached_encode(*a, **kw):
@@ -1694,19 +2104,87 @@ class PromptEmbeddingCache:
                 try:
                     loaded = cache.torch.load(str(cache.cache_path), map_location="cpu", weights_only=True)
                     cache.hit = True
+                    _update_prompt_index(
+                        cache.cache_dir,
+                        cache.key,
+                        {
+                            "prompt_preview": cache.prompt_preview,
+                            "model": str(cache.model_ref),
+                            "bytes": cache.cache_path.stat().st_size,
+                            "hit_inc": 1,
+                        },
+                    )
                     return _unpack_tensors_device(loaded, target_dev, cache.torch)
                 except Exception:
                     pass
-            out = orig_encode(*a, **kw)
+
+            injected_keys = []
+            if (
+                "negative_prompt_embeds" in orig_params
+                and kw.get("negative_prompt_embeds") is None
+                and cache.neg_cache_path.is_file()
+            ):
+                try:
+                    neg_payload = cache.torch.load(str(cache.neg_cache_path), map_location="cpu", weights_only=True)
+                    if isinstance(neg_payload, dict) and neg_payload and all(
+                        k in orig_params and kw.get(k) is None for k in neg_payload
+                    ):
+                        for k, v in neg_payload.items():
+                            kw[k] = _unpack_tensors_device(v, target_dev, cache.torch)
+                            injected_keys.append(k)
+                        cache.neg_hit = True
+                except Exception:
+                    for k in injected_keys:
+                        kw.pop(k, None)
+                    injected_keys.clear()
+
+            try:
+                out = orig_encode(*a, **kw)
+            except Exception:
+                if injected_keys:
+                    for k in injected_keys:
+                        kw.pop(k, None)
+                    cache.neg_hit = False
+                    out = orig_encode(*a, **kw)
+                else:
+                    raise
+
             try:
                 cache.cache_dir.mkdir(parents=True, exist_ok=True)
                 packed = _pack_tensors_cpu(out, cache.torch)
                 cache.torch.save(packed, str(cache.cache_path))
                 cache.saved = True
+                _update_prompt_index(
+                    cache.cache_dir,
+                    cache.key,
+                    {
+                        "prompt_preview": cache.prompt_preview,
+                        "model": str(cache.model_ref),
+                        "bytes": cache.cache_path.stat().st_size,
+                        "hit_inc": 0,
+                    },
+                )
+                if not cache.neg_cache_path.is_file() and isinstance(packed, tuple):
+                    neg_payload = None
+                    if len(packed) == 2 and packed[1] is not None:
+                        neg_payload = {"negative_prompt_embeds": packed[1]}
+                    elif (
+                        len(packed) == 4
+                        and packed[2] is not None
+                        and packed[3] is not None
+                        and "negative_prompt_attention_mask" in orig_params
+                    ):
+                        neg_payload = {
+                            "negative_prompt_embeds": packed[2],
+                            "negative_prompt_attention_mask": packed[3],
+                        }
+                    if neg_payload is not None:
+                        cache.torch.save(neg_payload, str(cache.neg_cache_path))
             except Exception:
                 pass
             return out
 
+        cached_encode.__wrapped__ = raw_fn
         self.pipe.encode_prompt = cached_encode
         return True
 
@@ -1714,6 +2192,7 @@ class PromptEmbeddingCache:
         return {
             "enabled": True,
             "hit": self.hit,
+            "neg_hit": self.neg_hit,
             "saved": self.saved,
             "key_prefix": self.key[:12],
         }
@@ -1966,10 +2445,18 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     dtype, dtype_reason = pick_dtype(torch_mod, hw, precision)
 
     t_load0 = time.perf_counter()
+    fast_shards_enabled = getattr(args, "fast_shards", "auto") != "off"
     skip_te = _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype) if mode == "ecto" else None
     if skip_te:
         log("Prompt cache hit detected; skipping text encoder weights during load.")
-    pipe = load_pipeline(diffusers_mod, args.model, dtype, skip_attrs=skip_te)
+    pipe = load_pipeline(
+        diffusers_mod,
+        args.model,
+        dtype,
+        skip_attrs=skip_te,
+        local_files_only=getattr(args, "local_files_only", False),
+        fast_shards=(mode == "ecto" and fast_shards_enabled),
+    )
     family, spec = detect_family(pipe)
     is_video = is_video_pipeline(pipe)
     want_video = Path(args.output).suffix.lower() in VIDEO_EXTS
@@ -1994,15 +2481,38 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     quant_label = None
     denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
     if mode == "ecto" and args.quantize != "off":
-        quant_label = maybe_quantize_module(denoiser, args.quantize, "denoiser")
+        if args.quantize == "int8-te":
+            te_labels = []
+            for te_attr in TEXT_ENCODER_ATTRS:
+                te_mod = getattr(pipe, te_attr, None)
+                if te_mod is not None:
+                    q_res = maybe_quantize_module(te_mod, "int8", te_attr)
+                    if q_res:
+                        te_labels.append(f"{te_attr}:int8")
+            quant_label = ",".join(te_labels) if te_labels else None
+        else:
+            quant_label = maybe_quantize_module(denoiser, args.quantize, "denoiser")
 
     sizes = component_sizes(pipe)
     frames, height, width, shape_note = resolve_shape(args, spec)
-    max_mode = mode == "ecto" and args.mode == "max"
-    devices = parse_parallel_devices(args, hw) if mode == "ecto" else []
-    parallel_mode = getattr(args, "parallel_mode", "auto") if mode == "ecto" else "auto"
-    if mode == "ecto" and device == "cuda" and (max_mode or len(devices) >= 2):
-        initialize_cuda_devices(torch_mod, devices or ["cuda:0"])
+    raw_parallel_mode = getattr(args, "parallel_mode", "auto") if mode == "ecto" else "single"
+    parallel_mode = "cfg" if raw_parallel_mode == "data" else raw_parallel_mode
+    max_mode = mode == "ecto" and (args.mode == "max" or parallel_mode in ("pipeline", "model", "async", "data", "cfg", "hybrid"))
+    if parallel_mode == "single":
+        devices = []
+        max_mode = False
+    else:
+        devices = parse_parallel_devices(args, hw) if mode == "ecto" else []
+
+    init_multi_pref = getattr(args, "init_multi_cuda", "auto")
+    need_multi_cuda = (
+        init_multi_pref == "on"
+        or (init_multi_pref == "auto" and (parallel_mode in ("pipeline", "model", "async") or max_mode or len(devices) >= 2))
+    )
+    initialized_cuda = []
+    if mode == "ecto" and device == "cuda" and need_multi_cuda and init_multi_pref != "off":
+        target_devs = devices or ([f"cuda:{i}" for i in range(hw.get("gpu_count", 1))] if hw.get("gpu_count", 1) >= 2 else ["cuda:0"])
+        initialized_cuda = initialize_cuda_devices(torch_mod, target_devs)
 
     sharded_resident = False
     if mode == "baseline":
@@ -2016,7 +2526,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             and len(devices) >= 2
             and denoiser is not None
             and args.offload == "auto"
-            and parallel_mode in ("auto", "model", "pipeline", "hybrid")
+            and parallel_mode in ("auto", "model", "pipeline", "hybrid", "async")
             and plan in ("prefetch", "model", "group")
             and can_fit_sharded_resident(sizes, denoiser, devices, torch_mod, hw, reserve)
         ):
@@ -2030,20 +2540,34 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         and len(devices) >= 2
         and denoiser is not None
         and plan in ("none", "resident")
-        and (sharded_resident or parallel_mode in ("model", "pipeline"))
+        and (sharded_resident or parallel_mode in ("model", "pipeline", "async"))
     ):
         cand_mp = PipelineModelParallel(torch_mod, denoiser, devices[0], devices[1])
         if cand_mp.shard_stage1():
             model_parallel = cand_mp
 
     plan = apply_memory_plan(pipe, plan, torch_mod, device, reserve_gb=reserve)
+    if mode == "ecto" and fast_shards_enabled and device == "cuda" and plan in ("resident", "prefetch"):
+        # Pin CPU-resident text encoder tensors so rapid offload/restore runs over DMA cleanly.
+        for te_attr in TEXT_ENCODER_ATTRS:
+            te_mod = getattr(pipe, te_attr, None)
+            if te_mod is not None:
+                for p in te_mod.parameters():
+                    if p.device.type == "cpu" and not p.is_pinned():
+                        try:
+                            p.data = p.data.pin_memory()
+                        except Exception:
+                            break
 
     cache_label = None
+    sched_cache_ctrl = None
     cfg_wrapper = None
     asym_wrapper = None
     motion_ctrl = None
     seq_split_ctrl = None
     prompt_cache_ctrl = None
+    kv_cache_ctrl = None
+    rope_cache_ctrl = None
     dual = None
     split_vae_handle = None
     compile_label = None
@@ -2071,7 +2595,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             if not prompt_cache_ctrl.install():
                 prompt_cache_ctrl = None
 
-        # Clone clean transformer replica for 2-GPU CFG BEFORE attaching step-cache hooks so each GPU gets independent cache state.
+        # Clone clean transformer replica for 2-GPU CFG BEFORE attaching step-cache/K-V hooks so each GPU gets independent cache state.
         tr_denoiser = getattr(pipe, "transformer", None)
         if model_parallel is None and max_mode and parallel_mode in ("auto", "cfg", "hybrid"):
             dual = prepare_dual_device(pipe, plan, args, hw, torch_mod)
@@ -2104,7 +2628,26 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             if not model_parallel.install_wrappers():
                 model_parallel = None
 
-        cache_label = enable_step_cache(pipe, tr_denoiser, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
+        if denoiser is not None and getattr(args, "kv_cache", "auto") != "off":
+            cand_kv = StaticCrossAttnKVCache(denoiser)
+            if cand_kv.install():
+                kv_cache_ctrl = cand_kv
+        if denoiser is not None and getattr(args, "rope_cache", "auto") != "off":
+            cand_rope = StaticRoPECache(denoiser)
+            if cand_rope.install():
+                rope_cache_ctrl = cand_rope
+
+        schedule_aware_enabled = getattr(args, "schedule_cache", "auto") != "off"
+        cache_label, sched_cache_ctrl = enable_step_cache(
+            pipe,
+            tr_denoiser,
+            args.cache,
+            args.cache_threshold,
+            diffusers_mod,
+            torch_mod,
+            schedule_aware=schedule_aware_enabled,
+            total_steps=run_steps,
+        )
 
         # Install motion-gated FFN skipping before compiling/wrapping outer forward loops.
         if denoiser is not None and args.motion_merge != "off":
@@ -2132,8 +2675,21 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             MotionStepTracker(denoiser, motion_ctrl).install()
 
         if dual is not None:
+            if getattr(args, "kv_cache", "auto") != "off":
+                StaticCrossAttnKVCache(dual.replica).install()
+            if getattr(args, "rope_cache", "auto") != "off":
+                StaticRoPECache(dual.replica).install()
             if cache_label:
-                enable_step_cache(pipe, dual.replica, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
+                enable_step_cache(
+                    pipe,
+                    dual.replica,
+                    args.cache,
+                    args.cache_threshold,
+                    diffusers_mod,
+                    torch_mod,
+                    schedule_aware=schedule_aware_enabled,
+                    total_steps=run_steps,
+                )
             else:
                 dual.use_cache_context = False
             if motion_ctrl is not None:
@@ -2160,11 +2716,18 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 if cfg_wrapper is not None:
                     cfg_wrapper.cached_uncond = None
                     cfg_wrapper.cached_batch_half = None
+                if split_vae_handle is not None and dual is not None and dual.device2.type == "cuda":
+                    free_g1 = torch_mod.cuda.mem_get_info(dual.device2.index or 0)[0] / GB
+                    if free_g1 < 5.5 and dual.replica is not None:
+                        dual.replica.to("cpu")
+                        dual.neg_dev2 = None
+                        with torch_mod.cuda.device(dual.device2):
+                            torch_mod.cuda.empty_cache()
                 torch_mod.cuda.empty_cache()
                 parked = False
                 if plan in ("none", "resident"):
                     free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
-                    if free_gb < 10.5:
+                    if free_gb < 5.5:
                         _move_attrs(pipe, DENOISER_ATTRS, "cpu")
                         torch_mod.cuda.empty_cache()
                         parked = True
@@ -2215,6 +2778,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             f"Plan: family={family or 'generic'} | {type(pipe).__name__} | dtype={str(dtype).replace('torch.', '')} "
             f"({dtype_reason}) | memory={plan} | components={sizes} | cache={cache_label or 'off'}"
             f"{' | prompt_cache=on' if prompt_cache_ctrl else ''}"
+            f"{' | kv_cache=on' if kv_cache_ctrl else ''}"
+            f"{' | rope_cache=on' if rope_cache_ctrl else ''}"
+            f"{' | fast_shards=on' if fast_shards_enabled else ''}"
             f"{' | lora=' + lora_label if lora_label else ''}"
             f"{' | scheduler=' + sched_label if sched_label else ''}"
             f"{' | motion_merge=' + args.motion_merge if motion_ctrl else ''}"
@@ -2292,6 +2858,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     prefetch_obj = getattr(pipe, "_ecto_prefetcher", None)
     prefetch_stats = prefetch_obj.stats() if prefetch_obj is not None else None
     prompt_cache_stats = prompt_cache_ctrl.stats() if prompt_cache_ctrl is not None else None
+    kv_cache_stats = kv_cache_ctrl.stats() if kv_cache_ctrl is not None else None
+    rope_cache_stats = rope_cache_ctrl.stats() if rope_cache_ctrl is not None else None
+    sched_cache_stats = sched_cache_ctrl.stats() if sched_cache_ctrl is not None else None
     cfg_skipped = cfg_wrapper.skipped_uncond if cfg_wrapper is not None else 0
     asym_calls = asym_wrapper.shallow_uncond_calls if asym_wrapper is not None else 0
     motion_stats = motion_ctrl.stats() if motion_ctrl is not None else None
@@ -2316,6 +2885,11 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "memory_plan": plan,
         "prefetch": prefetch_stats,
         "prompt_cache": prompt_cache_stats,
+        "kv_cache": kv_cache_stats,
+        "rope_cache": rope_cache_stats,
+        "schedule_cache": sched_cache_stats,
+        "fast_shards": fast_shards_enabled,
+        "multi_cuda_contexts": len(initialized_cuda),
         "lora": lora_label,
         "scheduler": sched_label,
         "attn": active_attn,
@@ -2393,24 +2967,36 @@ def build_parser():
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
     p.add_argument("--split-vae", choices=["auto", "on", "off"], default="auto",
                    help="Split 3D VAE decoding spatially across 2 GPUs in max mode")
-    p.add_argument("--parallel-mode", choices=["auto", "cfg", "sequence", "model", "pipeline", "hybrid"], default="auto",
-                   help="2-GPU parallelism in max mode: cfg, sequence-split FFN, block-sharded model/pipeline, or hybrid")
+    p.add_argument("--parallel-mode", choices=["auto", "single", "data", "cfg", "sequence", "model", "pipeline", "hybrid", "async"], default="auto",
+                   help="GPU parallelism: single, data/cfg, sequence-split FFN, pipeline/model sharding, hybrid, or async stagger")
+    p.add_argument("--init-multi-cuda", choices=["auto", "on", "off"], default="auto",
+                   help="Pre-initialize CUDA contexts across multiple GPUs up front")
     p.add_argument("--prompt-cache", choices=["auto", "on", "off"], default="auto",
-                   help="Cache encoded text embeddings on disk for fast repeat runs")
+                   help="Cache normalized text embeddings globally across projects")
+    p.add_argument("--kv-cache", choices=["auto", "on", "off"], default="auto",
+                   help="Cache static cross-attention text K/V projections across denoising steps")
+    p.add_argument("--rope-cache", choices=["auto", "on", "off"], default="auto",
+                   help="Cache static 3D RoPE positional frequencies across steps")
+    p.add_argument("--schedule-cache", choices=["auto", "on", "off"], default="auto",
+                   help="Use cosine schedule-aware FirstBlockCache thresholds")
+    p.add_argument("--fast-shards", choices=["auto", "on", "off"], default="auto",
+                   help="Warm safetensors shards in parallel CPU threads and pin offloaded RAM buffers")
+    p.add_argument("--local-files-only", action="store_true",
+                   help="Load strictly from local snapshot cache without remote Hugging Face checks")
     p.add_argument("--lora", default="", help="Optional distilled/few-step LoRA repo or .safetensors path")
     p.add_argument("--lora-scale", type=float, default=1.0, help="Scale for fused LoRA adapter")
     p.add_argument("--scheduler", choices=["auto", "unipc", "euler", "lcm", "dpm"], default="auto",
                    help="Optional fast scheduler override")
-    p.add_argument("--quantize", choices=["off", "int8", "fp8"], default="off",
-                   help="Weight-only denoiser quantization via torchao")
+    p.add_argument("--quantize", choices=["off", "int8", "fp8", "int8-te"], default="off",
+                   help="Opt-in weight-only quantization via torchao (int8/fp8 denoiser, or int8-te text encoder)")
     p.add_argument("--compile", choices=["off", "auto", "default", "reduce-overhead", "max-autotune"], default="off",
                    help="Compile denoiser forward with torch.compile")
     p.add_argument("--fast-steps", action="store_true")
     p.add_argument("--sync-steps", action="store_true", help="Synchronize CUDA after every step for exact per-step timings")
     p.add_argument("--gpu-target", default="auto")
     p.add_argument("--output", default="ecto_output.mp4")
-    p.add_argument("--mode", choices=["balanced", "max"], default="balanced",
-                   help="max: use every GPU (guidance + VAE split across 2 GPUs), all CPU threads, more VRAM")
+    p.add_argument("--mode", choices=["auto", "balanced", "max"], default="auto",
+                   help="auto: uses max on 2+ CUDA GPUs, balanced on 1 GPU; max: 2-GPU parallelism + VAE split")
     p.add_argument("--parallel-devices", default="", help=argparse.SUPPRESS)
     p.add_argument("--compare", action="store_true", help="also run an uncached baseline and report speed + SSIM/PSNR")
     p.add_argument("--metrics-json", default="", help="write metrics to this file")
@@ -2428,9 +3014,11 @@ def main():
     import torch
     from PIL import Image
 
+    hw = detect_hardware(torch, args.gpu_target)
+    if args.mode == "auto":
+        args.mode = "max" if (hw["device"] == "cuda" and hw["gpu_count"] >= 2) else "balanced"
     if args.mode == "max":
         torch.set_num_threads(os.cpu_count() or torch.get_num_threads())
-    hw = detect_hardware(torch, args.gpu_target)
     cc = f"sm_{hw['cc'][0]}{hw['cc'][1]}" if hw["cc"] else hw["device"]
     log(f"Device: {hw['name']} ({cc}, {hw['gpu_count']} GPU, {hw['free_vram_gb']}/{hw['total_vram_gb']} GB free)")
 

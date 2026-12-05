@@ -30,7 +30,13 @@ pub struct RunnerTuning {
     pub adaptive_precision: String,
     pub split_vae: String,
     pub parallel_mode: String,
+    pub init_multi_cuda: String,
     pub prompt_cache: String,
+    pub kv_cache: String,
+    pub rope_cache: String,
+    pub schedule_cache: String,
+    pub fast_shards: String,
+    pub local_files_only: bool,
     pub lora: String,
     pub lora_scale: f32,
     pub scheduler: String,
@@ -56,7 +62,13 @@ impl Default for RunnerTuning {
             adaptive_precision: "auto".to_string(),
             split_vae: "auto".to_string(),
             parallel_mode: "auto".to_string(),
+            init_multi_cuda: "auto".to_string(),
             prompt_cache: "auto".to_string(),
+            kv_cache: "auto".to_string(),
+            rope_cache: "auto".to_string(),
+            schedule_cache: "auto".to_string(),
+            fast_shards: "auto".to_string(),
+            local_files_only: false,
             lora: String::new(),
             lora_scale: 1.0,
             scheduler: "auto".to_string(),
@@ -422,8 +434,18 @@ pub fn build_runner_args(opts: &VideoRunOptions<'_>, script: &Path) -> Vec<Strin
         t.split_vae.clone(),
         "--parallel-mode".into(),
         t.parallel_mode.clone(),
+        "--init-multi-cuda".into(),
+        t.init_multi_cuda.clone(),
         "--prompt-cache".into(),
         t.prompt_cache.clone(),
+        "--kv-cache".into(),
+        t.kv_cache.clone(),
+        "--rope-cache".into(),
+        t.rope_cache.clone(),
+        "--schedule-cache".into(),
+        t.schedule_cache.clone(),
+        "--fast-shards".into(),
+        t.fast_shards.clone(),
         "--scheduler".into(),
         t.scheduler.clone(),
         "--quantize".into(),
@@ -458,6 +480,9 @@ pub fn build_runner_args(opts: &VideoRunOptions<'_>, script: &Path) -> Vec<Strin
     if t.auto_throttle {
         args.push("--auto-throttle".into());
     }
+    if t.local_files_only {
+        args.push("--local-files-only".into());
+    }
     if opts.fast_steps {
         args.push("--fast-steps".into());
     }
@@ -468,6 +493,84 @@ pub fn build_runner_args(opts: &VideoRunOptions<'_>, script: &Path) -> Vec<Strin
         args.push("--compare".into());
     }
     args
+}
+
+pub fn manage_prompt_cache(action: &str, max_gb: f64) -> Result<(), String> {
+    let cache_dir = std::env::var_os("ECTO_PROMPT_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ecto_home_dir().join("prompt_cache"));
+    if !cache_dir.is_dir() {
+        println!("[ecto cache] Prompt cache directory does not exist yet: {}", cache_dir.display());
+        return Ok(());
+    }
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for item in fs::read_dir(&cache_dir).map_err(|e| format!("Failed reading cache dir: {}", e))? {
+        let Ok(ent) = item else { continue };
+        let path = ent.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') || name == "prompt_index.json" {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else { continue };
+        let size = meta.len();
+        total_bytes += size;
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        entries.push((path, size, mtime));
+    }
+
+    match action {
+        "stats" => {
+            let total_mb = (total_bytes as f64) / (1024.0 * 1024.0);
+            let index_entries = fs::read_to_string(cache_dir.join("prompt_index.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| v.as_object().map(|m| m.len()))
+                .unwrap_or(0);
+            println!(
+                "[ecto cache] Dir: {} | {} cached tensor file(s) ({} indexed prompts) | Total size: {:.2} MB",
+                cache_dir.display(),
+                entries.len(),
+                index_entries,
+                total_mb
+            );
+            Ok(())
+        }
+        "prune" => {
+            let limit_bytes = (max_gb.max(0.0) * 1_073_741_824.0) as u64;
+            if total_bytes <= limit_bytes {
+                println!(
+                    "[ecto cache] Within budget ({:.2} MB <= {:.2} GB); no files removed.",
+                    (total_bytes as f64) / (1024.0 * 1024.0),
+                    max_gb
+                );
+                return Ok(());
+            }
+            entries.sort_by_key(|(_, _, mtime)| *mtime);
+            let mut removed = 0usize;
+            let mut freed: u64 = 0;
+            for (path, size, _) in entries {
+                if total_bytes.saturating_sub(freed) <= limit_bytes {
+                    break;
+                }
+                if fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                    freed += size;
+                }
+            }
+            println!(
+                "[ecto cache] Pruned {} stale file(s), freed {:.2} MB (remaining: {:.2} MB).",
+                removed,
+                (freed as f64) / (1024.0 * 1024.0),
+                (total_bytes.saturating_sub(freed) as f64) / (1024.0 * 1024.0)
+            );
+            Ok(())
+        }
+        other => Err(format!("Unknown cache action '{}' (expected 'stats' or 'prune')", other)),
+    }
 }
 
 pub async fn execute_real_video_pipeline(opts: &VideoRunOptions<'_>) -> Result<(), String> {
@@ -550,7 +653,12 @@ mod tests {
         assert!(joined.contains("--motion-merge auto"));
         assert!(joined.contains("--auto-throttle"));
         assert!(joined.contains("--parallel-mode sequence"));
+        assert!(joined.contains("--init-multi-cuda auto"));
         assert!(joined.contains("--prompt-cache on"));
+        assert!(joined.contains("--kv-cache auto"));
+        assert!(joined.contains("--rope-cache auto"));
+        assert!(joined.contains("--schedule-cache auto"));
+        assert!(joined.contains("--fast-shards auto"));
         assert!(joined.contains("--lora causvid-lora"));
         assert!(joined.contains("--scheduler lcm"));
         assert!(joined.ends_with("--compare"));
@@ -570,7 +678,13 @@ mod tests {
         assert_eq!(t.adaptive_precision, "auto");
         assert_eq!(t.split_vae, "auto");
         assert_eq!(t.parallel_mode, "auto");
+        assert_eq!(t.init_multi_cuda, "auto");
         assert_eq!(t.prompt_cache, "auto");
+        assert_eq!(t.kv_cache, "auto");
+        assert_eq!(t.rope_cache, "auto");
+        assert_eq!(t.schedule_cache, "auto");
+        assert_eq!(t.fast_shards, "auto");
+        assert!(!t.local_files_only);
     }
 
     #[test]
@@ -580,6 +694,9 @@ mod tests {
         assert!(EMBEDDED_VIDEO_RUNNER.contains("AsyncPredictiveStreamer"));
         assert!(EMBEDDED_VIDEO_RUNNER.contains("SequenceSplitFFNController"));
         assert!(EMBEDDED_VIDEO_RUNNER.contains("PromptEmbeddingCache"));
+        assert!(EMBEDDED_VIDEO_RUNNER.contains("StaticCrossAttnKVCache"));
+        assert!(EMBEDDED_VIDEO_RUNNER.contains("StaticRoPECache"));
+        assert!(EMBEDDED_VIDEO_RUNNER.contains("ScheduleAwareCacheWrapper"));
         assert!(!EMBEDDED_VIDEO_RUNNER.contains("run.app"));
     }
 }

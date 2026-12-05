@@ -2,6 +2,8 @@ export type EctoModality = 'image' | 'video';
 
 export type GpuProfileId = 'auto' | 'pascal-2016' | 'turing-t4' | 'modern-ada';
 
+export type ParallelismMode = 'single' | 'data' | 'pipeline';
+
 export interface GpuProfileSpec {
   id: GpuProfileId;
   label: string;
@@ -42,6 +44,8 @@ export interface EngineConfig {
   modelId: string;
   mode: EctoModality;
   gpuProfile: GpuProfileId;
+  parallelismMode: ParallelismMode;
+  initMultipleCudaContexts: boolean;
   kernelFusion: boolean;
   flashAttention: boolean;
   sageAttention: boolean;
@@ -52,6 +56,11 @@ export interface EngineConfig {
   predictivePrefetch: boolean;
   sequenceParallel: boolean;
   promptCache: boolean;
+  staticKvCache: boolean;
+  ropeCache: boolean;
+  scheduleAwareCache: boolean;
+  fastShardLoad: boolean;
+  quantizeTextEncoder: boolean;
   fewStepLora: boolean;
   stepDistillation: boolean;
   steps: number;
@@ -276,9 +285,14 @@ export function calculateTierAllocation(
   const kvAndScratchGb =
     model.modeSafeSize ??
     (config.mode === 'video' ? 1.4 + config.frames * 0.035 : 0.75);
+  const shardedVramCapacityGb =
+    config.parallelismMode === 'pipeline'
+      ? Number((config.vramLimitGb * 2).toFixed(1))
+      : config.vramLimitGb;
+  const encoderScratchDiscount = config.quantizeTextEncoder ? 0.25 : 0;
   const availableVramForWeights = Math.max(
     0.5,
-    config.vramLimitGb - model.vaeSizeGb - kvAndScratchGb * 0.4
+    shardedVramCapacityGb - model.vaeSizeGb - Math.max(0.2, kvAndScratchGb * 0.4 - encoderScratchDiscount)
   );
 
   // Pin VAE + Attention/Embedding budget in VRAM first
@@ -341,14 +355,16 @@ export function calculateTierAllocation(
   }
 
   // PCIe Gen4 (~24 GB/s practical pinned copy) and NVMe (~config.nvmeBandwidthGbps GB/s)
-  // Double-buffered async predictive prefetch hides up to ~75% of RAM transfer latency
-  const overlapFactor = config.predictivePrefetch
-    ? (config.kernelFusion ? 0.28 : 0.42)
-    : (config.kernelFusion ? 0.45 : 0.85);
+  // Double-buffered async predictive prefetch + CUDA pinned host RAM hides transfer latency
+  const pinnedBoost = config.fastShardLoad ? 0.68 : 1.0;
+  const overlapFactor =
+    (config.predictivePrefetch
+      ? (config.kernelFusion ? 0.28 : 0.42)
+      : (config.kernelFusion ? 0.45 : 0.85)) * pinnedBoost;
   const ramTransferPerStepMs = Number(
     (((ramUsed - (vramBlocks === 0 ? model.vaeSizeGb : 0)) / 22.0) * 1000 * overlapFactor).toFixed(1)
   );
-  const nvmeSpeedGbs = Math.max(0.5, config.nvmeBandwidthGbps);
+  const nvmeSpeedGbs = Math.max(0.5, config.nvmeBandwidthGbps * (config.fastShardLoad ? 1.35 : 1.0));
   const nvmeTransferPerStepMs = Number(
     ((nvmeStream / nvmeSpeedGbs) * 1000 * (config.predictivePrefetch ? 0.48 : (config.kernelFusion ? 0.65 : 1.0))).toFixed(1)
   );
@@ -362,7 +378,7 @@ export function calculateTierAllocation(
 
   return {
     vramUsedGb: Number(vramUsed.toFixed(2)),
-    vramCapacityGb: config.vramLimitGb,
+    vramCapacityGb: shardedVramCapacityGb,
     ramUsedGb: Number(ramUsed.toFixed(2)),
     ramCapacityGb: config.ramLimitGb,
     nvmeStreamGb: Number(nvmeStream.toFixed(2)),
@@ -425,14 +441,26 @@ export function estimatePerformanceAndQuality(
     : 1.0;
   const asymCfgFactor = config.asymmetricCfg ? 0.78 : 1.0;
   const throttleGain = config.autoThrottle && (config.motionMerge || config.asymmetricCfg) ? 0.94 : 1.0;
-  const splitVaeFactor = config.mode === 'video' && config.splitVae ? 0.93 : 1.0;
-  const seqParallelFactor = config.mode === 'video' && config.sequenceParallel ? 0.68 : 1.0;
+  const splitVaeFactor = config.mode === 'video' && config.splitVae && config.parallelismMode !== 'single' ? 0.93 : 1.0;
+  const parallelismFactor =
+    config.parallelismMode === 'pipeline'
+      ? (config.initMultipleCudaContexts ? 0.56 : 0.68)
+      : config.parallelismMode === 'data'
+        ? 0.62
+        : 1.0;
+  const seqParallelFactor =
+    config.mode === 'video' && config.sequenceParallel && config.parallelismMode !== 'single'
+      ? 0.86
+      : 1.0;
   const promptCacheFactor = config.promptCache ? 0.96 : 1.0;
+  const staticKvFactor = config.staticKvCache ? 0.91 : 1.0;
+  const ropeCacheFactor = config.ropeCache ? 0.95 : 1.0;
+  const scheduleFactor = config.scheduleAwareCache ? 0.94 : 1.0;
 
   // Frame caching (First-Block Cache / temporal delta reuse) applies strongly in video mode
   const rawCacheRate =
     config.mode === 'video'
-      ? Math.min(0.68, config.frameCacheThreshold * 2.15)
+      ? Math.min(0.68, config.frameCacheThreshold * 2.15 * (config.scheduleAwareCache ? 1.06 : 1.0))
       : Math.min(0.28, config.frameCacheThreshold * 0.85);
   const frameCacheHitPct = Number((rawCacheRate * 100).toFixed(1));
   const skippedFrameComputePct = Number((rawCacheRate * 82).toFixed(1));
@@ -454,9 +482,12 @@ export function estimatePerformanceAndQuality(
   }
 
   for (let s = 1; s <= activeSteps; s++) {
-    // Middle steps get highest temporal cache reuse
+    // Schedule-aware FBC protects early layout steps and reuses more safely in late refinement steps
+    const progress = s / Math.max(1, activeSteps);
     const isWarmStep = s > 1 && s < activeSteps;
-    const stepCacheHit = isWarmStep ? rawCacheRate : rawCacheRate * 0.25;
+    const stepCacheHit = config.scheduleAwareCache
+      ? (s === 1 ? 0 : progress < 0.25 ? rawCacheRate * 0.28 : rawCacheRate * (0.85 + 0.35 * progress))
+      : (isWarmStep ? rawCacheRate : rawCacheRate * 0.25);
     const computePart =
       modelComputeBaseMs *
       (config.kernelFusion ? realRatio : 1.0) *
@@ -466,9 +497,13 @@ export function estimatePerformanceAndQuality(
       asymCfgFactor *
       throttleGain *
       splitVaeFactor *
+      parallelismFactor *
       seqParallelFactor *
       promptCacheFactor *
-      (1 - stepCacheHit * 0.78);
+      staticKvFactor *
+      ropeCacheFactor *
+      scheduleFactor *
+      (1 - Math.min(0.75, stepCacheHit) * 0.78);
     const ioPart = tierAllocation.ramTransferPerStepMs + tierAllocation.nvmeTransferPerStepMs;
     const stepMs = Number((computePart + ioPart).toFixed(1));
     ectoTotalMs += stepMs;
@@ -476,19 +511,19 @@ export function estimatePerformanceAndQuality(
       step: s,
       baselineMs: Number(baselinePerStepComputeMs.toFixed(1)),
       ectoMs: stepMs,
-      cacheHitRatio: Number((stepCacheHit * 100).toFixed(1)),
+      cacheHitRatio: Number((Math.min(0.95, stepCacheHit) * 100).toFixed(1)),
       nvmeWaitMs: tierAllocation.nvmeTransferPerStepMs,
     });
   }
 
   // Quality retention model:
-  // - Kernel fusion, FlashAttention, prompt cache, prefetch, and sequence-split FFN are lossless
+  // - Kernel fusion, FlashAttention, prompt cache, static K/V, RoPE cache, prefetch, and pipeline split are lossless
+  // - Schedule-aware FBC protects early layout steps (+0.15%)
   // - 2016 FP32 + INT8 packed weights retain ~99.2%
-  // - Step distillation trades slight high-frequency detail if steps < distilledSteps
-  // - Closed-loop auto-throttle protects fast motion when motion-merge or asymmetric CFG are active
   let quality = 99.8;
   if (!profile.supportsFp16) quality -= 0.4;
   if (config.sageAttention) quality -= profile.supportsFp16 ? 0.05 : 0.15;
+  if (config.quantizeTextEncoder) quality -= 0.15;
   if (config.motionMerge) quality -= config.autoThrottle ? 0.1 : 0.3;
   if (config.asymmetricCfg) quality -= config.autoThrottle ? 0.1 : 0.2;
   if (config.fewStepLora) quality -= 0.35;
@@ -497,8 +532,9 @@ export function estimatePerformanceAndQuality(
     quality -= Math.min(2.8, stepPenalty);
   }
   if (config.frameCacheThreshold > 0.18) {
-    quality -= (config.frameCacheThreshold - 0.18) * 14.0;
+    quality -= (config.frameCacheThreshold - 0.18) * (config.scheduleAwareCache ? 10.5 : 14.0);
   }
+  if (config.scheduleAwareCache) quality += 0.15;
   quality = Math.max(88.0, Math.min(99.9, Number(quality.toFixed(1))));
   const ssimScore = Number((0.88 + (quality - 88) * 0.0096).toFixed(3));
   const psnrDb = Number((28.5 + (quality - 88) * 0.85).toFixed(1));

@@ -196,21 +196,92 @@ def main():
         checks["sequence-parallel split FFN across 2 devices"] = (seq_res["ecto"].get("sequence_parallel") or {}).get("split_calls", 0) > 0
         checks["sequence-parallel identical to single device"] = seq_res.get("psnr_db") == 50.0
 
+        # Test StaticCrossAttnKVCache + StaticRoPECache + ScheduleAwareCacheWrapper (lossless step optimizations)
+        lossless_res = run(
+            wan, tmp / "wan_lossless.mp4", "--frames", "9", "--steps", "6",
+            "--cache", "off", "--kv-cache", "on", "--rope-cache", "on", "--fast-shards", "on",
+            "--local-files-only", "--compare",
+        )
+        el = lossless_res["ecto"]
+        checks["kv-cache eliminated repeated cross-attn projections"] = (el.get("kv_cache") or {}).get("hits", 0) > 0
+        checks["rope-cache eliminated repeated 3D RoPE tables"] = (el.get("rope_cache") or {}).get("hits", 0) > 0
+        checks["kv-cache + rope-cache lossless (PSNR 50.0)"] = lossless_res.get("psnr_db") == 50.0
+        checks["fast-shards enabled in metrics"] = el.get("fast_shards") is True
+
+        sched_res = run(
+            wan, tmp / "wan_sched.mp4", "--frames", "9", "--steps", "6",
+            "--cache", "fbc", "--cache-threshold", "0.08", "--schedule-cache", "on",
+        )
+        checks["schedule-cache modulated FBC threshold"] = (sched_res["ecto"].get("schedule_cache") or {}).get("updates", 0) > 0
+
         mp_res = run(
             wan, tmp / "wan_mp.mp4", "--frames", "9", "--width", "32", "--height", "32",
-            "--cache", "off", "--mode", "max", "--parallel-mode", "model", "--parallel-devices", "cpu,cpu", "--compare",
+            "--cache", "off", "--mode", "max", "--parallel-mode", "pipeline",
+            "--init-multi-cuda", "on", "--parallel-devices", "cpu,cpu", "--compare",
         )
         mp_stats = mp_res["ecto"].get("model_parallel") or {}
-        checks["model-parallel sharded transformer blocks"] = mp_stats.get("stage1_blocks", 0) > 0 and mp_stats.get("forward_hops", 0) > 0
-        checks["model-parallel identical to single device"] = mp_res.get("psnr_db") == 50.0
+        checks["pipeline model-parallel sharded transformer blocks"] = mp_stats.get("stage1_blocks", 0) > 0 and mp_stats.get("forward_hops", 0) > 0
+        checks["pipeline model-parallel identical to single device"] = mp_res.get("psnr_db") == 50.0
+
+        single_res = run(
+            wan, tmp / "wan_single.mp4", "--frames", "5", "--steps", "4",
+            "--cache", "off", "--parallel-mode", "single", "--parallel-devices", "cpu,cpu",
+        )
+        checks["parallel-mode single forces 1-device path"] = (
+            single_res["ecto"].get("dual_device") is None
+            and single_res["ecto"].get("model_parallel") is None
+            and single_res["ecto"].get("sequence_parallel") is None
+        )
 
         import os
         cache_dir = tmp / "prompt_cache_store"
         os.environ["ECTO_PROMPT_CACHE_DIR"] = str(cache_dir)
         pc1 = run(wan, tmp / "wan_pc1.mp4", "--frames", "5", "--steps", "4", "--cache", "off", "--prompt-cache", "on")
-        pc2 = run(wan, tmp / "wan_pc2.mp4", "--frames", "5", "--steps", "4", "--cache", "off", "--prompt-cache", "on")
+        pc2_proc = subprocess.run(
+            [
+                sys.executable, str(RUNNER), "--model", str(wan),
+                "--prompt", "  a  boat\n  on the sea   at dawn  ",
+                "--steps", "4", "--frames", "5", "--width", "32", "--height", "32", "--cache", "off",
+                "--prompt-cache", "on", "--output", str(tmp / "wan_pc2.mp4"),
+            ],
+            capture_output=True, text=True,
+        )
+        pc2 = json.loads(next(l for l in pc2_proc.stdout.splitlines() if l.startswith("ECTO_METRICS_JSON:")).split(":", 1)[1])
+        pc3_cmd = [
+            sys.executable, str(RUNNER), "--model", str(wan), "--prompt", "a dog runs on the sea at dawn",
+            "--steps", "4", "--frames", "5", "--width", "32", "--height", "32", "--cache", "off",
+            "--prompt-cache", "on", "--output", str(tmp / "wan_pc3.mp4"),
+        ]
+        pc3_proc = subprocess.run(pc3_cmd, capture_output=True, text=True)
+        pc3 = json.loads(next(l for l in pc3_proc.stdout.splitlines() if l.startswith("ECTO_METRICS_JSON:")).split(":", 1)[1])
+        index_file = cache_dir / "prompt_index.json"
+        index_ok = index_file.is_file() and len(json.loads(index_file.read_text())) >= 1
         checks["prompt-cache saved on 1st run"] = (pc1["ecto"].get("prompt_cache") or {}).get("saved") is True
-        checks["prompt-cache hit on 2nd run"] = (pc2["ecto"].get("prompt_cache") or {}).get("hit") is True
+        checks["prompt-cache normalized whitespace hit on 2nd run"] = (
+            pc2_proc.returncode == 0 and (pc2["ecto"].get("prompt_cache") or {}).get("hit") is True
+        )
+        checks["prompt-cache wrote prompt_index.json"] = index_ok
+        checks["prompt-cache cross-prompt neg_hit on new prompt"] = (
+            pc3_proc.returncode == 0
+            and (pc3["ecto"].get("prompt_cache") or {}).get("hit") is False
+            and (pc3["ecto"].get("prompt_cache") or {}).get("neg_hit") is True
+        )
+
+        sys.path.insert(0, str(ROOT / "bench"))
+        from types import SimpleNamespace
+        from kaggle_t4_bench import _bench_sig, read_frames as bench_read_frames
+        from compare_engines import _compare_sig, read_frames as cmp_read_frames
+
+        dec_bench = bench_read_frames(e["saved_path"], resolve_ffmpeg_bin)
+        dec_cmp = cmp_read_frames(e["saved_path"], resolve_ffmpeg_bin)
+        checks["bench read_frames decodes wan mp4"] = len(dec_bench) == e["frames"] and dec_bench[0].shape == (32, 32, 3)
+        checks["compare read_frames decodes wan mp4"] = len(dec_cmp) == e["frames"] and dec_cmp[0].shape == (32, 32, 3)
+
+        dummy_args = SimpleNamespace(model=str(wan), prompt="p", steps=8, frames=9, width=32, height=32, seed=42)
+        checks["bench signature captures flags deterministically"] = (
+            _bench_sig(dummy_args, ["--kv-cache", "on"]) != _bench_sig(dummy_args, ["--kv-cache", "off"])
+            and _compare_sig(dummy_args, ["--mode", "max"], 0) == _compare_sig(dummy_args, ["--mode", "max"], 0)
+        )
 
         ltx = tmp / "tiny-ltx"
         build_ltx(ltx)

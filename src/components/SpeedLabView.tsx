@@ -6,6 +6,7 @@ import {
   EngineConfig,
   GPU_PROFILES,
   GpuProfileId,
+  ParallelismMode,
 } from '../shared/ectoTypes';
 import {renderLatentComparisonCanvas} from '../engine/webgpuBench';
 
@@ -113,6 +114,133 @@ export const SpeedLabView: React.FC<SpeedLabViewProps> = ({
     }));
   };
 
+  const handleParallelismModeChange = (parallelismMode: ParallelismMode) => {
+    onChangeConfig((prev) => ({
+      ...prev,
+      parallelismMode,
+      initMultipleCudaContexts:
+        parallelismMode === 'pipeline'
+          ? true
+          : parallelismMode === 'data'
+            ? true
+            : false,
+      sequenceParallel:
+        parallelismMode === 'single' ? false : prev.mode === 'video' ? true : prev.sequenceParallel,
+      splitVae: parallelismMode === 'single' ? false : prev.splitVae,
+    }));
+  };
+
+  const applyPreset = (preset: 't4-max' | 'balanced' | 'fidelity' | 'low-vram') => {
+    onChangeConfig((prev) => {
+      if (preset === 't4-max') {
+        return {
+          ...prev,
+          gpuProfile: 'turing-t4',
+          vramLimitGb: 16,
+          parallelismMode: 'pipeline',
+          initMultipleCudaContexts: true,
+          kernelFusion: true,
+          flashAttention: true,
+          sageAttention: false,
+          motionMerge: true,
+          asymmetricCfg: true,
+          autoThrottle: true,
+          splitVae: prev.mode === 'video',
+          predictivePrefetch: true,
+          sequenceParallel: prev.mode === 'video',
+          promptCache: true,
+          staticKvCache: true,
+          ropeCache: true,
+          scheduleAwareCache: true,
+          fastShardLoad: true,
+          quantizeTextEncoder: false,
+          stepDistillation: true,
+          fewStepLora: false,
+          steps: selectedModel.distilledSteps,
+          frameCacheThreshold: 0.07,
+        };
+      }
+      if (preset === 'fidelity') {
+        return {
+          ...prev,
+          parallelismMode: 'data',
+          initMultipleCudaContexts: true,
+          kernelFusion: true,
+          flashAttention: true,
+          sageAttention: false,
+          motionMerge: false,
+          asymmetricCfg: false,
+          autoThrottle: true,
+          splitVae: prev.mode === 'video',
+          predictivePrefetch: true,
+          sequenceParallel: prev.mode === 'video',
+          promptCache: true,
+          staticKvCache: true,
+          ropeCache: true,
+          scheduleAwareCache: true,
+          fastShardLoad: true,
+          quantizeTextEncoder: false,
+          stepDistillation: false,
+          fewStepLora: false,
+          steps: selectedModel.defaultSteps,
+          frameCacheThreshold: 0.04,
+        };
+      }
+      if (preset === 'low-vram') {
+        return {
+          ...prev,
+          parallelismMode: 'pipeline',
+          initMultipleCudaContexts: true,
+          kernelFusion: true,
+          flashAttention: true,
+          sageAttention: true,
+          motionMerge: true,
+          asymmetricCfg: true,
+          autoThrottle: true,
+          splitVae: prev.mode === 'video',
+          predictivePrefetch: true,
+          sequenceParallel: prev.mode === 'video',
+          promptCache: true,
+          staticKvCache: true,
+          ropeCache: true,
+          scheduleAwareCache: true,
+          fastShardLoad: true,
+          quantizeTextEncoder: true,
+          stepDistillation: true,
+          fewStepLora: false,
+          steps: selectedModel.distilledSteps,
+          vramLimitGb: 8,
+          frameCacheThreshold: 0.09,
+        };
+      }
+      // balanced
+      return {
+        ...prev,
+        parallelismMode: 'data',
+        initMultipleCudaContexts: true,
+        kernelFusion: true,
+        flashAttention: true,
+        sageAttention: true,
+        motionMerge: true,
+        asymmetricCfg: true,
+        autoThrottle: true,
+        splitVae: prev.mode === 'video',
+        predictivePrefetch: true,
+        sequenceParallel: prev.mode === 'video',
+        promptCache: true,
+        staticKvCache: true,
+        ropeCache: true,
+        scheduleAwareCache: true,
+        fastShardLoad: true,
+        quantizeTextEncoder: false,
+        stepDistillation: true,
+        fewStepLora: false,
+        steps: selectedModel.distilledSteps,
+        frameCacheThreshold: 0.07,
+      };
+    });
+  };
+
   return (
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
       {/* Left Configuration Column */}
@@ -128,6 +256,30 @@ export const SpeedLabView: React.FC<SpeedLabViewProps> = ({
         </div>
 
         <div className="border-t border-slate-100 pt-4 space-y-4">
+          {/* 1-Click Hardware & Speed Presets */}
+          <div>
+            <span className="block text-xs font-medium text-slate-700 mb-1.5">1-Click Safe Presets</span>
+            <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-2 gap-1.5">
+              {(
+                [
+                  {id: 't4-max', label: '2× T4 Max'},
+                  {id: 'balanced', label: 'Balanced'},
+                  {id: 'fidelity', label: 'Fidelity First'},
+                  {id: 'low-vram', label: 'Low-VRAM Fit'},
+                ] as const
+              ).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyPreset(p.id)}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-white hover:border-blue-300 hover:text-blue-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* Model Selector */}
           <div>
             <label htmlFor="model-select" className="block text-xs font-medium text-slate-700 mb-1.5">
@@ -209,6 +361,75 @@ export const SpeedLabView: React.FC<SpeedLabViewProps> = ({
               ))}
             </select>
             <p className="mt-1.5 text-xs text-slate-500 leading-relaxed">{gpuSpec.notes}</p>
+          </div>
+
+          {/* Parallelism Mode Segmented Control */}
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <span className="text-xs font-medium text-slate-700">Parallelism Mode</span>
+              <span className="text-[11px] font-mono tabular-nums text-emerald-700">
+                {config.initMultipleCudaContexts ? '2 CUDA contexts' : '1 CUDA context'}
+              </span>
+            </div>
+            <div
+              role="radiogroup"
+              aria-label="Parallelism Mode"
+              className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg"
+            >
+              {(
+                [
+                  {id: 'single', label: 'Single-GPU'},
+                  {id: 'data', label: 'Data Parallel'},
+                  {id: 'pipeline', label: 'Pipeline Model Parallel'},
+                ] as Array<{id: ParallelismMode; label: string}>
+              ).map((opt) => {
+                const active = config.parallelismMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => handleParallelismModeChange(opt.id)}
+                    className={`py-1.5 px-2 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap shrink-0 truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                      active
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                    title={opt.label}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs space-y-1">
+              <div className="flex items-center justify-between font-mono tabular-nums text-[11px] text-slate-700">
+                <span>
+                  {config.parallelismMode === 'pipeline'
+                    ? 'GPU 0: Stage 0 blocks'
+                    : config.parallelismMode === 'data'
+                      ? 'GPU 0: Cond CFG pass'
+                      : 'GPU 0: Full DiT + VAE'}
+                </span>
+                <span>
+                  {config.parallelismMode === 'pipeline'
+                    ? 'GPU 1: Stage 1 + Split VAE'
+                    : config.parallelismMode === 'data'
+                      ? 'GPU 1: Uncond + Split VAE'
+                      : 'GPU 1: Idle'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-snug">
+                {config.parallelismMode === 'pipeline'
+                  ? 'Pipeline selected: engine config automatically initializes multiple CUDA contexts (cuda:0 + cuda:1) before sharding transformer blocks.'
+                  : config.parallelismMode === 'data'
+                    ? config.fewStepLora
+                      ? 'Note: 4-step distilled LoRA runs single-pass without CFG; switch to Pipeline Model Parallel so GPU 1 stays active.'
+                      : 'Runs Conditional & Unconditional CFG guidance passes in parallel across GPU 0 and GPU 1.'
+                    : 'Constrains execution to a single CUDA context on GPU 0.'}
+              </p>
+            </div>
           </div>
         </div>
 
@@ -359,9 +580,9 @@ export const SpeedLabView: React.FC<SpeedLabViewProps> = ({
 
           <label className="flex items-start justify-between gap-3 cursor-pointer">
             <div>
-              <span className="block text-sm font-medium text-slate-800">Prompt Embedding Cache</span>
+              <span className="block text-sm font-medium text-slate-800">Global Prompt & Negative Cache</span>
               <span className="block text-xs text-slate-500">
-                Skips 10GB T5/UMT5 encoding on repeat prompts
+                Normalizes & shares T5/UMT5 embeddings across all projects (~/.ecto/prompt_cache)
               </span>
             </div>
             <input
@@ -369,6 +590,108 @@ export const SpeedLabView: React.FC<SpeedLabViewProps> = ({
               checked={config.promptCache}
               onChange={(e) =>
                 onChangeConfig((prev) => ({...prev, promptCache: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">Static Cross-Attn Text K/V Cache</span>
+              <span className="block text-xs text-slate-500">
+                Caches text prompt K/V projections on Step 1 for lossless reuse on Steps 2..N
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.staticKvCache}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, staticKvCache: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">Static 3D RoPE Frequency Cache</span>
+              <span className="block text-xs text-slate-500">
+                Reuses pre-computed (cos, sin) 3D grid frequencies across all denoising steps
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.ropeCache}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, ropeCache: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">Cosine Schedule-Aware FBC</span>
+              <span className="block text-xs text-slate-500">
+                Strict thresholds early for structure, adaptive caching late for detail
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.scheduleAwareCache}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, scheduleAwareCache: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">Fast Parallel Shards & Pinned Stream</span>
+              <span className="block text-xs text-slate-500">
+                Prefetches safetensors in threads, skips cached encoders & pins offloaded blocks
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.fastShardLoad}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, fastShardLoad: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">Initialize Multi-CUDA Contexts</span>
+              <span className="block text-xs text-slate-500">
+                Pre-warms cuda:0 & cuda:1 contexts up front (auto-enabled in Pipeline mode)
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.initMultipleCudaContexts}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, initMultipleCudaContexts: e.target.checked}))
+              }
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="block text-sm font-medium text-slate-800">INT8 Text Encoder Shrink (Opt-In)</span>
+              <span className="block text-xs text-slate-500">
+                Compresses 12GB UMT5/T5 encoder to INT8 when host RAM or VRAM is tight
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.quantizeTextEncoder}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({...prev, quantizeTextEncoder: e.target.checked}))
               }
               className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
             />
@@ -553,26 +876,8 @@ export const SpeedLabView: React.FC<SpeedLabViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() =>
-              onChangeConfig((prev) => ({
-                ...prev,
-                kernelFusion: true,
-                flashAttention: true,
-                sageAttention: true,
-                motionMerge: true,
-                asymmetricCfg: true,
-                autoThrottle: true,
-                splitVae: true,
-                predictivePrefetch: true,
-                sequenceParallel: true,
-                promptCache: true,
-                fewStepLora: false,
-                stepDistillation: true,
-                steps: selectedModel.distilledSteps,
-                frameCacheThreshold: 0.07,
-              }))
-            }
-            title="Reset speed settings to recommended defaults"
+            onClick={() => applyPreset('balanced')}
+            title="Reset speed settings to Safe Mode defaults"
             className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700 hover:bg-slate-50 transition-colors shrink-0"
           >
             <RotateCcw className="w-4 h-4" aria-hidden="true" />

@@ -78,6 +78,8 @@ export ECTO_PROMPT_CACHE_DIR="${ECTO_PROMPT_CACHE_DIR:-$HOME/.ecto/prompt_cache}
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
 export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
+export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
+export ECTO_GLOBAL_CACHE="${ECTO_GLOBAL_CACHE:-1}"
 __ECTO_ENV_EOF__
 # shellcheck source=/dev/null
 . "$ECTO_HOME_DIR/env.sh" || true
@@ -91,6 +93,9 @@ if [ -f "Cargo.toml" ] && grep -q 'name = "ecto"' Cargo.toml 2>/dev/null; then
   [ -f "bench/compare_engines.py" ] && cp -f bench/compare_engines.py "$ECTO_HOME_DIR/bench/" || true
   [ -f "tests/runner_smoke.py" ] && cp -f tests/runner_smoke.py "$ECTO_HOME_DIR/tests/" || true
   [ -f "crates/ecto/src/engine/video_runner.py" ] && cp -f crates/ecto/src/engine/video_runner.py "$ECTO_HOME_DIR/src/engine/video_runner.py" || true
+  if [ -d ".git" ]; then
+    git rev-parse HEAD > "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true
+  fi
 else
   if [ -d "$REPO_SRC_DIR/.git" ]; then
     if ! (git -C "$REPO_SRC_DIR" fetch --depth 1 origin && git -C "$REPO_SRC_DIR" reset --hard FETCH_HEAD); then
@@ -101,14 +106,18 @@ else
     rm -rf "$REPO_SRC_DIR"
     git clone --depth 1 "$REPO_URL" "$REPO_SRC_DIR"
   fi
-  cargo install --path "$REPO_SRC_DIR" --force
+  NEW_REV="$(git -C "$REPO_SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
+  PREV_REV="$(cat "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true)"
+  if [ "${ECTO_FORCE_REBUILD:-0}" = "1" ] || [ -z "$NEW_REV" ] || [ "$NEW_REV" != "$PREV_REV" ] || [ ! -x "$HOME/.cargo/bin/ecto" ]; then
+    cargo install --path "$REPO_SRC_DIR" --force
+    [ -n "$NEW_REV" ] && printf '%s\n' "$NEW_REV" > "$ECTO_HOME_DIR/last_rust_rev" || true
+  else
+    echo "      Ecto binary already up-to-date (rev ${NEW_REV:0:8}; skipping Cargo rebuild, set ECTO_FORCE_REBUILD=1 to force)."
+  fi
   mkdir -p "$ECTO_HOME_DIR/bench" "$ECTO_HOME_DIR/tests" "$ECTO_HOME_DIR/src/engine"
   cp -f "$REPO_SRC_DIR"/bench/*.py "$ECTO_HOME_DIR/bench/" 2>/dev/null || true
   cp -f "$REPO_SRC_DIR"/tests/*.py "$ECTO_HOME_DIR/tests/" 2>/dev/null || true
   [ -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" ] && cp -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" "$ECTO_HOME_DIR/src/engine/video_runner.py" || true
-  if [ -d "$REPO_SRC_DIR/.git" ]; then
-    git -C "$REPO_SRC_DIR" rev-parse HEAD > "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true
-  fi
 fi
 rm -f "$ECTO_HOME_DIR/runtime/patch_video_runner.py"
 
@@ -157,5 +166,6 @@ echo ""
 echo "Ecto installed with ALL Wave 1+2+3 speedups enabled by default!"
 echo "Try now:"
 echo "  ecto run wan-1.3b --prompt \"A sailboat crossing calm fjord waters at dawn\" --compare --output out.mp4"
-echo "  ecto-compare --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
-echo "  ecto-bench   --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+echo "  ecto-compare --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers --resume"
+echo "  ecto-bench   --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers --resume"
+echo "  ecto cache stats"

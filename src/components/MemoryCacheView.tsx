@@ -125,6 +125,71 @@ export const MemoryCacheView: React.FC<MemoryCacheViewProps> = ({
         </div>
       </section>
 
+      {/* Dual-GPU Device Split Readout */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Multi-GPU Workload & CUDA Context Topology
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {config.parallelismMode === 'pipeline'
+                ? 'Pipeline Model Parallel shards transformer blocks evenly across cuda:0 and cuda:1 with pre-warmed CUDA contexts.'
+                : config.parallelismMode === 'data'
+                  ? 'Data Parallel dispatches Conditional CFG on cuda:0 and Unconditional CFG + Split VAE on cuda:1.'
+                  : 'Single-GPU Mode constrains all layers and CUDA context initialization to cuda:0.'}
+            </p>
+          </div>
+          <span className="font-mono tabular-nums text-xs text-slate-700">
+            {config.initMultipleCudaContexts ? '2 CUDA Contexts Ready' : '1 CUDA Context'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-900">GPU 0 (cuda:0)</span>
+              <span className="font-mono tabular-nums text-blue-700">
+                {config.parallelismMode === 'pipeline'
+                  ? `${Number((tier.vramUsedGb * 0.52).toFixed(2))} / ${config.vramLimitGb} GB`
+                  : `${tier.vramUsedGb} / ${config.vramLimitGb} GB`}
+              </span>
+            </div>
+            <p className="text-xs text-slate-600">
+              {config.parallelismMode === 'pipeline'
+                ? `Stage 0 (Blocks 00–${String(Math.floor(model.totalBlocks / 2) - 1).padStart(2, '0')}) · Text Embeddings${config.staticKvCache ? ' + Static K/V' : ''}`
+                : config.parallelismMode === 'data'
+                  ? `Conditional CFG Stream · Denoiser Replica 0${config.ropeCache ? ' · 3D RoPE Cache' : ''}`
+                  : `All ${model.totalBlocks} Blocks + VAE Decode${config.fastShardLoad ? ' · Pinned RAM Stream' : ''}`}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-900">GPU 1 (cuda:1)</span>
+              <span
+                className={`font-mono tabular-nums ${
+                  config.parallelismMode === 'single' ? 'text-slate-400' : 'text-emerald-700'
+                }`}
+              >
+                {config.parallelismMode === 'pipeline'
+                  ? `${Number((tier.vramUsedGb * 0.48).toFixed(2))} / ${config.vramLimitGb} GB`
+                  : config.parallelismMode === 'data'
+                    ? `${Number(Math.min(config.vramLimitGb, tier.vramUsedGb * 0.85).toFixed(2))} / ${config.vramLimitGb} GB`
+                    : `0.00 / ${config.vramLimitGb} GB (Idle)`}
+              </span>
+            </div>
+            <p className="text-xs text-slate-600">
+              {config.parallelismMode === 'pipeline'
+                ? `Stage 1 (Blocks ${String(Math.floor(model.totalBlocks / 2)).padStart(2, '0')}–${String(model.totalBlocks - 1).padStart(2, '0')})${config.splitVae ? ' + Split 3D VAE Tail' : ''}`
+                : config.parallelismMode === 'data'
+                  ? `Unconditional CFG Stream${config.splitVae ? ' + Split 3D VAE' : ''}${config.sequenceParallel ? ' + FFN Split' : ''}`
+                  : 'Standby — switch Speed Lab Parallelism Mode to Data Parallel or Pipeline Model Parallel.'}
+            </p>
+          </div>
+        </div>
+      </section>
+
       {/* Block Placement Grid */}
       <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
