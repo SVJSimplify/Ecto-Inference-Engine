@@ -435,14 +435,30 @@ def _resolve_local_model_dir(model_ref: str, local_only: bool = False, verify_ha
     return model_ref, False
 
 
+def _available_system_ram_gb() -> float:
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    kb = int(line.split()[1])
+                    return kb / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    return 0.0
+
+
 def _analyze_and_prefetch_model_shards(model_dir: str, skip_attrs=None, fast_shards: bool = True):
-    """Inspect component safetensors footprints and warm active shards into OS page cache in parallel."""
+    """Inspect component safetensors footprints and safely warm compact active shards into OS page cache."""
     root = Path(model_dir)
     if not root.is_dir():
         return {}
     skip_set = set(skip_attrs.keys()) if isinstance(skip_attrs, dict) else set()
     comp_gb = {}
     shard_paths = []
+    avail_ram_gb = _available_system_ram_gb()
+    warm_budget_gb = (avail_ram_gb * 0.35) if avail_ram_gb > 0 else 8.0
+    warmed_gb = 0.0
     for sub in sorted(root.iterdir()):
         if not sub.is_dir():
             continue
@@ -450,9 +466,13 @@ def _analyze_and_prefetch_model_shards(model_dir: str, skip_attrs=None, fast_sha
         if not files:
             continue
         total_b = sum(f.stat().st_size for f in files)
-        comp_gb[sub.name] = round(total_b / GB, 2)
+        sub_gb = round(total_b / GB, 2)
+        comp_gb[sub.name] = sub_gb
         if sub.name not in skip_set:
-            shard_paths.extend(f for f in files if f.suffix.lower() == ".safetensors")
+            # Skip pre-reading giant >=8GB components (e.g. 21GB UMT5 text_encoder) on <=32GB RAM VMs so mmap loads directly without thrashing page cache.
+            if sub_gb <= 8.0 and (warmed_gb + sub_gb) <= warm_budget_gb:
+                shard_paths.extend(f for f in files if f.suffix.lower() == ".safetensors")
+                warmed_gb += sub_gb
 
     if comp_gb:
         summary = ", ".join(
@@ -462,6 +482,7 @@ def _analyze_and_prefetch_model_shards(model_dir: str, skip_attrs=None, fast_sha
         log(f"Weight profile: {summary}")
 
     if fast_shards and shard_paths:
+        log(f"Fast-warming {len(shard_paths)} active shard(s) ({warmed_gb:.2f} GB)...")
         def _warm_file(fp: Path):
             try:
                 with fp.open("rb") as fh:
@@ -2753,16 +2774,21 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
 
     plan = apply_memory_plan(pipe, plan, torch_mod, device, reserve_gb=reserve)
     if mode == "ecto" and fast_shards_enabled and device == "cuda" and plan in ("resident", "prefetch"):
-        # Pin CPU-resident text encoder tensors so rapid offload/restore runs over DMA cleanly.
+        # Pin compact CPU-resident text encoder tensors (<=4GB with ample RAM headroom) for clean DMA offload.
+        avail_ram_gb = _available_system_ram_gb()
         for te_attr in TEXT_ENCODER_ATTRS:
             te_mod = getattr(pipe, te_attr, None)
-            if te_mod is not None:
-                for p in te_mod.parameters():
-                    if p.device.type == "cpu" and not p.is_pinned():
-                        try:
-                            p.data = p.data.pin_memory()
-                        except Exception:
-                            break
+            if te_mod is None:
+                continue
+            te_gb = module_gb(te_mod)
+            if te_gb > 4.0 or (avail_ram_gb > 0 and avail_ram_gb < te_gb * 2.5):
+                continue
+            for p in te_mod.parameters():
+                if p.device.type == "cpu" and not p.is_pinned():
+                    try:
+                        p.data = p.data.pin_memory()
+                    except Exception:
+                        break
 
     cache_label = None
     sched_cache_ctrl = None
