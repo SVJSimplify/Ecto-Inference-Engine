@@ -5,7 +5,7 @@ set -euo pipefail
 
 REPO_URL="${ECTO_REPO_URL:-https://github.com/SVJSimplify/Ecto-Inference-Engine}"
 ECTO_HOME_DIR="${ECTO_HOME:-$HOME/.ecto}"
-REPO_SRC_DIR="${ECTO_SRC_DIR:-$ECTO_HOME_DIR/src}"
+REPO_SRC_DIR="${ECTO_SRC_DIR:-$ECTO_HOME_DIR/repo}"
 
 echo "[1/5] Checking Rust toolchain & system GPU dependencies..."
 if ! command -v cargo >/dev/null 2>&1; then
@@ -78,6 +78,7 @@ echo "[4/5] Building & installing Ecto binary + benchmark suite..."
 mkdir -p "$ECTO_HOME_DIR/src/engine"
 if [ -f "Cargo.toml" ] && grep -q 'name = "ecto"' Cargo.toml 2>/dev/null; then
   cargo install --path . --force
+  mkdir -p "$ECTO_HOME_DIR/bench" "$ECTO_HOME_DIR/tests" "$ECTO_HOME_DIR/src/engine"
   [ -f "bench/kaggle_t4_bench.py" ] && cp -f bench/kaggle_t4_bench.py "$ECTO_HOME_DIR/bench/" || true
   [ -f "bench/compare_engines.py" ] && cp -f bench/compare_engines.py "$ECTO_HOME_DIR/bench/" || true
   [ -f "tests/runner_smoke.py" ] && cp -f tests/runner_smoke.py "$ECTO_HOME_DIR/tests/" || true
@@ -90,6 +91,7 @@ else
     git clone --depth 1 "$REPO_URL" "$REPO_SRC_DIR"
   fi
   cargo install --path "$REPO_SRC_DIR" --force
+  mkdir -p "$ECTO_HOME_DIR/bench" "$ECTO_HOME_DIR/tests" "$ECTO_HOME_DIR/src/engine"
   cp -f "$REPO_SRC_DIR"/bench/*.py "$ECTO_HOME_DIR/bench/" 2>/dev/null || true
   cp -f "$REPO_SRC_DIR"/tests/*.py "$ECTO_HOME_DIR/tests/" 2>/dev/null || true
   [ -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" ] && cp -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" "$ECTO_HOME_DIR/src/engine/video_runner.py" || true

@@ -13,24 +13,38 @@ Add --include-bf16 to also time the bf16 recipe from model cards (emulated on a 
 """
 
 import argparse
+import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNNER = next(
-    (
-        p
-        for p in (
-            ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
-            ROOT / "src" / "engine" / "video_runner.py",
-        )
-        if p.exists()
-    ),
+HOME_ECTO = Path.home() / ".ecto"
+RUNNER_CANDIDATES = (
     ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
+    ROOT / "src" / "engine" / "video_runner.py",
+    ROOT / "src" / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
+    ROOT / "repo" / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
+    ROOT / "runtime" / "ecto_video_runner.py",
+    HOME_ECTO / "src" / "engine" / "video_runner.py",
+    HOME_ECTO / "src" / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
+    HOME_ECTO / "repo" / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
+    HOME_ECTO / "runtime" / "ecto_video_runner.py",
 )
+RUNNER = next((p for p in RUNNER_CANDIDATES if p.exists()), RUNNER_CANDIDATES[0])
 sys.path.insert(0, str(RUNNER.parent))
+
+
+def _load_compute_video_metrics():
+    if RUNNER.exists():
+        spec = importlib.util.spec_from_file_location("video_runner", RUNNER)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod.compute_video_metrics
+    from video_runner import compute_video_metrics
+    return compute_video_metrics
 
 CONFIGS = [
     ("plain (model offload, no cache)", ["--cache", "off", "--offload", "model"]),
@@ -85,7 +99,7 @@ def main():
     args = p.parse_args()
 
     import numpy as np
-    from video_runner import compute_video_metrics
+    compute_video_metrics = _load_compute_video_metrics()
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
