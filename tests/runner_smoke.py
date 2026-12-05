@@ -183,11 +183,12 @@ def main():
 
         prefetch_res = run(
             wan, tmp / "wan_prefetch.mp4", "--frames", "5", "--steps", "4",
-            "--cache", "off", "--offload", "prefetch",
+            "--cache", "off", "--offload", "prefetch", "--compare",
         )
         ep = prefetch_res["ecto"]
         checks["prefetch offload activated"] = ep.get("memory_plan") == "prefetch"
         checks["prefetch streamed blocks"] = (ep.get("prefetch") or {}).get("streamed_blocks", 0) > 0
+        checks["prefetch streaming lossless (PSNR 50.0)"] = prefetch_res.get("psnr_db") == 50.0
 
         seq_res = run(
             wan, tmp / "wan_seq.mp4", "--frames", "9", "--width", "64", "--height", "64",
