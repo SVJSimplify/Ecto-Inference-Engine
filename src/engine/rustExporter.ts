@@ -3030,47 +3030,252 @@ def _dtype_kwarg(diffusers_mod, dtype):
     return {"torch_dtype": dtype}
 
 
-def _resolve_local_model_dir(model_ref: str, local_only: bool = False) -> tuple[str, bool]:
-    """Resolve model_ref to an existing local folder/file without network hits whenever already cached."""
+def _find_local_model_candidates(model_ref: str):
+    """Collect candidate local directories/files on disk without triggering Hugging Face network calls."""
+    cands = []
+    p = Path(model_ref)
+    if p.exists():
+        cands.append(p)
+
+    ecto_home = Path(os.environ.get("ECTO_HOME", str(Path.home() / ".ecto")))
+    safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "--", model_ref.strip("/"))
+    short_name = model_ref.split("/")[-1]
+    for d in (ecto_home / "models" / short_name, ecto_home / "models" / safe_slug):
+        if d.exists() and d not in cands:
+            cands.append(d)
+
+    kaggle_input = Path("/kaggle/input")
+    if kaggle_input.is_dir():
+        for d in (kaggle_input / short_name, kaggle_input / short_name.lower()):
+            if d.exists() and d not in cands:
+                cands.append(d)
+
+    if "/" in model_ref and not model_ref.startswith(("http://", "https://")):
+        hub_env = os.environ.get("HF_HUB_CACHE")
+        if not hub_env and os.environ.get("HF_HOME"):
+            hub_env = str(Path(os.environ["HF_HOME"]) / "hub")
+        hub_dir = Path(hub_env) if hub_env else (Path.home() / ".cache" / "huggingface" / "hub")
+        repo_cache = hub_dir / ("models--" + model_ref.strip("/").replace("/", "--"))
+        if repo_cache.is_dir():
+            ref_main = repo_cache / "refs" / "main"
+            snaps_dir = repo_cache / "snapshots"
+            if ref_main.is_file() and snaps_dir.is_dir():
+                rev = ref_main.read_text(encoding="utf-8", errors="ignore").strip()
+                if rev and (snaps_dir / rev).is_dir() and (snaps_dir / rev) not in cands:
+                    cands.append(snaps_dir / rev)
+            if snaps_dir.is_dir():
+                for sd in sorted(snaps_dir.iterdir(), key=lambda x: x.stat().st_mtime if x.exists() else 0, reverse=True):
+                    if sd.is_dir() and sd not in cands:
+                        cands.append(sd)
+        try:
+            from huggingface_hub import snapshot_download
+
+            snap = Path(snapshot_download(repo_id=model_ref, local_files_only=True))
+            if snap.exists() and snap not in cands:
+                cands.append(snap)
+        except Exception:
+            pass
+    return cands
+
+
+def _check_safetensors_header(path: Path) -> tuple[bool, str]:
+    try:
+        fsize = path.stat().st_size
+        if fsize <= 16:
+            return False, f"empty or truncated safetensors: {path.name}"
+        with open(path, "rb") as fh:
+            hdr_len = int.from_bytes(fh.read(8), "little")
+            if hdr_len <= 0 or hdr_len > 100_000_000 or 8 + hdr_len > fsize:
+                return False, f"corrupt safetensors header length: {path.name}"
+            hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+        if not isinstance(hdr, dict):
+            return False, f"invalid safetensors header JSON: {path.name}"
+        base = 8 + hdr_len
+        for key, meta in hdr.items():
+            if key == "__metadata__" or not isinstance(meta, dict):
+                continue
+            offsets = meta.get("data_offsets")
+            if isinstance(offsets, (list, tuple)) and len(offsets) == 2:
+                if base + int(offsets[1]) > fsize:
+                    return False, f"truncated tensor payload in {path.name} ({key})"
+        return True, "ok"
+    except Exception as exc:
+        return False, f"unreadable safetensors {path.name}: {exc}"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(8 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_local_model_artifacts(model_path: Path, verify_hashes: bool = True) -> tuple[bool, str, dict]:
+    """Verify local Diffusers/checkpoint completeness, safetensors headers, and SHA-256 hash integrity."""
+    stats = {"artifacts": 0, "total_gb": 0.0, "reused_receipt": 0, "hashed_now": 0}
+    if not model_path.exists():
+        return False, "path does not exist", stats
+
+    artifacts = []
+    if model_path.is_file():
+        if model_path.stat().st_size <= 0:
+            return False, f"empty model file: {model_path.name}", stats
+        if model_path.suffix.lower() == ".safetensors":
+            ok, msg = _check_safetensors_header(model_path)
+            if not ok:
+                return False, msg, stats
+        artifacts.append(model_path)
+        root_dir = model_path.parent
+    else:
+        root_dir = model_path
+        idx_path = model_path / "model_index.json"
+        if idx_path.is_file():
+            try:
+                idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return False, f"corrupt model_index.json: {exc}", stats
+            artifacts.append(idx_path)
+            for comp, spec_val in idx_data.items():
+                if comp.startswith("_") or not isinstance(spec_val, list) or not spec_val or spec_val[0] is None:
+                    continue
+                sub_dir = model_path / comp
+                if not sub_dir.is_dir():
+                    return False, f"missing pipeline component directory: {comp}", stats
+                index_files = sorted(list(sub_dir.glob("*.safetensors.index.json")) + list(sub_dir.glob("*.bin.index.json")))
+                if index_files:
+                    for idxf in index_files:
+                        artifacts.append(idxf)
+                        try:
+                            wmap = json.loads(idxf.read_text(encoding="utf-8")).get("weight_map") or {}
+                        except Exception as exc:
+                            return False, f"corrupt shard index {comp}/{idxf.name}: {exc}", stats
+                        for shard_name in sorted(set(wmap.values())):
+                            shard_p = sub_dir / shard_name
+                            if not shard_p.is_file() or shard_p.stat().st_size <= 0:
+                                return False, f"missing/empty shard: {comp}/{shard_name}", stats
+                            artifacts.append(shard_p)
+                else:
+                    weight_files = sorted(
+                        list(sub_dir.glob("*.safetensors")) + list(sub_dir.glob("*.bin")) + list(sub_dir.glob("*.pt"))
+                    )
+                    if weight_files:
+                        artifacts.extend(weight_files)
+                    elif comp not in ("scheduler", "tokenizer", "tokenizer_2", "tokenizer_3", "feature_extractor", "image_processor"):
+                        return False, f"missing weight files in component: {comp}", stats
+                for cfg_name in ("config.json", "tokenizer_config.json", "scheduler_config.json"):
+                    cp = sub_dir / cfg_name
+                    if cp.is_file():
+                        artifacts.append(cp)
+        else:
+            weight_files = sorted(list(model_path.glob("*.safetensors")) + list(model_path.glob("*.bin")))
+            if not weight_files:
+                return False, "missing model_index.json and weight files", stats
+            artifacts.extend(weight_files)
+            if (model_path / "config.json").is_file():
+                artifacts.append(model_path / "config.json")
+
+    dedup = []
+    seen = set()
+    for art in artifacts:
+        key_str = str(art)
+        if key_str not in seen:
+            seen.add(key_str)
+            dedup.append(art)
+    artifacts = dedup
+
+    total_bytes = 0
+    for art in artifacts:
+        if not art.is_file() or art.stat().st_size <= 0:
+            return False, f"missing/empty artifact: {art.name}", stats
+        total_bytes += art.stat().st_size
+        if art.suffix.lower() == ".safetensors":
+            ok, msg = _check_safetensors_header(art)
+            if not ok:
+                return False, msg, stats
+
+    stats["artifacts"] = len(artifacts)
+    stats["total_gb"] = round(total_bytes / (1024 ** 3), 2)
+    if not verify_hashes:
+        return True, f"verified {len(artifacts)} artifacts ({stats['total_gb']:.2f} GB, structural)", stats
+
+    ecto_home = Path(os.environ.get("ECTO_HOME", str(Path.home() / ".ecto")))
+    integrity_dir = ecto_home / "integrity"
+    snap_id = hashlib.sha256(str(model_path.resolve()).encode("utf-8")).hexdigest()[:16]
+    receipt_path = integrity_dir / f"{snap_id}.json"
+    receipt = {}
+    if receipt_path.is_file():
+        try:
+            loaded = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                receipt = loaded
+        except Exception:
+            receipt = {}
+
+    updated_receipt = {}
+    for art in artifacts:
+        try:
+            rel = str(art.relative_to(root_dir))
+        except Exception:
+            rel = art.name
+        st = art.stat()
+        expected_blob_sha256 = None
+        if art.is_symlink():
+            try:
+                resolved = art.resolve()
+                if resolved.parent.name == "blobs" and re.fullmatch(r"[0-9a-f]{64}", resolved.name):
+                    expected_blob_sha256 = resolved.name
+            except Exception:
+                expected_blob_sha256 = None
+
+        rec = receipt.get(rel)
+        if (
+            isinstance(rec, dict)
+            and rec.get("size") == st.st_size
+            and rec.get("mtime_ns") == st.st_mtime_ns
+            and isinstance(rec.get("sha256"), str)
+        ):
+            if expected_blob_sha256 is not None and rec["sha256"] != expected_blob_sha256:
+                return False, f"hash mismatch vs HF blob for {rel}", stats
+            updated_receipt[rel] = rec
+            stats["reused_receipt"] += 1
+            continue
+
+        actual_sha256 = _sha256_file(art)
+        stats["hashed_now"] += 1
+        if expected_blob_sha256 is not None and actual_sha256 != expected_blob_sha256:
+            return False, f"sha256 mismatch on {rel} (got {actual_sha256[:12]}, expected {expected_blob_sha256[:12]})", stats
+        updated_receipt[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": actual_sha256}
+
+    try:
+        integrity_dir.mkdir(parents=True, exist_ok=True)
+        tmp_rec = integrity_dir / f".{snap_id}.{os.getpid()}.tmp"
+        tmp_rec.write_text(json.dumps(updated_receipt, sort_keys=True), encoding="utf-8")
+        os.replace(tmp_rec, receipt_path)
+    except Exception:
+        pass
+
+    mode_tag = "receipt-cached" if stats["hashed_now"] == 0 else f"sha256-verified {stats['hashed_now']} file(s)"
+    return True, f"verified {len(artifacts)} artifacts ({stats['total_gb']:.2f} GB, {mode_tag})", stats
+
+
+def _resolve_local_model_dir(model_ref: str, local_only: bool = False, verify_hashes: bool = False) -> tuple[str, bool]:
+    """Resolve model_ref to an existing verified local folder/file without network hits whenever already cached."""
     p = Path(model_ref)
     if p.exists():
         return str(p), True
 
-    ecto_home = Path(os.environ.get("ECTO_HOME", str(Path.home() / ".ecto")))
-    safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "--", model_ref.strip("/"))
-    for cand in (ecto_home / "models" / model_ref.split("/")[-1], ecto_home / "models" / safe_slug):
-        if cand.exists() and ((cand / "model_index.json").is_file() or any(cand.glob("*.safetensors"))):
+    for cand in _find_local_model_candidates(model_ref):
+        ok, _reason, _stats = verify_local_model_artifacts(cand, verify_hashes=verify_hashes)
+        if ok:
             return str(cand), True
-
-    if "/" in model_ref and not model_ref.startswith(("http://", "https://")):
-        try:
-            from huggingface_hub import snapshot_download
-
-            snap = snapshot_download(repo_id=model_ref, local_files_only=True)
-            snap_p = Path(snap)
-            if snap_p.is_dir() and (snap_p / "model_index.json").is_file():
-                # Ensure weights referenced by model_index.json actually exist on disk before skipping network.
-                idx_data = json.loads((snap_p / "model_index.json").read_text())
-                complete = True
-                for k, v in idx_data.items():
-                    if k.startswith("_") or not isinstance(v, list):
-                        continue
-                    sub_dir = snap_p / k
-                    if sub_dir.is_dir():
-                        cfg_file = sub_dir / "config.json"
-                        if cfg_file.exists():
-                            has_weights = any(sub_dir.glob("*.safetensors")) or any(sub_dir.glob("*.bin")) or k == "scheduler"
-                            if not has_weights and not (sub_dir / "tokenizer_config.json").exists():
-                                complete = False
-                                break
-                if complete:
-                    return str(snap_p), True
-        except Exception:
-            pass
 
     if local_only:
         raise FileNotFoundError(
-            f"Local cached snapshot not found for '{model_ref}'. Run once without --local-files-only to download."
+            f"Verified local cached snapshot not found for '{model_ref}'. Run once without --local-files-only to download."
         )
     return model_ref, False
 
@@ -5962,21 +6167,26 @@ RUNNER = next((p for p in RUNNER_CANDIDATES if p.exists()), RUNNER_CANDIDATES[0]
 sys.path.insert(0, str(RUNNER.parent))
 
 
-def _load_runner_helpers():
+def _load_runner_module():
     if RUNNER.exists():
         spec = importlib.util.spec_from_file_location("video_runner", RUNNER)
         if spec is not None and spec.loader is not None:
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            return mod.compute_video_metrics, mod.resolve_ffmpeg_bin
+            return mod
     try:
-        from video_runner import compute_video_metrics, resolve_ffmpeg_bin
-        return compute_video_metrics, resolve_ffmpeg_bin
+        import video_runner
+        return video_runner
     except ImportError as exc:
         searched = ", ".join(str(p) for p in RUNNER_CANDIDATES[:5])
         raise SystemExit(
             f"[ecto bench] Could not find video_runner.py ({exc}). Searched: {searched}"
         )
+
+
+def _load_runner_helpers():
+    mod = _load_runner_module()
+    return mod.compute_video_metrics, mod.resolve_ffmpeg_bin
 
 
 CONFIGS = [
@@ -5993,28 +6203,40 @@ CONFIGS = [
 ]
 
 
-def _ensure_local_snapshot(model_ref: str) -> tuple[str, bool]:
-    """Ensure model weights are cached locally once before launching benchmark subprocesses."""
+def _ensure_local_snapshot(model_ref: str, runner_mod=None) -> tuple[str, bool]:
+    """Check local model artifacts & SHA-256 hash integrity first; download once only if missing or corrupt."""
     import os
 
-    p = Path(model_ref)
-    if p.exists():
-        return str(p), True
+    if runner_mod is None:
+        runner_mod = _load_runner_module()
+
+    last_fail_reason = None
+    for cand in runner_mod._find_local_model_candidates(model_ref):
+        ok, reason, _stats = runner_mod.verify_local_model_artifacts(cand, verify_hashes=True)
+        if ok:
+            print(f"[ecto bench] Local model found ({reason}) -> skipping download: {cand}", flush=True)
+            return str(cand), True
+        last_fail_reason = f"{cand}: {reason}"
+
+    if Path(model_ref).exists():
+        print(f"[ecto bench] Warning: local model failed integrity check ({last_fail_reason}); running anyway.", flush=True)
+        return str(Path(model_ref)), True
     if "/" not in model_ref or model_ref.startswith(("http://", "https://")):
         return model_ref, False
     try:
         from huggingface_hub import snapshot_download
 
-        try:
-            snap = snapshot_download(repo_id=model_ref, local_files_only=True)
-            if Path(snap).is_dir() and (Path(snap) / "model_index.json").is_file():
-                print(f"[ecto bench] Using local cached model snapshot (no re-download): {snap}", flush=True)
-                return str(snap), True
-        except Exception:
-            pass
         os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
-        print(f"[ecto bench] Downloading '{model_ref}' once into local HF cache...", flush=True)
+        if last_fail_reason:
+            print(f"[ecto bench] Local cache incomplete/corrupt ({last_fail_reason}); repairing via HF Hub...", flush=True)
+        else:
+            print(f"[ecto bench] Downloading '{model_ref}' once into local HF cache...", flush=True)
         snap = snapshot_download(repo_id=model_ref)
+        ok, reason, _stats = runner_mod.verify_local_model_artifacts(Path(snap), verify_hashes=True)
+        if ok:
+            print(f"[ecto bench] Download verified ({reason}): {snap}", flush=True)
+        else:
+            print(f"[ecto bench] Warning after download ({reason}): {snap}", flush=True)
         return str(snap), True
     except Exception as exc:
         print(f"[ecto bench] Snapshot pre-resolve skipped ({exc}); runner will resolve directly.", flush=True)
@@ -6204,8 +6426,19 @@ def main():
             args.height = 320
 
     import numpy as np
-    compute_video_metrics, resolve_ffmpeg_bin = _load_runner_helpers()
-    model_path, local_only = _ensure_local_snapshot(args.model)
+    try:
+        import torch
+        if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
+            print(
+                "[ecto bench] WARNING: PyTorch sees 0 CUDA GPUs! Running fp32 on CPU will be 50x-100x slower.\n"
+                "             On Kaggle, enable Session Options -> Accelerator -> GPU T4 x2 (or P100).",
+                flush=True,
+            )
+    except Exception:
+        pass
+    runner_mod = _load_runner_module()
+    compute_video_metrics, resolve_ffmpeg_bin = runner_mod.compute_video_metrics, runner_mod.resolve_ffmpeg_bin
+    model_path, local_only = _ensure_local_snapshot(args.model, runner_mod=runner_mod)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -6278,21 +6511,26 @@ RUNNER = next((p for p in RUNNER_CANDIDATES if p.exists()), RUNNER_CANDIDATES[0]
 sys.path.insert(0, str(RUNNER.parent))
 
 
-def _load_runner_helpers():
+def _load_runner_module():
     if RUNNER.exists():
         spec = importlib.util.spec_from_file_location("video_runner", RUNNER)
         if spec is not None and spec.loader is not None:
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            return mod.compute_video_metrics, mod.resolve_ffmpeg_bin
+            return mod
     try:
-        from video_runner import compute_video_metrics, resolve_ffmpeg_bin
-        return compute_video_metrics, resolve_ffmpeg_bin
+        import video_runner
+        return video_runner
     except ImportError as exc:
         searched = ", ".join(str(p) for p in RUNNER_CANDIDATES[:5])
         raise SystemExit(
             f"[ecto compare] Could not find video_runner.py ({exc}). Searched: {searched}"
         )
+
+
+def _load_runner_helpers():
+    mod = _load_runner_module()
+    return mod.compute_video_metrics, mod.resolve_ffmpeg_bin
 
 
 def read_frames(path: str, resolve_ffmpeg_fn=None):
@@ -6371,28 +6609,40 @@ def _poll_nvidia_smi_peak(stop_event: threading.Event, peak_holder: dict):
         stop_event.wait(0.25)
 
 
-def _ensure_local_snapshot(model_ref: str) -> tuple[str, bool]:
-    """Ensure model weights are cached locally once before launching contender subprocesses."""
+def _ensure_local_snapshot(model_ref: str, runner_mod=None) -> tuple[str, bool]:
+    """Check local model artifacts & SHA-256 hash integrity first; download once only if missing or corrupt."""
     import os
 
-    p = Path(model_ref)
-    if p.exists():
-        return str(p), True
+    if runner_mod is None:
+        runner_mod = _load_runner_module()
+
+    last_fail_reason = None
+    for cand in runner_mod._find_local_model_candidates(model_ref):
+        ok, reason, _stats = runner_mod.verify_local_model_artifacts(cand, verify_hashes=True)
+        if ok:
+            print(f"[ecto compare] Local model found ({reason}) -> skipping download: {cand}", flush=True)
+            return str(cand), True
+        last_fail_reason = f"{cand}: {reason}"
+
+    if Path(model_ref).exists():
+        print(f"[ecto compare] Warning: local model failed integrity check ({last_fail_reason}); running anyway.", flush=True)
+        return str(Path(model_ref)), True
     if "/" not in model_ref or model_ref.startswith(("http://", "https://")):
         return model_ref, False
     try:
         from huggingface_hub import snapshot_download
 
-        try:
-            snap = snapshot_download(repo_id=model_ref, local_files_only=True)
-            if Path(snap).is_dir() and (Path(snap) / "model_index.json").is_file():
-                print(f"[ecto compare] Using local cached model snapshot (no re-download): {snap}", flush=True)
-                return str(snap), True
-        except Exception:
-            pass
         os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
-        print(f"[ecto compare] Downloading '{model_ref}' once into local HF cache...", flush=True)
+        if last_fail_reason:
+            print(f"[ecto compare] Local cache incomplete/corrupt ({last_fail_reason}); repairing via HF Hub...", flush=True)
+        else:
+            print(f"[ecto compare] Downloading '{model_ref}' once into local HF cache...", flush=True)
         snap = snapshot_download(repo_id=model_ref)
+        ok, reason, _stats = runner_mod.verify_local_model_artifacts(Path(snap), verify_hashes=True)
+        if ok:
+            print(f"[ecto compare] Download verified ({reason}): {snap}", flush=True)
+        else:
+            print(f"[ecto compare] Warning after download ({reason}): {snap}", flush=True)
         return str(snap), True
     except Exception as exc:
         print(f"[ecto compare] Snapshot pre-resolve skipped ({exc}); runner will resolve directly.", flush=True)
@@ -6579,8 +6829,19 @@ def main():
             args.height = 320
 
     import numpy as np
-    compute_video_metrics, resolve_ffmpeg_bin = _load_runner_helpers()
-    model_path, local_only = _ensure_local_snapshot(args.model)
+    try:
+        import torch
+        if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
+            print(
+                "[ecto compare] WARNING: PyTorch sees 0 CUDA GPUs! Running fp32 on CPU will be 50x-100x slower.\n"
+                "               On Kaggle, enable Session Options -> Accelerator -> GPU T4 x2 (or P100).",
+                flush=True,
+            )
+    except Exception:
+        pass
+    runner_mod = _load_runner_module()
+    compute_video_metrics, resolve_ffmpeg_bin = runner_mod.compute_video_metrics, runner_mod.resolve_ffmpeg_bin
+    model_path, local_only = _ensure_local_snapshot(args.model, runner_mod=runner_mod)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)

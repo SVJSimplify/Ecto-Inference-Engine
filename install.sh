@@ -87,15 +87,19 @@ __ECTO_ENV_EOF__
 echo "[4/5] Building & installing Ecto binary + benchmark suite..."
 mkdir -p "$ECTO_HOME_DIR/src/engine"
 if [ -f "Cargo.toml" ] && grep -q 'name = "ecto"' Cargo.toml 2>/dev/null; then
-  cargo install --path . --force
+  NEW_REV="$(git rev-parse HEAD 2>/dev/null || true)"
+  PREV_REV="$(cat "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true)"
+  if [ "${ECTO_FORCE_REBUILD:-0}" = "1" ] || [ -z "$NEW_REV" ] || [ "$NEW_REV" != "$PREV_REV" ] || [ ! -x "$HOME/.cargo/bin/ecto" ]; then
+    cargo install --path . --force
+    [ -n "$NEW_REV" ] && printf '%s\n' "$NEW_REV" > "$ECTO_HOME_DIR/last_rust_rev" || true
+  else
+    echo "      Ecto binary already up-to-date (rev ${NEW_REV:0:8}; skipping Cargo rebuild, set ECTO_FORCE_REBUILD=1 to force)."
+  fi
   mkdir -p "$ECTO_HOME_DIR/bench" "$ECTO_HOME_DIR/tests" "$ECTO_HOME_DIR/src/engine"
   [ -f "bench/kaggle_t4_bench.py" ] && cp -f bench/kaggle_t4_bench.py "$ECTO_HOME_DIR/bench/" || true
   [ -f "bench/compare_engines.py" ] && cp -f bench/compare_engines.py "$ECTO_HOME_DIR/bench/" || true
   [ -f "tests/runner_smoke.py" ] && cp -f tests/runner_smoke.py "$ECTO_HOME_DIR/tests/" || true
   [ -f "crates/ecto/src/engine/video_runner.py" ] && cp -f crates/ecto/src/engine/video_runner.py "$ECTO_HOME_DIR/src/engine/video_runner.py" || true
-  if [ -d ".git" ]; then
-    git rev-parse HEAD > "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true
-  fi
 else
   if [ -d "$REPO_SRC_DIR/.git" ]; then
     if ! (git -C "$REPO_SRC_DIR" fetch --depth 1 origin && git -C "$REPO_SRC_DIR" reset --hard FETCH_HEAD); then

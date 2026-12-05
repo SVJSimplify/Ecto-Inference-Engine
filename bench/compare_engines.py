@@ -45,21 +45,26 @@ RUNNER = next((p for p in RUNNER_CANDIDATES if p.exists()), RUNNER_CANDIDATES[0]
 sys.path.insert(0, str(RUNNER.parent))
 
 
-def _load_runner_helpers():
+def _load_runner_module():
     if RUNNER.exists():
         spec = importlib.util.spec_from_file_location("video_runner", RUNNER)
         if spec is not None and spec.loader is not None:
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            return mod.compute_video_metrics, mod.resolve_ffmpeg_bin
+            return mod
     try:
-        from video_runner import compute_video_metrics, resolve_ffmpeg_bin
-        return compute_video_metrics, resolve_ffmpeg_bin
+        import video_runner
+        return video_runner
     except ImportError as exc:
         searched = ", ".join(str(p) for p in RUNNER_CANDIDATES[:5])
         raise SystemExit(
             f"[ecto compare] Could not find video_runner.py ({exc}). Searched: {searched}"
         )
+
+
+def _load_runner_helpers():
+    mod = _load_runner_module()
+    return mod.compute_video_metrics, mod.resolve_ffmpeg_bin
 
 
 def read_frames(path: str, resolve_ffmpeg_fn=None):
@@ -138,28 +143,40 @@ def _poll_nvidia_smi_peak(stop_event: threading.Event, peak_holder: dict):
         stop_event.wait(0.25)
 
 
-def _ensure_local_snapshot(model_ref: str) -> tuple[str, bool]:
-    """Ensure model weights are cached locally once before launching contender subprocesses."""
+def _ensure_local_snapshot(model_ref: str, runner_mod=None) -> tuple[str, bool]:
+    """Check local model artifacts & SHA-256 hash integrity first; download once only if missing or corrupt."""
     import os
 
-    p = Path(model_ref)
-    if p.exists():
-        return str(p), True
+    if runner_mod is None:
+        runner_mod = _load_runner_module()
+
+    last_fail_reason = None
+    for cand in runner_mod._find_local_model_candidates(model_ref):
+        ok, reason, _stats = runner_mod.verify_local_model_artifacts(cand, verify_hashes=True)
+        if ok:
+            print(f"[ecto compare] Local model found ({reason}) -> skipping download: {cand}", flush=True)
+            return str(cand), True
+        last_fail_reason = f"{cand}: {reason}"
+
+    if Path(model_ref).exists():
+        print(f"[ecto compare] Warning: local model failed integrity check ({last_fail_reason}); running anyway.", flush=True)
+        return str(Path(model_ref)), True
     if "/" not in model_ref or model_ref.startswith(("http://", "https://")):
         return model_ref, False
     try:
         from huggingface_hub import snapshot_download
 
-        try:
-            snap = snapshot_download(repo_id=model_ref, local_files_only=True)
-            if Path(snap).is_dir() and (Path(snap) / "model_index.json").is_file():
-                print(f"[ecto compare] Using local cached model snapshot (no re-download): {snap}", flush=True)
-                return str(snap), True
-        except Exception:
-            pass
         os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
-        print(f"[ecto compare] Downloading '{model_ref}' once into local HF cache...", flush=True)
+        if last_fail_reason:
+            print(f"[ecto compare] Local cache incomplete/corrupt ({last_fail_reason}); repairing via HF Hub...", flush=True)
+        else:
+            print(f"[ecto compare] Downloading '{model_ref}' once into local HF cache...", flush=True)
         snap = snapshot_download(repo_id=model_ref)
+        ok, reason, _stats = runner_mod.verify_local_model_artifacts(Path(snap), verify_hashes=True)
+        if ok:
+            print(f"[ecto compare] Download verified ({reason}): {snap}", flush=True)
+        else:
+            print(f"[ecto compare] Warning after download ({reason}): {snap}", flush=True)
         return str(snap), True
     except Exception as exc:
         print(f"[ecto compare] Snapshot pre-resolve skipped ({exc}); runner will resolve directly.", flush=True)
@@ -346,8 +363,19 @@ def main():
             args.height = 320
 
     import numpy as np
-    compute_video_metrics, resolve_ffmpeg_bin = _load_runner_helpers()
-    model_path, local_only = _ensure_local_snapshot(args.model)
+    try:
+        import torch
+        if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
+            print(
+                "[ecto compare] WARNING: PyTorch sees 0 CUDA GPUs! Running fp32 on CPU will be 50x-100x slower.\n"
+                "               On Kaggle, enable Session Options -> Accelerator -> GPU T4 x2 (or P100).",
+                flush=True,
+            )
+    except Exception:
+        pass
+    runner_mod = _load_runner_module()
+    compute_video_metrics, resolve_ffmpeg_bin = runner_mod.compute_video_metrics, runner_mod.resolve_ffmpeg_bin
+    model_path, local_only = _ensure_local_snapshot(args.model, runner_mod=runner_mod)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -269,13 +269,31 @@ def main():
 
         sys.path.insert(0, str(ROOT / "bench"))
         from types import SimpleNamespace
-        from kaggle_t4_bench import _bench_sig, read_frames as bench_read_frames
+        from video_runner import verify_local_model_artifacts
+        from kaggle_t4_bench import _bench_sig, _ensure_local_snapshot as bench_ensure_snap, read_frames as bench_read_frames
         from compare_engines import _compare_sig, read_frames as cmp_read_frames
 
         dec_bench = bench_read_frames(e["saved_path"], resolve_ffmpeg_bin)
         dec_cmp = cmp_read_frames(e["saved_path"], resolve_ffmpeg_bin)
         checks["bench read_frames decodes wan mp4"] = len(dec_bench) == e["frames"] and dec_bench[0].shape == (32, 32, 3)
         checks["compare read_frames decodes wan mp4"] = len(dec_cmp) == e["frames"] and dec_cmp[0].shape == (32, 32, 3)
+
+        os.environ["ECTO_HOME"] = str(tmp / "ecto_home_verify")
+        ok1, _msg1, st1 = verify_local_model_artifacts(wan, verify_hashes=True)
+        ok2, msg2, st2 = verify_local_model_artifacts(wan, verify_hashes=True)
+        snap_path, snap_local = bench_ensure_snap(str(wan))
+        checks["local model hash integrity hashed on 1st pass"] = ok1 and st1["hashed_now"] > 0
+        checks["local model hash integrity hits receipt cache on 2nd pass"] = (
+            ok2 and st2["hashed_now"] == 0 and st2["reused_receipt"] == st2["artifacts"] and "receipt-cached" in msg2
+        )
+        checks["bench _ensure_local_snapshot resolves verified local snapshot"] = snap_local and snap_path == str(wan)
+
+        bad_wan = tmp / "bad-wan"
+        shutil.copytree(wan, bad_wan)
+        first_shard = next((bad_wan / "transformer").glob("*.safetensors"))
+        first_shard.write_bytes(first_shard.read_bytes()[:-16])
+        ok_bad, msg_bad, _ = verify_local_model_artifacts(bad_wan, verify_hashes=True)
+        checks["local integrity check catches truncated safetensors shard"] = (not ok_bad) and ("truncated" in msg_bad or "corrupt" in msg_bad)
 
         dummy_args = SimpleNamespace(model=str(wan), prompt="p", steps=8, frames=9, width=32, height=32, seed=42)
         checks["bench signature captures flags deterministically"] = (
