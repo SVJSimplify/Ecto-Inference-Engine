@@ -871,8 +871,8 @@ class AsyncPredictiveStreamer:
         self.pinned_blocks = 0
         self.streamed_blocks = 0
         self.prefetch_hits = 0
-        self.prefetched_idx = set()
-        self.active_idx = set()
+        self.block_params = {}
+        self.loaded = {}
 
         _install_resident_hooks(pipe, torch_mod, device)
         denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
@@ -895,59 +895,112 @@ class AsyncPredictiveStreamer:
         self.pinned_blocks = pinned
         self.streamed_blocks = n_blocks - pinned
         streamed_set = set(range(pinned, n_blocks))
+        if not streamed_set:
+            return
 
         denoiser._ecto_streamed_blocks = {block_list[idx] for idx in streamed_set}
         for idx in range(pinned):
             block_list[idx].to(device)
+
+        # Each streamed block keeps ONE pinned host copy of its parameters for the whole run.
+        # Loading copies host->device; evicting just re-points at the host copy (no D2H copy,
+        # no re-pinning). Buffers are small and stay resident on the device.
+        self.block_params = {}
         for idx in streamed_set:
-            block_list[idx].to("cpu")
-            if self.is_cuda:
-                for p in block_list[idx].parameters():
-                    if p.device.type == "cpu":
-                        p.data = p.data.pin_memory()
+            blk = block_list[idx]
+            blk.to("cpu")
+            params = []
+            for sub in blk.modules():
+                for p in sub._parameters.values():
+                    if p is None:
+                        continue
+                    host = p.data
+                    if self.is_cuda and not host.is_pinned():
+                        host = host.pin_memory()
+                    p.data = host
+                    p._ecto_host = host
+                    params.append(p)
+                for b_name, buf in list(sub._buffers.items()):
+                    if buf is not None:
+                        sub._buffers[b_name] = buf.to(device)
+            self.block_params[idx] = params
 
         streamer = self
+        self.loaded = {}  # idx -> CUDA event recorded on the copy stream (None if loaded synchronously)
+        stream_order = sorted(streamed_set)
+        next_of = {idx: stream_order[(pos + 1) % len(stream_order)] for pos, idx in enumerate(stream_order)}
 
-        def prefetch_next(next_idx: int):
-            if next_idx not in streamed_set or next_idx in streamer.prefetched_idx:
+        def load_block(idx: int, async_copy: bool):
+            if idx in streamer.loaded:
                 return
-            streamer.prefetched_idx.add(next_idx)
-            if streamer.is_cuda and streamer.copy_stream is not None:
+            params = streamer.block_params[idx]
+            if async_copy and streamer.is_cuda and streamer.copy_stream is not None:
                 with streamer.torch.cuda.stream(streamer.copy_stream):
-                    block_list[next_idx].to(streamer.device, non_blocking=True)
+                    for p in params:
+                        p.data = p._ecto_host.to(streamer.device, non_blocking=True)
+                    ev = streamer.torch.cuda.Event()
+                    ev.record(streamer.copy_stream)
+                streamer.loaded[idx] = ev
             else:
-                block_list[next_idx].to(streamer.device)
+                for p in params:
+                    p.data = p._ecto_host.to(streamer.device, non_blocking=streamer.is_cuda)
+                streamer.loaded[idx] = None
+
+        def evict_block(idx: int):
+            if streamer.loaded.pop(idx, False) is False:
+                return
+            for p in streamer.block_params[idx]:
+                p.data = p._ecto_host
+
+        self._load_block = load_block
 
         for idx in streamed_set:
             blk = block_list[idx]
             orig_fwd = blk.forward
 
-            def make_streamed_fwd(b_idx: int, mod, orig):
+            def make_streamed_fwd(b_idx: int, orig):
                 def streamed_fwd(*a, **kw):
-                    if b_idx in streamer.prefetched_idx:
-                        streamer.prefetch_hits += 1
-                    if streamer.is_cuda and streamer.copy_stream is not None:
-                        streamer.torch.cuda.current_stream().wait_stream(streamer.copy_stream)
-                    if b_idx not in streamer.prefetched_idx and streamer.is_cuda:
-                        mod.to(streamer.device, non_blocking=False)
-                    elif not streamer.is_cuda:
-                        mod.to(streamer.device)
-                    streamer.active_idx.add(b_idx)
-                    prefetch_next(b_idx + 1)
+                    nxt = next_of[b_idx]
+                    # Blocks skipped by outer wrappers never run their eviction; drop them here so
+                    # at most the current and next block occupy VRAM.
+                    for stale in [i for i in streamer.loaded if i != b_idx and i != nxt]:
+                        evict_block(stale)
+                    params = streamer.block_params[b_idx]
+                    if b_idx in streamer.loaded and streamer.is_cuda and params and not params[0].data.is_cuda:
+                        # Something (e.g. VAE-decode offload) moved the block back to CPU meanwhile.
+                        evict_block(b_idx)
+                    if b_idx in streamer.loaded:
+                        ev = streamer.loaded[b_idx]
+                        if ev is not None:
+                            streamer.prefetch_hits += 1
+                            cur = streamer.torch.cuda.current_stream()
+                            cur.wait_event(ev)
+                            # Memory came from the copy stream's pool; tie its lifetime to compute.
+                            for p in params:
+                                p.data.record_stream(cur)
+                            streamer.loaded[b_idx] = None
+                    else:
+                        load_block(b_idx, async_copy=False)
+                    if nxt != b_idx:
+                        load_block(nxt, async_copy=True)
                     try:
                         return orig(*a, **kw)
                     finally:
-                        streamer.active_idx.discard(b_idx)
-                        streamer.prefetched_idx.discard(b_idx)
-                        mod.to("cpu")
-                        if streamer.is_cuda:
-                            for p in mod.parameters():
-                                if p.device.type == "cpu" and not p.is_pinned():
-                                    p.data = p.data.pin_memory()
+                        evict_block(b_idx)
 
                 return streamed_fwd
 
-            blk.forward = make_streamed_fwd(idx, blk, orig_fwd)
+            blk.forward = make_streamed_fwd(idx, orig_fwd)
+
+        # Kick off the first streamed block when the last pinned block starts, so it is not
+        # loaded synchronously on the critical path.
+        first_streamed = stream_order[0]
+        trigger = block_list[pinned - 1] if pinned > 0 else denoiser
+
+        def prefetch_first(_mod, _inputs):
+            load_block(first_streamed, async_copy=True)
+
+        trigger.register_forward_pre_hook(prefetch_first)
 
     def stats(self):
         return {
@@ -1041,6 +1094,70 @@ def enable_step_cache(pipe, denoiser, method: str, threshold: float, diffusers_m
         return None, None
 
 
+class StepClock:
+    """Sync-free denoising step counter.
+
+    Wraps ``scheduler.step`` (called exactly once per denoising step) so wrappers can detect
+    step boundaries without reading the timestep tensor back to the host (``.item()`` forces a
+    GPU sync on every forward and breaks torch.compile graphs).
+    """
+
+    value = 0
+    installed = False
+
+    @classmethod
+    def install(cls, pipe) -> bool:
+        sched = getattr(pipe, "scheduler", None)
+        step_fn = getattr(sched, "step", None)
+        if step_fn is None:
+            cls.installed = False
+            return False
+        if getattr(step_fn, "_ecto_step_clock", False):
+            cls.installed = True
+            return True
+
+        def clocked_step(*a, **kw):
+            try:
+                return step_fn(*a, **kw)
+            finally:
+                cls.value += 1
+
+        clocked_step._ecto_step_clock = True
+        sched.step = clocked_step
+        cls.installed = True
+        return True
+
+
+def _timestep_key(t):
+    """Step identity for wrapper bookkeeping; uses StepClock when installed (no GPU sync)."""
+    if StepClock.installed:
+        return StepClock.value
+    if t is None:
+        return None
+    try:
+        if hasattr(t, "detach"):
+            flat = t.detach().flatten()
+            return round(float(flat[0].item()), 6) if flat.numel() > 0 else None
+        return round(float(t), 6)
+    except Exception:
+        return str(t)
+
+
+def _fbc_head_hooks(denoiser):
+    """Diffusers' FirstBlockCache copies `threshold` into its leader hook at enable time,
+    so mutating the config afterwards has no effect. Return the live hooks to update instead."""
+    hooks = []
+    for mod in denoiser.modules():
+        registry = getattr(mod, "_diffusers_hook", None)
+        get_hook = getattr(registry, "get_hook", None)
+        if get_hook is None:
+            continue
+        hook = get_hook("fbc_leader_block_hook")
+        if hook is not None and hasattr(hook, "threshold"):
+            hooks.append(hook)
+    return hooks
+
+
 class ScheduleAwareCacheWrapper:
     """Adjusts FirstBlockCache threshold along a cosine progress curve (strict early, relaxed late)."""
 
@@ -1055,16 +1172,17 @@ class ScheduleAwareCacheWrapper:
         self.updates = 0
         self.min_thresh = self.base_threshold
         self.max_thresh = self.base_threshold
+        self.live_hooks = []
 
     def install(self):
+        self.live_hooks = _fbc_head_hooks(self.denoiser)
+        if not self.live_hooks:
+            log("Schedule-aware cache: no live FirstBlockCache hook found; using a fixed threshold.")
         self.denoiser.forward = self
 
     def __call__(self, *args, **kwargs):
         t = kwargs.get("timestep") if "timestep" in kwargs else (args[1] if len(args) > 1 else None)
-        try:
-            key = round(float(t.detach().flatten()[0].item()), 6) if hasattr(t, "detach") else round(float(t), 6)
-        except Exception:
-            key = str(t)
+        key = _timestep_key(t)
         if key != self.last_t_key:
             self.step_idx += 1
             self.last_t_key = key
@@ -1080,7 +1198,10 @@ class ScheduleAwareCacheWrapper:
             cur_thresh = min(0.25, max(0.005, round(self.base_threshold * scale, 5)))
             try:
                 self.cache_cfg.threshold = cur_thresh
-                self.updates += 1
+                for hook in self.live_hooks:
+                    hook.threshold = cur_thresh
+                if self.live_hooks:
+                    self.updates += 1
                 self.min_thresh = min(self.min_thresh, cur_thresh)
                 self.max_thresh = max(self.max_thresh, cur_thresh)
             except Exception:
@@ -1094,6 +1215,14 @@ class ScheduleAwareCacheWrapper:
             "max_threshold": round(self.max_thresh, 5),
             "updates": self.updates,
         }
+
+
+def _tensor_version(t):
+    """In-place version counter; inference-mode tensors have none (accessing it raises)."""
+    try:
+        return t._version
+    except (RuntimeError, AttributeError):
+        return None
 
 
 class StaticCrossAttnKVCache:
@@ -1112,6 +1241,12 @@ class StaticCrossAttnKVCache:
         targets = []
         for mod_name, mod in self.denoiser.named_modules():
             lower_name = mod_name.lower()
+            # Denoisers re-project the (unchanged) prompt embeddings every forward, which hands
+            # to_k/to_v a fresh tensor each step and defeats the identity cache below. Caching the
+            # text projection itself keeps its output tensor stable across steps.
+            if lower_name.endswith(("text_embedder", "caption_projection")) and callable(getattr(mod, "forward", None)):
+                targets.append((None, "forward", mod))
+                continue
             if not ("attn2" in lower_name or "cross" in lower_name):
                 continue
             for proj_attr in ("to_k", "to_v", "add_k_proj", "add_v_proj"):
@@ -1134,7 +1269,7 @@ class StaticCrossAttnKVCache:
                     k = (
                         x.data_ptr(),
                         x.storage_offset(),
-                        getattr(x, "_version", 0),
+                        _tensor_version(x),
                         tuple(x.shape),
                         str(x.device),
                         str(x.dtype),
@@ -1193,22 +1328,35 @@ class StaticRoPECache:
             orig_fwd = rope_mod.forward
             cache_dict = {}
             order = []
+            try:
+                first_param = next(iter(inspect.signature(orig_fwd).parameters), None)
+            except (TypeError, ValueError):
+                first_param = None
 
-            def make_cached_rope(fn, cdict, korder):
+            def is_tensor(v):
+                return hasattr(v, "shape") and hasattr(v, "device") and hasattr(v, "dtype")
+
+            def make_cached_rope(fn, cdict, korder, shape_only_first: bool):
+                # Only `hidden_states` is keyed by shape (RoPE reads just its shape). Any other tensor
+                # argument (e.g. LTX video_coords) carries values, so those calls bypass the cache.
                 def cached_rope(*args, **kwargs):
                     sig_parts = []
-                    for a in args:
-                        if hasattr(a, "shape") and hasattr(a, "device") and hasattr(a, "dtype"):
+                    for pos, a in enumerate(args):
+                        if is_tensor(a):
+                            if not (pos == 0 and shape_only_first):
+                                return fn(*args, **kwargs)
                             sig_parts.append(("T", tuple(a.shape), str(a.device), str(a.dtype)))
-                        elif isinstance(a, (int, float, str, bool, tuple)):
+                        elif a is None or isinstance(a, (int, float, str, bool, tuple)):
                             sig_parts.append(("S", a))
                         else:
                             return fn(*args, **kwargs)
                     for kw_k in sorted(kwargs.keys()):
                         v = kwargs[kw_k]
-                        if hasattr(v, "shape") and hasattr(v, "device") and hasattr(v, "dtype"):
+                        if is_tensor(v):
+                            if kw_k != "hidden_states":
+                                return fn(*args, **kwargs)
                             sig_parts.append((kw_k, "T", tuple(v.shape), str(v.device), str(v.dtype)))
-                        elif isinstance(v, (int, float, str, bool, tuple)):
+                        elif v is None or isinstance(v, (int, float, str, bool, tuple)):
                             sig_parts.append((kw_k, "S", v))
                         else:
                             return fn(*args, **kwargs)
@@ -1226,7 +1374,7 @@ class StaticRoPECache:
 
                 return cached_rope
 
-            rope_mod.forward = make_cached_rope(orig_fwd, cache_dict, order)
+            rope_mod.forward = make_cached_rope(orig_fwd, cache_dict, order, first_param == "hidden_states")
             self.wrapped_modules += 1
         return self.wrapped_modules > 0
 
@@ -1302,6 +1450,20 @@ class MotionGatedFFNController:
         self.tokens_total = 0
         self.tokens_skipped = 0
         self.replica_ctrl = None
+        # Bound reuse error: every block/slot recomputes all tokens at least every `max_stale` steps.
+        self.max_stale = 4
+        self.last_full = {}
+        self._vram_step = None
+        self._vram_ok = True
+
+    def vram_ok(self, x) -> bool:
+        """Free-VRAM check cached per step (cudaMemGetInfo per FFN call is a driver round-trip)."""
+        if not getattr(x, "is_cuda", False):
+            return True
+        if self._vram_step != self.step_idx:
+            self._vram_step = self.step_idx
+            self._vram_ok = (self.torch.cuda.mem_get_info(x.device)[0] / GB) >= 3.0
+        return self._vram_ok
 
     def install(self):
         blocks = getattr(self.denoiser, "blocks", None) or getattr(self.denoiser, "transformer_blocks", None)
@@ -1319,7 +1481,7 @@ class MotionGatedFFNController:
             def make_wrapped(bid: int, orig):
                 def wrapped(x, *args, **kwargs):
                     key = (bid, ctrl.step_slot, x.shape[0]) if hasattr(x, "shape") and len(x.shape) > 0 else (bid, ctrl.step_slot, 0)
-                    has_vram = not x.is_cuda or (ctrl.torch.cuda.mem_get_info(x.device)[0] / GB) >= 3.0
+                    has_vram = ctrl.vram_ok(x)
                     if (
                         args
                         or kwargs
@@ -1332,6 +1494,7 @@ class MotionGatedFFNController:
                         if not args and not kwargs and hasattr(x, "shape") and hasattr(out, "shape") and x.shape == out.shape:
                             if key in ctrl.state or has_vram:
                                 ctrl.state[key] = (x[..., ::8].detach(), out.detach())
+                                ctrl.last_full[key] = ctrl.step_idx
                         return out
 
                     prev = ctrl.state.get(key)
@@ -1343,10 +1506,12 @@ class MotionGatedFFNController:
                         or prev[0].device != x.device
                         or prev[1].device != x.device
                         or prev[1].dtype != x.dtype
+                        or ctrl.step_idx - ctrl.last_full.get(key, ctrl.step_idx) >= ctrl.max_stale
                     ):
                         out = orig(x)
                         if (key in ctrl.state or has_vram) and hasattr(out, "shape") and out.shape == x.shape:
                             ctrl.state[key] = (x_sig.detach(), out.detach())
+                            ctrl.last_full[key] = ctrl.step_idx
                         return out
 
                     prev_sig, prev_out = prev
@@ -1357,6 +1522,7 @@ class MotionGatedFFNController:
                         out = orig(x)
                         if key in ctrl.state or has_vram:
                             ctrl.state[key] = (x_sig.detach(), out.detach())
+                            ctrl.last_full[key] = ctrl.step_idx
                         return out
 
                     delta = (x_sig - prev_sig).abs().mean(dim=-1).float()
@@ -1387,6 +1553,7 @@ class MotionGatedFFNController:
 
     def clear(self):
         self.state.clear()
+        self.last_full.clear()
         if self.replica_ctrl is not None:
             self.replica_ctrl.clear()
 
@@ -1451,15 +1618,7 @@ class AsymmetricCfgWrapper:
         self.denoiser.forward = self
 
     def _t_key(self, t):
-        if t is None:
-            return None
-        try:
-            if hasattr(t, "detach"):
-                flat = t.detach().flatten()
-                return round(float(flat[0].item()), 6) if flat.numel() > 0 else None
-            return round(float(t), 6)
-        except Exception:
-            return str(t)
+        return _timestep_key(t)
 
     def __call__(self, *args, **kwargs):
         hs = kwargs.get("hidden_states") if "hidden_states" in kwargs else (args[0] if args else None)
@@ -1522,15 +1681,7 @@ class LateCfgCacheWrapper:
         return max(2, int(self.total_steps * frac))
 
     def _t_key(self, t):
-        if t is None:
-            return None
-        try:
-            if hasattr(t, "detach"):
-                flat = t.detach().flatten()
-                return round(float(flat[0].item()), 6) if flat.numel() > 0 else None
-            return round(float(t), 6)
-        except Exception:
-            return str(t)
+        return _timestep_key(t)
 
     def __call__(self, *args, **kwargs):
         hs = kwargs.get("hidden_states") if "hidden_states" in kwargs else (args[0] if args else None)
@@ -1604,10 +1755,7 @@ class MotionStepTracker:
 
     def __call__(self, *args, **kwargs):
         t = kwargs.get("timestep") if "timestep" in kwargs else (args[1] if len(args) > 1 else None)
-        try:
-            key = round(float(t.detach().flatten()[0].item()), 6) if hasattr(t, "detach") else round(float(t), 6)
-        except Exception:
-            key = str(t)
+        key = _timestep_key(t)
         if key != self.last_t_key:
             self.motion_ctrl.step_idx += 1
             self.calls = 0
@@ -3059,6 +3207,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         timer.wrap(pipe.vae, "decode", "vae_decode_s")
     if "callback_on_step_end" in params:
         call_kwargs["callback_on_step_end"] = timer.step_callback(state)
+    # Installed after any scheduler swap so step boundaries are tracked without GPU syncs.
+    StepClock.install(pipe)
 
     if mode == "ecto":
         log(
