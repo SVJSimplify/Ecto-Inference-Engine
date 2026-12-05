@@ -3162,10 +3162,13 @@ class MotionGatedFFNController:
                         ctrl.state[key] = (x.detach(), out.detach())
                         return out
 
-                    delta = (x - prev_x).abs().mean(dim=-1)
-                    _, active_idx = ctrl.torch.topk(delta, k_active, dim=1, largest=True, sorted=False)
+                    delta = (x - prev_x).abs().mean(dim=-1).float()
+                    if k_active <= 2048:
+                        _, active_idx = ctrl.torch.topk(delta, k_active, dim=1, largest=True, sorted=False)
+                    else:
+                        active_idx = ctrl.torch.argsort(delta, dim=1, descending=True)[:, :k_active]
                     gather_idx = active_idx.unsqueeze(-1).expand(-1, -1, x.shape[-1])
-                    x_active = ctrl.torch.gather(x, 1, gather_idx)
+                    x_active = ctrl.torch.gather(x.contiguous(), 1, gather_idx)
                     y_active = orig(x_active)
                     out = prev_out.clone()
                     out.scatter_(1, gather_idx, y_active)
@@ -3434,6 +3437,7 @@ class DualDeviceCFG:
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.orig = None
         self.neg = None
+        self.neg_dev2 = None
         self.last_first = None
         self.pending = None
         self.stats = {"parallel_pairs": 0, "batch_splits": 0, "serial_calls": 0}
@@ -3442,14 +3446,20 @@ class DualDeviceCFG:
         self.orig = module.forward
         module.forward = self
 
-    def _run_replica(self, kwargs, context_name, src_ev=None):
+    def _to_dev2(self, kwargs, use_cached_neg: bool = False):
+        def move_val(k, v):
+            if use_cached_neg and k == "encoder_hidden_states" and self.neg_dev2 is not None:
+                return self.neg_dev2
+            return _map_tensors(v, lambda ten: ten.to(self.device2) if ten.device != self.device2 else ten)
+
+        return {k: move_val(k, v) for k, v in kwargs.items()}
+
+    def _run_replica(self, kwargs, context_name):
         torch = self.torch
         device_ctx = torch.cuda.device(self.device2) if self.device2.type == "cuda" else nullcontext()
         stream_ctx = torch.cuda.stream(self.stream2) if self.stream2 is not None else nullcontext()
         with torch.inference_mode(), device_ctx, stream_ctx:
-            if src_ev is not None and self.stream2 is not None:
-                self.stream2.wait_event(src_ev)
-            kw = _map_tensors(kwargs, lambda t: t.to(self.device2, non_blocking=True))
+            kw = _map_tensors(kwargs, lambda t: t.to(self.device2) if t.device != self.device2 else t)
             ctx = self.replica.cache_context(context_name) if self.use_cache_context else nullcontext()
             with ctx:
                 out = self.replica(**kw)
@@ -3486,18 +3496,14 @@ class DualDeviceCFG:
         def part(obj, lo, hi):
             return _map_tensors(obj, lambda t: t[lo:hi] if t.ndim > 0 and t.shape[0] == batch else t)
 
-        hs = kwargs["hidden_states"]
-        src_ev = None
-        if self.stream2 is not None and getattr(hs, "is_cuda", False):
-            src_ev = self.torch.cuda.Event()
-            src_ev.record(self.torch.cuda.current_stream(hs.device))
-        future = self.pool.submit(self._run_replica, part(kwargs, half, batch), "cond_uncond", src_ev)
+        kw2 = self._to_dev2(part(kwargs, half, batch))
+        future = self.pool.submit(self._run_replica, kw2, "cond_uncond")
         out0 = self.orig(**part(kwargs, 0, half))
         out1 = future.result()
         s0, rebuild = _sample_parts(out0)
         s1, _ = _sample_parts(out1)
         self.stats["batch_splits"] += 1
-        return rebuild(self.torch.cat([s0, s1.to(s0.device, non_blocking=True)], dim=0))
+        return rebuild(self.torch.cat([s0, s1.to(s0.device)], dim=0))
 
     def _paired(self, kwargs):
         hs, t, ehs = kwargs["hidden_states"], kwargs.get("timestep"), kwargs.get("encoder_hidden_states")
@@ -3507,23 +3513,21 @@ class DualDeviceCFG:
             self.stats["parallel_pairs"] += 1
             out = pend["future"].result()
             s, rebuild = _sample_parts(out)
-            return rebuild(s.to(hs.device, non_blocking=True))
+            return rebuild(s.to(hs.device))
         if pend is not None:
             pend["future"].result()
             self.pending = None
         if self.last_first is not None and hs is self.last_first[0] and t is self.last_first[1]:
             self.neg, self.last_first = ehs, None
+            self.neg_dev2 = _map_tensors(ehs, lambda ten: ten.to(self.device2) if ten.device != self.device2 else ten)
             self.stats["serial_calls"] += 1
-            out = self._run_replica(kwargs, "uncond")
+            out = self._run_replica(self._to_dev2(kwargs, use_cached_neg=True), "uncond")
             s, rebuild = _sample_parts(out)
-            return rebuild(s.to(hs.device, non_blocking=True))
+            return rebuild(s.to(hs.device))
         self.last_first = (hs, t)
         if self.neg is not None:
-            src_ev = None
-            if self.stream2 is not None and getattr(hs, "is_cuda", False):
-                src_ev = self.torch.cuda.Event()
-                src_ev.record(self.torch.cuda.current_stream(hs.device))
-            future = self.pool.submit(self._run_replica, dict(kwargs, encoder_hidden_states=self.neg), "uncond", src_ev)
+            kw2 = self._to_dev2(kwargs, use_cached_neg=True)
+            future = self.pool.submit(self._run_replica, kw2, "uncond")
             self.pending = {"hs": hs, "t": t, "future": future}
         return self.orig(**kwargs)
 
@@ -3614,19 +3618,13 @@ def install_split_vae_decode(pipe, args, hw, torch_mod):
             return orig_decode(latents, *a, **kw)
 
         top_lat = latents[:, :, :, : mid + overlap, :]
-        bot_lat = latents[:, :, :, mid - overlap :, :]
-        src_ev = None
-        if stream2 is not None and getattr(latents, "is_cuda", False):
-            src_ev = torch_mod.cuda.Event()
-            src_ev.record(torch_mod.cuda.current_stream(latents.device))
+        bot_lat_dev2 = latents[:, :, :, mid - overlap :, :].to(dev2)
 
         def run_bot():
             d_ctx = torch_mod.cuda.device(dev2) if dev2.type == "cuda" else nullcontext()
             s_ctx = torch_mod.cuda.stream(stream2) if stream2 is not None else nullcontext()
             with torch_mod.inference_mode(), d_ctx, s_ctx:
-                if src_ev is not None and stream2 is not None:
-                    stream2.wait_event(src_ev)
-                out_b = vae2.decode(bot_lat.to(dev2, non_blocking=True), *a, **kw)
+                out_b = vae2.decode(bot_lat_dev2, *a, **kw)
                 if stream2 is not None:
                     stream2.synchronize()
                 return out_b
@@ -3637,7 +3635,7 @@ def install_split_vae_decode(pipe, args, hw, torch_mod):
 
         top_px, rebuild = _sample_parts(out_top)
         bot_px, _ = _sample_parts(out_bot)
-        bot_px = bot_px.to(top_px.device, non_blocking=True)
+        bot_px = bot_px.to(top_px.device)
 
         scale_h = top_px.shape[3] // top_lat.shape[3]
         top_cut = mid * scale_h
@@ -3715,26 +3713,20 @@ class SequenceSplitFFNController:
 
                     mid = x.shape[1] // 2
                     x0 = x[:, :mid, :]
-                    x1 = x[:, mid:, :]
-                    src_ev = None
-                    if ctrl.stream2 is not None and getattr(x, "is_cuda", False):
-                        src_ev = ctrl.torch.cuda.Event()
-                        src_ev.record(ctrl.torch.cuda.current_stream(x.device))
+                    x1_dev2 = x[:, mid:, :].to(ctrl.dev2)
 
                     def run_rep():
                         d_ctx = ctrl.torch.cuda.device(ctrl.dev2) if ctrl.dev2.type == "cuda" else nullcontext()
                         s_ctx = ctrl.torch.cuda.stream(ctrl.stream2) if ctrl.stream2 is not None else nullcontext()
                         with ctrl.torch.inference_mode(), d_ctx, s_ctx:
-                            if src_ev is not None and ctrl.stream2 is not None:
-                                ctrl.stream2.wait_event(src_ev)
-                            out1 = replica(x1.to(ctrl.dev2, non_blocking=True))
+                            out1 = replica(x1_dev2)
                             if ctrl.stream2 is not None:
                                 ctrl.stream2.synchronize()
                             return out1
 
                     fut = ctrl.pool.submit(run_rep)
                     y0 = orig(x0)
-                    y1 = fut.result().to(y0.device, non_blocking=True)
+                    y1 = fut.result().to(y0.device)
                     ctrl.split_calls += 1
                     return ctrl.torch.cat([y0, y1], dim=1)
 
