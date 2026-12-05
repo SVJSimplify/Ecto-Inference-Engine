@@ -173,6 +173,9 @@ def _format_gpus(payload: dict) -> str:
     dd = payload.get("dual_device") or {}
     if dd:
         tags.append(f"cfg={dd.get('parallel_pairs', 0) + dd.get('batch_splits', 0)}")
+    mp = payload.get("model_parallel") or {}
+    if mp:
+        tags.append(f"mp={mp.get('stage1_blocks', 0)}blk")
     sp = payload.get("sequence_parallel") or {}
     if sp:
         tags.append(f"seq={sp.get('split_calls', 0)}")

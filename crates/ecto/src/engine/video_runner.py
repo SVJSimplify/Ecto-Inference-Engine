@@ -15,7 +15,7 @@ What Ecto adds on top of a plain Diffusers call:
   - Motion-gated MLP token skipping (--motion-merge) to cut 60%+ FFN flops on static regions
   - Training-free asymmetric shallow negative CFG (--asymmetric-cfg)
   - Closed-loop latent velocity auto-throttle (--auto-throttle)
-  - 2-GPU dual-device CFG + split spatial-tile 3D VAE decode (--mode max, --split-vae)
+  - 2-GPU dual-device CFG, block-sharded pipeline model parallelism, sequence-split FFN & split 3D VAE decode (--mode max, --parallel-mode, --split-vae)
 - Non-blocking stage profiler + NaN/Inf guard + SSIM/PSNR comparison (--compare).
 """
 
@@ -393,11 +393,52 @@ def choose_memory_plan(requested: str, hw, sizes, reserve_gb: float):
     return "group"
 
 
+def _contains_any(mod, targets) -> bool:
+    if mod in targets:
+        return True
+    return any(_contains_any(c, targets) for c in getattr(mod, "_modules", {}).values() if c is not None)
+
+
+def _move_module_preserving_shards(mod, target_device, pinned_blocks=None):
+    if pinned_blocks is None:
+        pinned_blocks = getattr(mod, "_ecto_stage1_blocks", None)
+    if not pinned_blocks:
+        mod.to(target_device)
+        return
+    if mod in pinned_blocks:
+        return
+    if not _contains_any(mod, pinned_blocks):
+        mod.to(target_device)
+        return
+    for child in mod._modules.values():
+        if child is not None:
+            _move_module_preserving_shards(child, target_device, pinned_blocks)
+    target_str = str(target_device)
+    for param in mod._parameters.values():
+        if param is not None and str(param.device) != target_str:
+            param.data = param.data.to(target_device)
+    for b_name, buf in list(mod._buffers.items()):
+        if buf is not None and str(buf.device) != target_str:
+            mod._buffers[b_name] = buf.to(target_device)
+
+
 def _move_attrs(pipe, attrs, target_device):
     for attr in attrs:
         mod = getattr(pipe, attr, None)
         if mod is not None and hasattr(mod, "to"):
-            mod.to(target_device)
+            _move_module_preserving_shards(mod, target_device)
+
+
+def _move_pipeline_preserving_shards(pipe, target_device):
+    moved_any = False
+    comps = getattr(pipe, "components", None)
+    if isinstance(comps, dict):
+        for comp in comps.values():
+            if comp is not None and hasattr(comp, "to"):
+                _move_module_preserving_shards(comp, target_device)
+                moved_any = True
+    if not moved_any:
+        pipe.to(target_device)
 
 
 def _install_resident_hooks(pipe, torch_mod, device: str):
@@ -547,7 +588,7 @@ class AsyncPredictiveStreamer:
 def apply_memory_plan(pipe, plan: str, torch_mod, device: str, reserve_gb: float = 3.0):
     """Returns the plan actually applied (group falls back to sequential if unsupported)."""
     if plan == "none":
-        pipe.to(device)
+        _move_pipeline_preserving_shards(pipe, device)
         return plan
     if plan == "resident":
         _install_resident_hooks(pipe, torch_mod, device)
@@ -1149,6 +1190,13 @@ class DualDeviceCFG:
         return self.orig(**kwargs)
 
 
+def _normalize_device(torch_mod, dev):
+    d = torch_mod.device(dev)
+    if d.type == "cuda" and d.index is None:
+        return torch_mod.device("cuda:0")
+    return d
+
+
 def parse_parallel_devices(args, hw):
     if args.parallel_devices:
         return [d.strip() for d in args.parallel_devices.split(",") if d.strip()]
@@ -1157,11 +1205,203 @@ def parse_parallel_devices(args, hw):
     return []
 
 
+def initialize_cuda_devices(torch_mod, devices):
+    """Explicitly initialize CUDA contexts on every target GPU before weight placement."""
+    if not torch_mod.cuda.is_available():
+        return []
+    candidates = list(devices) if devices else [f"cuda:{i}" for i in range(torch_mod.cuda.device_count())]
+    initialized = []
+    seen = set()
+    for d_str in candidates:
+        dev = _normalize_device(torch_mod, d_str)
+        if dev.type != "cuda":
+            continue
+        idx = dev.index or 0
+        if idx in seen or idx >= torch_mod.cuda.device_count():
+            continue
+        seen.add(idx)
+        with torch_mod.cuda.device(idx):
+            _ = torch_mod.empty((1,), device=dev)
+            torch_mod.cuda.synchronize(idx)
+            free_b, total_b = torch_mod.cuda.mem_get_info(idx)
+            props = torch_mod.cuda.get_device_properties(idx)
+        initialized.append(f"cuda:{idx}={props.name} ({free_b / GB:.2f}/{total_b / GB:.2f} GB free)")
+    if len(initialized) >= 2:
+        log(f"Initialized {len(initialized)} CUDA GPUs: {' | '.join(initialized)}")
+    return initialized
+
+
 def _move_extra_tensors(root_mod, target_dev, torch_mod):
     for mod in root_mod.modules():
         for attr_name, attr_val in list(vars(mod).items()):
             if isinstance(attr_val, torch_mod.Tensor) and attr_val.device != target_dev:
                 setattr(mod, attr_name, attr_val.to(target_dev))
+
+
+def can_fit_sharded_resident(sizes, denoiser, devices, torch_mod, hw, reserve_gb: float) -> bool:
+    if hw.get("device") != "cuda" or len(devices) < 2 or denoiser is None:
+        return False
+    blocks = getattr(denoiser, "blocks", None) or getattr(denoiser, "transformer_blocks", None)
+    if blocks is None or len(blocks) < 3:
+        return False
+    n = len(blocks)
+    split_idx = n // 2
+    end_idx = n - 1
+    stage1_gb = sum(module_gb(blocks[i]) for i in range(split_idx, end_idx))
+    denoiser_gb = sum(sizes.get(k, 0.0) for k in DENOISER_ATTRS)
+    stage0_gb = max(0.0, denoiser_gb - stage1_gb)
+    vae_gb = sizes.get("vae", 0.0)
+    dev0 = _normalize_device(torch_mod, devices[0])
+    dev1 = _normalize_device(torch_mod, devices[1])
+    if dev0.type != "cuda" or dev1.type != "cuda":
+        return False
+    free0 = torch_mod.cuda.mem_get_info(dev0.index or 0)[0] / GB
+    free1 = torch_mod.cuda.mem_get_info(dev1.index or 0)[0] / GB
+    return (stage0_gb + vae_gb + reserve_gb < free0) and (stage1_gb + 1.0 < free1)
+
+
+class PipelineModelParallel:
+    """Layer-sharded 2-GPU model parallelism across transformer blocks.
+
+    Pins Stage 0 (stem, blocks[0..split_idx-1], blocks[-1], norm_out, proj_out) on GPU 0 and
+    Stage 1 (blocks[split_idx..n-2]) on GPU 1. Keeping blocks[0] and blocks[-1] on GPU 0 preserves
+    exact compatibility with FirstBlockCache, TaylorSeer, PAB, and AsymmetricCfgWrapper.
+    """
+
+    def __init__(self, torch_mod, denoiser, device0_str: str, device1_str: str):
+        self.torch = torch_mod
+        self.denoiser = denoiser
+        self.dev0 = _normalize_device(torch_mod, device0_str)
+        self.dev1 = _normalize_device(torch_mod, device1_str)
+        self.blocks = getattr(denoiser, "blocks", None) or getattr(denoiser, "transformer_blocks", None)
+        self.split_idx = 0
+        self.end_idx = 0
+        self.sharded = False
+        self.wrapped = False
+        self._arg_cache = {}
+        self.stage1_calls = 0
+        self.forward_hops = 0
+
+    def shard_stage1(self) -> bool:
+        if self.sharded:
+            return True
+        if self.blocks is None or len(self.blocks) < 3:
+            return False
+        n = len(self.blocks)
+        self.split_idx = n // 2
+        self.end_idx = n - 1
+        if self.end_idx <= self.split_idx:
+            return False
+
+        stage1_mods = [self.blocks[i] for i in range(self.split_idx, self.end_idx)]
+        if self.dev1.type == "cuda":
+            need_gb = sum(module_gb(m) for m in stage1_mods) + 1.0
+            free_b, _ = self.torch.cuda.mem_get_info(self.dev1.index or 0)
+            if free_b / GB < need_gb:
+                log(f"Pipeline model parallel skipped: {self.dev1} has {free_b / GB:.1f} GB free, needs ~{need_gb:.1f} GB.")
+                return False
+
+        for blk in stage1_mods:
+            blk.to(self.dev1)
+            _move_extra_tensors(blk, self.dev1, self.torch)
+        self.denoiser._ecto_stage1_blocks = set(stage1_mods)
+        if self.dev0.type == "cuda":
+            self.torch.cuda.empty_cache()
+        self.sharded = True
+        return True
+
+    def _to_dev1(self, obj):
+        def move(ten):
+            if ten.device == self.dev1:
+                return ten
+            key = id(ten)
+            cached = self._arg_cache.get(key)
+            if cached is not None and cached[0] is ten:
+                return cached[1]
+            moved = _safe_move_tensor(ten, self.dev1, self.torch)
+            self._arg_cache[key] = (ten, moved)
+            return moved
+
+        return _map_tensors(obj, move)
+
+    def _to_dev0(self, obj):
+        return _map_tensors(obj, lambda ten: _safe_move_tensor(ten, self.dev0, self.torch))
+
+    def install_wrappers(self) -> bool:
+        if self.wrapped:
+            return True
+        if not self.shard_stage1():
+            return False
+
+        ctrl = self
+
+        # Clear per-pass cached conditioning on block 0 before any skip hooks execute.
+        blk0 = self.blocks[0]
+        orig_blk0 = blk0.forward
+
+        def stage0_entry(*args, **kwargs):
+            ctrl._arg_cache.clear()
+            return orig_blk0(*args, **kwargs)
+
+        blk0.forward = stage0_entry
+
+        # Wrap Stage 1 blocks (blocks[split_idx .. end_idx-1]) on dev1.
+        for idx in range(self.split_idx, self.end_idx):
+            blk = self.blocks[idx]
+            orig_fwd = blk.forward
+            is_first = idx == self.split_idx
+            is_last = idx == (self.end_idx - 1)
+
+            def make_stage1_fwd(orig_fn, first_flag: bool, last_flag: bool):
+                def stage1_fwd(*args, **kwargs):
+                    if first_flag:
+                        ctrl._arg_cache.clear()
+                        ctrl.forward_hops += 1
+                    ctrl.stage1_calls += 1
+                    a1 = ctrl._to_dev1(args)
+                    kw1 = ctrl._to_dev1(kwargs)
+                    d_ctx = ctrl.torch.cuda.device(ctrl.dev1) if ctrl.dev1.type == "cuda" else nullcontext()
+                    try:
+                        with d_ctx:
+                            out = orig_fn(*a1, **kw1)
+                        if last_flag:
+                            out = ctrl._to_dev0(out)
+                            ctrl.forward_hops += 1
+                        return out
+                    finally:
+                        if last_flag:
+                            ctrl._arg_cache.clear()
+
+                return stage1_fwd
+
+            blk.forward = make_stage1_fwd(orig_fwd, is_first, is_last)
+
+        # Boundary guard on the final dev0 block (never skipped by AsymmetricCfg) ensures
+        # hidden_states returns to dev0 even if an earlier Stage 1 block was skipped by inner hooks.
+        blk_end = self.blocks[self.end_idx]
+        orig_end = blk_end.forward
+
+        def stage0_tail(*args, **kwargs):
+            ctrl._arg_cache.clear()
+            a0 = ctrl._to_dev0(args)
+            kw0 = ctrl._to_dev0(kwargs)
+            return orig_end(*a0, **kw0)
+
+        blk_end.forward = stage0_tail
+        self.wrapped = True
+        return True
+
+    def stats(self):
+        total = len(self.blocks) if self.blocks is not None else 0
+        s1 = max(0, self.end_idx - self.split_idx)
+        return {
+            "device0": str(self.dev0),
+            "device1": str(self.dev1),
+            "stage0_blocks": max(0, total - s1),
+            "stage1_blocks": s1,
+            "stage1_calls": self.stage1_calls,
+            "forward_hops": self.forward_hops,
+        }
 
 
 def prepare_dual_device(pipe, plan: str, args, hw, torch_mod):
@@ -1759,12 +1999,43 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     sizes = component_sizes(pipe)
     frames, height, width, shape_note = resolve_shape(args, spec)
     max_mode = mode == "ecto" and args.mode == "max"
+    devices = parse_parallel_devices(args, hw) if mode == "ecto" else []
+    parallel_mode = getattr(args, "parallel_mode", "auto") if mode == "ecto" else "auto"
+    if mode == "ecto" and device == "cuda" and (max_mode or len(devices) >= 2):
+        initialize_cuda_devices(torch_mod, devices or ["cuda:0"])
+
+    sharded_resident = False
     if mode == "baseline":
         plan = choose_memory_plan("auto", hw, sizes, args.reserve_gb)
         reserve = args.reserve_gb
     else:
         reserve = min(args.reserve_gb, 2.0) if max_mode else args.reserve_gb
         plan = choose_memory_plan(args.offload, hw, sizes, reserve)
+        if (
+            max_mode
+            and len(devices) >= 2
+            and denoiser is not None
+            and args.offload == "auto"
+            and parallel_mode in ("auto", "model", "pipeline", "hybrid")
+            and plan in ("prefetch", "model", "group")
+            and can_fit_sharded_resident(sizes, denoiser, devices, torch_mod, hw, reserve)
+        ):
+            plan = "resident"
+            sharded_resident = True
+
+    model_parallel = None
+    if (
+        mode == "ecto"
+        and max_mode
+        and len(devices) >= 2
+        and denoiser is not None
+        and plan in ("none", "resident")
+        and (sharded_resident or parallel_mode in ("model", "pipeline"))
+    ):
+        cand_mp = PipelineModelParallel(torch_mod, denoiser, devices[0], devices[1])
+        if cand_mp.shard_stage1():
+            model_parallel = cand_mp
+
     plan = apply_memory_plan(pipe, plan, torch_mod, device, reserve_gb=reserve)
 
     cache_label = None
@@ -1802,21 +2073,38 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
 
         # Clone clean transformer replica for 2-GPU CFG BEFORE attaching step-cache hooks so each GPU gets independent cache state.
         tr_denoiser = getattr(pipe, "transformer", None)
-        devices = parse_parallel_devices(args, hw)
-        parallel_mode = getattr(args, "parallel_mode", "auto")
-        dual = prepare_dual_device(pipe, plan, args, hw, torch_mod) if (max_mode and parallel_mode in ("auto", "cfg", "hybrid")) else None
-        cache_label = enable_step_cache(pipe, tr_denoiser, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
+        if model_parallel is None and max_mode and parallel_mode in ("auto", "cfg", "hybrid"):
+            dual = prepare_dual_device(pipe, plan, args, hw, torch_mod)
         if (
-            max_mode
+            model_parallel is None
+            and max_mode
             and len(devices) >= 2
             and denoiser is not None
             and plan in ("none", "resident")
-            and (parallel_mode == "sequence" or (parallel_mode in ("auto", "hybrid") and dual is None))
+            and dual is None
+            and parallel_mode in ("auto", "sequence", "hybrid")
         ):
             seq_split_ctrl = SequenceSplitFFNController(torch_mod, denoiser, devices[1])
             if not seq_split_ctrl.install():
                 seq_split_ctrl.pool.shutdown(wait=True)
                 seq_split_ctrl = None
+        if (
+            model_parallel is None
+            and max_mode
+            and len(devices) >= 2
+            and denoiser is not None
+            and plan in ("none", "resident")
+            and dual is None
+            and seq_split_ctrl is None
+        ):
+            cand_mp = PipelineModelParallel(torch_mod, denoiser, devices[0], devices[1])
+            if cand_mp.shard_stage1():
+                model_parallel = cand_mp
+        if model_parallel is not None:
+            if not model_parallel.install_wrappers():
+                model_parallel = None
+
+        cache_label = enable_step_cache(pipe, tr_denoiser, args.cache, args.cache_threshold, diffusers_mod, torch_mod)
 
         # Install motion-gated FFN skipping before compiling/wrapping outer forward loops.
         if denoiser is not None and args.motion_merge != "off":
@@ -1828,7 +2116,11 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         # so Python step-cache wrappers stay outside CUDA Graph / Dynamo graphs (no graph breaks).
         compile_target = args.compile
         if compile_target == "auto":
-            compile_target = "reduce-overhead" if (device == "cuda" and hw["cc"][0] >= 8 and plan in ("none", "resident") and motion_ctrl is None and seq_split_ctrl is None) else "off"
+            compile_target = (
+                "reduce-overhead"
+                if (device == "cuda" and hw["cc"][0] >= 8 and plan in ("none", "resident") and motion_ctrl is None and seq_split_ctrl is None and model_parallel is None)
+                else "off"
+            )
         if denoiser is not None and compile_target != "off":
             try:
                 denoiser.forward = torch_mod.compile(denoiser.forward, mode=compile_target)
@@ -1935,6 +2227,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if max_mode:
             log(
                 f"Max mode: guidance on {'2 devices (' + str(dual.device2) + ' replica)' if dual else '1 device'}"
+                f"{' | model_parallel=' + str(model_parallel.dev1) + f' ({model_parallel.end_idx - model_parallel.split_idx}/{len(model_parallel.blocks)} blocks)' if model_parallel else ''}"
                 f"{' | seq_parallel=' + str(seq_split_ctrl.dev2) if seq_split_ctrl else ''}"
                 f"{' | split_vae=' + split_vae_handle['stats']['device2'] if split_vae_handle else ''}, "
                 f"{torch_mod.get_num_threads()} CPU threads, VRAM reserve {min(args.reserve_gb, 2.0)} GB"
@@ -1994,6 +2287,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
 
     pipe_name = type(pipe).__name__
     dual_stats = dict(dual.stats) if dual is not None else None
+    model_parallel_stats = model_parallel.stats() if model_parallel is not None else None
     seq_split_stats = seq_split_ctrl.stats() if seq_split_ctrl is not None else None
     prefetch_obj = getattr(pipe, "_ecto_prefetcher", None)
     prefetch_stats = prefetch_obj.stats() if prefetch_obj is not None else None
@@ -2033,6 +2327,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "motion_merge": motion_stats,
         "auto_throttle": throttle.summary() if args.auto_throttle else None,
         "adaptive_precision": adaptive_prec,
+        "model_parallel": model_parallel_stats,
         "sequence_parallel": seq_split_stats,
         "split_vae": split_vae_stats,
         "quantize": quant_label,
@@ -2053,7 +2348,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "step_ms": step_ms,
         "peak_vram_mb": peak_vram_mb,
         "peak_vram_per_gpu_mb": peak_vram_per_gpu_mb,
-        "active_gpus": 2 if (dual_stats is not None or seq_split_stats is not None or split_vae_stats is not None) else (1 if device == "cuda" else 0),
+        "active_gpus": 2 if (dual_stats is not None or model_parallel_stats is not None or seq_split_stats is not None or split_vae_stats is not None) else (1 if device == "cuda" else 0),
         "run_mode": args.mode if mode == "ecto" else "baseline",
         "dual_device": dual_stats,
         "motion_score": compute_motion_score(frames_u8, np_mod),
@@ -2098,8 +2393,8 @@ def build_parser():
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
     p.add_argument("--split-vae", choices=["auto", "on", "off"], default="auto",
                    help="Split 3D VAE decoding spatially across 2 GPUs in max mode")
-    p.add_argument("--parallel-mode", choices=["auto", "cfg", "sequence", "hybrid"], default="auto",
-                   help="2-GPU parallelism in max mode: cfg, sequence-split FFN, or hybrid")
+    p.add_argument("--parallel-mode", choices=["auto", "cfg", "sequence", "model", "pipeline", "hybrid"], default="auto",
+                   help="2-GPU parallelism in max mode: cfg, sequence-split FFN, block-sharded model/pipeline, or hybrid")
     p.add_argument("--prompt-cache", choices=["auto", "on", "off"], default="auto",
                    help="Cache encoded text embeddings on disk for fast repeat runs")
     p.add_argument("--lora", default="", help="Optional distilled/few-step LoRA repo or .safetensors path")
@@ -2150,6 +2445,9 @@ def main():
     if ecto_res.get("dual_device"):
         dd = ecto_res["dual_device"]
         gpu2_tags.append(f"dual_cfg={dd.get('parallel_pairs', 0) + dd.get('batch_splits', 0)} pairs")
+    if ecto_res.get("model_parallel"):
+        mp = ecto_res["model_parallel"]
+        gpu2_tags.append(f"model_parallel={mp.get('stage1_blocks', 0)}blk/{mp.get('forward_hops', 0)}hops")
     if ecto_res.get("sequence_parallel"):
         gpu2_tags.append(f"seq_split={ecto_res['sequence_parallel'].get('split_calls', 0)}")
     if ecto_res.get("split_vae"):

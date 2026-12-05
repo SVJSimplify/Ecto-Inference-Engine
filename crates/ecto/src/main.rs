@@ -107,7 +107,7 @@ enum Commands {
         /// Split 3D VAE decoding spatially across 2 GPUs in max mode: auto | on | off
         #[arg(long, default_value = "auto")]
         split_vae: String,
-        /// 2-GPU parallelism in max mode: auto | cfg | sequence | hybrid
+        /// 2-GPU parallelism in max mode: auto | cfg | sequence | model | pipeline | hybrid
         #[arg(long, default_value = "auto")]
         parallel_mode: String,
         /// Disk prompt-embedding cache: auto | on | off

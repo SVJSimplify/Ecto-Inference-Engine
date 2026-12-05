@@ -196,6 +196,14 @@ def main():
         checks["sequence-parallel split FFN across 2 devices"] = (seq_res["ecto"].get("sequence_parallel") or {}).get("split_calls", 0) > 0
         checks["sequence-parallel identical to single device"] = seq_res.get("psnr_db") == 50.0
 
+        mp_res = run(
+            wan, tmp / "wan_mp.mp4", "--frames", "9", "--width", "32", "--height", "32",
+            "--cache", "off", "--mode", "max", "--parallel-mode", "model", "--parallel-devices", "cpu,cpu", "--compare",
+        )
+        mp_stats = mp_res["ecto"].get("model_parallel") or {}
+        checks["model-parallel sharded transformer blocks"] = mp_stats.get("stage1_blocks", 0) > 0 and mp_stats.get("forward_hops", 0) > 0
+        checks["model-parallel identical to single device"] = mp_res.get("psnr_db") == 50.0
+
         import os
         cache_dir = tmp / "prompt_cache_store"
         os.environ["ECTO_PROMPT_CACHE_DIR"] = str(cache_dir)
