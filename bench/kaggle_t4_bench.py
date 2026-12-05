@@ -23,6 +23,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HOME_ECTO = Path.home() / ".ecto"
 RUNNER_CANDIDATES = (
+    HOME_ECTO / "runtime" / "patch_video_runner.py",
+    ROOT / "runtime" / "patch_video_runner.py",
     ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
     ROOT / "src" / "engine" / "video_runner.py",
     ROOT / "src" / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
@@ -121,9 +123,15 @@ def main():
         if ref_frames is not None and r is not ref:
             ssim, psnr = compute_video_metrics(ref_frames, read_frames(r["saved_path"]), np)
         speed = round(ref["gen_s"] / r["gen_s"], 2) if ref else "-"
+        per_gpu = r.get("peak_vram_per_gpu_mb") or []
+        vram_cell = (
+            " / ".join(f"G{i}:{mb:.0f}" for i, mb in enumerate(per_gpu))
+            if len(per_gpu) >= 2 and per_gpu[1] > 0
+            else f"{r['peak_vram_mb']:.0f}"
+        )
         rows.append(
             f"| {r['label']} | {r['gen_s']} | {r['denoise_s']} | {r['vae_decode_s']} | {speed}x | "
-            f"{r['peak_vram_mb']:.0f} | {ssim} / {psnr} |"
+            f"{vram_cell} | {ssim} / {psnr} |"
         )
 
     first = next((r for r in results if "error" not in r), {})

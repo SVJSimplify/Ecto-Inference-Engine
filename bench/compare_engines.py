@@ -28,6 +28,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HOME_ECTO = Path.home() / ".ecto"
 RUNNER_CANDIDATES = (
+    HOME_ECTO / "runtime" / "patch_video_runner.py",
+    ROOT / "runtime" / "patch_video_runner.py",
     ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
     ROOT / "src" / "engine" / "video_runner.py",
     ROOT / "src" / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
@@ -159,6 +161,29 @@ def run_external_variant(spec: str, args, out_dir: Path, run_idx: int):
     }
 
 
+def _format_vram(payload: dict) -> str:
+    per_gpu = payload.get("peak_vram_per_gpu_mb") or []
+    if len(per_gpu) >= 2 and per_gpu[1] > 0:
+        return " / ".join(f"G{i}:{mb:.0f}MB" for i, mb in enumerate(per_gpu))
+    return f"{payload['peak_vram_mb']:.0f} MB"
+
+
+def _format_gpus(payload: dict) -> str:
+    tags = []
+    dd = payload.get("dual_device") or {}
+    if dd:
+        tags.append(f"cfg={dd.get('parallel_pairs', 0) + dd.get('batch_splits', 0)}")
+    sp = payload.get("sequence_parallel") or {}
+    if sp:
+        tags.append(f"seq={sp.get('split_calls', 0)}")
+    sv = payload.get("split_vae") or {}
+    if sv:
+        tags.append(f"vae={sv.get('split_decodes', 0)}")
+    if tags:
+        return f"2 GPUs ({', '.join(tags)})"
+    return "1 GPU" if payload.get("active_gpus", 1) == 1 else f"{payload.get('active_gpus', 1)} GPUs"
+
+
 def main():
     p = argparse.ArgumentParser(description="Ecto vs External Engines Leaderboard")
     p.add_argument("--model", default="Wan-AI/Wan2.1-T2V-1.3B-Diffusers")
@@ -169,6 +194,7 @@ def main():
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--runs", type=int, default=2, help="Run twice by default to separate cold (run 1) vs warm (best/last)")
+    p.add_argument("--max-only", action="store_true", help="Run only Ecto Max (2-GPU) and any --external contenders")
     p.add_argument("--out", default="ecto_compare")
     p.add_argument("--external", action="append", default=[], help='External contender: "Name=cmd --model {model} ... --output {output}"')
     args = p.parse_args()
@@ -180,22 +206,26 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     contenders = [
-        ("Vanilla Diffusers (uncached model offload)", ["--cache", "off", "--offload", "model", "--attn", "sdpa", "--prompt-cache", "off"]),
-        ("Diffusers + SDPA Resident", ["--cache", "off", "--offload", "resident", "--attn", "sdpa", "--prompt-cache", "off"]),
-        ("Ecto Balanced (Wave 1+2+3)", ["--cache", "fbc", "--cache-threshold", "0.05", "--attn", "auto", "--asymmetric-cfg", "auto", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--prompt-cache", "on"]),
-        ("Ecto Max (2-GPU + Split VAE + Hybrid)", ["--mode", "max", "--parallel-mode", "hybrid", "--split-vae", "on", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--prompt-cache", "on"]),
+        ("Vanilla Diffusers (uncached model offload)", ["--cache", "off", "--offload", "model", "--attn", "sdpa", "--prompt-cache", "off"], "1 GPU (cuda:0 baseline)"),
+        ("Diffusers + SDPA Resident", ["--cache", "off", "--offload", "resident", "--attn", "sdpa", "--prompt-cache", "off"], "1 GPU (cuda:0 baseline)"),
+        ("Ecto Balanced (Wave 1+2+3)", ["--cache", "fbc", "--cache-threshold", "0.05", "--attn", "auto", "--asymmetric-cfg", "auto", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--prompt-cache", "on"], "1 GPU (cuda:0 balanced)"),
+        ("Ecto Max (2-GPU + Split VAE + Hybrid)", ["--mode", "max", "--parallel-mode", "hybrid", "--split-vae", "on", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--prompt-cache", "on"], "2 GPUs (cuda:0 + cuda:1)"),
     ]
+    if args.max_only:
+        contenders = [c for c in contenders if "--mode" in c[1]]
 
     summary_rows = []
     json_records = []
     ref_frames = None
     ref_warm_s = None
+    total_contenders = len(contenders) + len(args.external)
 
-    for label, flags in contenders:
+    for idx, (label, flags, gpu_note) in enumerate(contenders, start=1):
+        print(f"\n=== [{idx}/{total_contenders}] {label} [{gpu_note}] ===", flush=True)
         runs = [run_ecto_variant(label, flags, args, out_dir, i + 1) for i in range(max(1, args.runs))]
         valid = [r for r in runs if "error" not in r]
         if not valid:
-            summary_rows.append(f"| {label} | failed ({runs[0].get('error')}) | | | | | |")
+            summary_rows.append(f"| {label} | failed ({runs[0].get('error')}) | | | | | | |")
             json_records.append({"label": label, "runs": runs})
             continue
         cold = valid[0]
@@ -209,16 +239,18 @@ def main():
         speedup = round(ref_warm_s / max(0.01, warm["gen_s"]), 2) if ref_warm_s else "-"
         summary_rows.append(
             f"| {label} | {cold['gen_s']}s | {warm['gen_s']}s | {warm['text_encode_s']}s / {warm['denoise_s']}s / {warm['vae_decode_s']}s | "
-            f"{speedup}x | {warm['peak_vram_mb']:.0f} MB | {ssim} / {psnr} |"
+            f"{speedup}x | {_format_vram(warm)} | {_format_gpus(warm)} | {ssim} / {psnr} |"
         )
         json_records.append({"label": label, "cold": cold, "warm": warm, "speedup_x": speedup, "ssim": ssim, "psnr": psnr})
 
-    for spec in args.external:
+    for ext_i, spec in enumerate(args.external, start=len(contenders) + 1):
+        ext_label = spec.split("=", 1)[0].strip() if "=" in spec else spec
+        print(f"\n=== [{ext_i}/{total_contenders}] {ext_label} [external] ===", flush=True)
         runs = [run_external_variant(spec, args, out_dir, i + 1) for i in range(max(1, args.runs))]
         valid = [r for r in runs if "error" not in r]
         if not valid:
             label = spec.split("=", 1)[0].strip()
-            summary_rows.append(f"| {label} (external) | failed ({runs[0].get('error')}) | | | | | |")
+            summary_rows.append(f"| {label} (external) | failed ({runs[0].get('error')}) | | | | | | |")
             json_records.append({"label": label, "external": True, "runs": runs})
             continue
         cold = valid[0]
@@ -226,15 +258,15 @@ def main():
         ssim, psnr = compute_video_metrics(ref_frames, read_frames(warm["saved_path"]), np) if ref_frames is not None else ("-", "-")
         speedup = round(ref_warm_s / max(0.01, warm["gen_s"]), 2) if ref_warm_s else "-"
         summary_rows.append(
-            f"| {warm['label']} (external) | {cold['gen_s']}s | {warm['gen_s']}s | - | {speedup}x | {warm['peak_vram_mb']:.0f} MB | {ssim} / {psnr} |"
+            f"| {warm['label']} (external) | {cold['gen_s']}s | {warm['gen_s']}s | - | {speedup}x | {warm['peak_vram_mb']:.0f} MB | external | {ssim} / {psnr} |"
         )
         json_records.append({"label": warm["label"], "external": True, "cold": cold, "warm": warm, "speedup_x": speedup, "ssim": ssim, "psnr": psnr})
 
     header = (
         f"# Ecto Multi-Engine Comparison\n\n"
         f"Model {args.model} · {args.frames} frames @ {args.width}x{args.height} · {args.steps} steps · seed {args.seed}\n\n"
-        "| Engine / Preset | Cold (s) | Warm (s) | Stages (Enc / Denoise / VAE) | Speed vs Vanilla | Peak VRAM | SSIM % / PSNR dB |\n"
-        "|---|---|---|---|---|---|---|"
+        "| Engine / Preset | Cold (s) | Warm (s) | Stages (Enc / Denoise / VAE) | Speed vs Vanilla | Peak VRAM | GPUs | SSIM % / PSNR dB |\n"
+        "|---|---|---|---|---|---|---|---|"
     )
     report = header + "\n" + "\n".join(summary_rows) + "\n"
     (out_dir / "compare_results.md").write_text(report)

@@ -128,7 +128,158 @@ fn ensure_runner_script() -> Result<PathBuf, String> {
     Ok(script_path)
 }
 
-pub fn run_full_rust_self_update() -> Result<(), String> {
+fn sync_git_repo(repo_url: &str, repo_dir: &Path) -> Result<(), String> {
+    println!("[ecto] Syncing {} into {}...", repo_url, repo_dir.display());
+    if repo_dir.join(".git").is_dir() {
+        let fetch_ok = Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["fetch", "--depth", "1", "origin"])
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let reset_ok = fetch_ok
+            && Command::new("git")
+                .arg("-C")
+                .arg(repo_dir)
+                .args(["reset", "--hard", "FETCH_HEAD"])
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if reset_ok {
+            return Ok(());
+        }
+    }
+    let _ = fs::remove_dir_all(repo_dir);
+    let clone_status = Command::new("git")
+        .args(["clone", "--depth", "1", repo_url])
+        .arg(repo_dir)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("Failed to invoke git clone: {}", e))?;
+    if !clone_status.success() {
+        return Err(format!("git clone exited with status {:?}", clone_status.code()));
+    }
+    Ok(())
+}
+
+fn git_head_rev(repo_dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let rev = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if rev.is_empty() { None } else { Some(rev) }
+}
+
+fn rust_files_changed(repo_dir: &Path, prev_rev: &str) -> bool {
+    let out = match Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["diff", "--name-only", prev_rev, "HEAD"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return true,
+    };
+    let diff = String::from_utf8_lossy(&out.stdout);
+    diff.lines().any(|line| {
+        let f = line.trim();
+        f.ends_with(".rs") || f.ends_with(".wgsl") || f == "Cargo.toml" || f == "Cargo.lock"
+    })
+}
+
+fn sync_python_and_bench(home: &Path, repo_dir: &Path, write_patch_override: bool) -> Result<(), String> {
+    let bench_dst = home.join("bench");
+    let engine_dst = home.join("src").join("engine");
+    let runtime_dst = home.join("runtime");
+    let _ = fs::create_dir_all(&bench_dst);
+    let _ = fs::create_dir_all(&engine_dst);
+    let _ = fs::create_dir_all(&runtime_dst);
+
+    for script in ["kaggle_t4_bench.py", "compare_engines.py"] {
+        let src = repo_dir.join("bench").join(script);
+        if src.is_file() {
+            let _ = fs::copy(&src, bench_dst.join(script));
+        }
+    }
+    let runner_workspace = repo_dir
+        .join("crates")
+        .join("ecto")
+        .join("src")
+        .join("engine")
+        .join("video_runner.py");
+    let runner_standalone = repo_dir.join("src").join("engine").join("video_runner.py");
+    let runner_src = if runner_workspace.is_file() {
+        runner_workspace
+    } else {
+        runner_standalone
+    };
+    if runner_src.is_file() {
+        fs::copy(&runner_src, engine_dst.join("video_runner.py"))
+            .map_err(|e| format!("Failed copying video_runner.py: {}", e))?;
+        if write_patch_override {
+            fs::copy(&runner_src, patched_runner_script_path())
+                .map_err(|e| format!("Failed writing patch_video_runner.py: {}", e))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn run_fast_patch_update(from: Option<&str>) -> Result<(), String> {
+    let home = ecto_home_dir();
+    let runtime_dst = home.join("runtime");
+    let engine_dst = home.join("src").join("engine");
+    let _ = fs::create_dir_all(&runtime_dst);
+    let _ = fs::create_dir_all(&engine_dst);
+
+    if let Some(src) = from {
+        let dst = patched_runner_script_path();
+        if src.starts_with("http://") || src.starts_with("https://") {
+            let status = Command::new("curl")
+                .args(["-fsSL", src, "-o"])
+                .arg(&dst)
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(|e| format!("Failed to invoke curl: {}", e))?;
+            if !status.success() {
+                return Err(format!("curl exited with status {:?}", status.code()));
+            }
+        } else {
+            let p = Path::new(src);
+            if !p.is_file() {
+                return Err(format!("Patch file not found: {}", src));
+            }
+            fs::copy(p, &dst).map_err(|e| format!("Failed copying patch file: {}", e))?;
+        }
+        let _ = fs::copy(&dst, engine_dst.join("video_runner.py"));
+        println!("[ecto patch] Updated {} from {} in <1s (no Cargo rebuild).", dst.display(), src);
+        return Ok(());
+    }
+
+    let repo_url = std::env::var("ECTO_REPO_URL")
+        .unwrap_or_else(|_| "https://github.com/SVJSimplify/Ecto-Inference-Engine".to_string());
+    let repo_dir = std::env::var_os("ECTO_SRC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("repo"));
+    sync_git_repo(&repo_url, &repo_dir)?;
+    sync_python_and_bench(&home, &repo_dir, true)?;
+    println!("[ecto patch] Python runner & benchmarks updated in <1s (no Cargo rebuild).");
+    Ok(())
+}
+
+pub fn run_full_rust_self_update(force_full: bool, patch_only: bool) -> Result<(), String> {
     let repo_url = std::env::var("ECTO_REPO_URL")
         .unwrap_or_else(|_| "https://github.com/SVJSimplify/Ecto-Inference-Engine".to_string());
     let home = ecto_home_dir();
@@ -138,31 +289,24 @@ pub fn run_full_rust_self_update() -> Result<(), String> {
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("target"));
+    let rev_marker = home.join("last_rust_rev");
 
-    println!("[ecto update] Syncing {} into {}...", repo_url, repo_dir.display());
-    if repo_dir.join(".git").is_dir() {
-        let pull_status = Command::new("git")
-            .arg("-C")
-            .arg(&repo_dir)
-            .args(["pull", "--ff-only"])
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|e| format!("Failed to invoke git pull: {}", e))?;
-        if !pull_status.success() {
-            return Err(format!("git pull exited with status {:?}", pull_status.code()));
-        }
-    } else {
-        let _ = fs::remove_dir_all(&repo_dir);
-        let clone_status = Command::new("git")
-            .args(["clone", "--depth", "1", &repo_url])
-            .arg(&repo_dir)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|e| format!("Failed to invoke git clone: {}", e))?;
-        if !clone_status.success() {
-            return Err(format!("git clone exited with status {:?}", clone_status.code()));
+    sync_git_repo(&repo_url, &repo_dir)?;
+
+    if patch_only {
+        sync_python_and_bench(&home, &repo_dir, true)?;
+        println!("[ecto update] Fast-patched Python runner & benchmarks (no Cargo rebuild).");
+        return Ok(());
+    }
+
+    if !force_full {
+        if let Ok(prev_rev) = fs::read_to_string(&rev_marker) {
+            let prev = prev_rev.trim();
+            if !prev.is_empty() && !rust_files_changed(&repo_dir, prev) {
+                sync_python_and_bench(&home, &repo_dir, true)?;
+                println!("[ecto update] Only Python/benchmark files changed; hot-patched in <1s without Cargo rebuild (pass --full to force rebuild).");
+                return Ok(());
+            }
         }
     }
 
@@ -180,23 +324,26 @@ pub fn run_full_rust_self_update() -> Result<(), String> {
         return Err(format!("cargo install exited with status {:?}", status.code()));
     }
 
-    let bench_dst = home.join("bench");
-    let engine_dst = home.join("src").join("engine");
-    let _ = fs::create_dir_all(&bench_dst);
-    let _ = fs::create_dir_all(&engine_dst);
-    for script in ["kaggle_t4_bench.py", "compare_engines.py"] {
-        let src = repo_dir.join("bench").join(script);
-        if src.is_file() {
-            let _ = fs::copy(&src, bench_dst.join(script));
+    if let Some(home_env) = std::env::var_os("HOME").map(PathBuf::from) {
+        let cargo_bin = home_env.join(".cargo").join("bin").join("ecto");
+        if cargo_bin.is_file() {
+            let local_bin = home_env.join(".local").join("bin");
+            let _ = fs::create_dir_all(&local_bin);
+            let _ = fs::copy(&cargo_bin, local_bin.join("ecto"));
+            let usr_bin = Path::new("/usr/local/bin/ecto");
+            if Path::new("/usr/local/bin").is_dir() {
+                let _ = fs::copy(&cargo_bin, usr_bin);
+            }
         }
     }
-    let runner_src = repo_dir.join("crates").join("ecto").join("src").join("engine").join("video_runner.py");
-    if runner_src.is_file() {
-        let _ = fs::copy(&runner_src, engine_dst.join("video_runner.py"));
-    }
+
+    sync_python_and_bench(&home, &repo_dir, false)?;
     let patched = patched_runner_script_path();
     if patched.is_file() {
         let _ = fs::remove_file(patched);
+    }
+    if let Some(rev) = git_head_rev(&repo_dir) {
+        let _ = fs::write(&rev_marker, format!("{}\n", rev));
     }
     println!("[ecto update] Rust CLI and benchmark scripts updated successfully.");
     Ok(())

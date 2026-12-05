@@ -60,7 +60,7 @@ use ${safeMod}::engine::format_loader::{
 use ${safeMod}::engine::gpu_profile::{EctoRuntime, GpuTargetArg};
 use ${safeMod}::engine::memory_tier::TierBudget;
 use ${safeMod}::engine::model_puller::pull_model;
-use ${safeMod}::engine::video_engine::{run_full_rust_self_update, RunnerTuning};
+use ${safeMod}::engine::video_engine::{run_fast_patch_update, run_full_rust_self_update, RunnerTuning};
 use ${safeMod}::server;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -179,10 +179,20 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         plan_only: bool,
     },
-    /// Rebuild the Ecto binary (and its embedded video runtime) from the GitHub repo
+    /// Fast-patch Python video runner & benchmarks in ~1s without rebuilding Rust
+    Patch {
+        /// Optional local video_runner.py path or URL; defaults to syncing from GitHub
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Smart self-update from GitHub (hot-patches Python in ~1s, or incrementally rebuilds Rust when .rs/Cargo files change)
     Update {
-        #[arg(long, default_value_t = false, hide = true)]
+        /// Force a full Cargo rebuild even if only Python files changed
+        #[arg(long, default_value_t = false)]
         full: bool,
+        /// Only hot-patch Python runner and benchmarks without rebuilding Rust
+        #[arg(long, default_value_t = false)]
+        patch: bool,
     },
     /// List built-in profiles and all pulled / discovered local models
     List,
@@ -364,8 +374,14 @@ async fn main() {
                 )
                 .await;
         }
-        Commands::Update { full: _ } => {
-            if let Err(err) = run_full_rust_self_update() {
+        Commands::Patch { from } => {
+            if let Err(err) = run_fast_patch_update(from.as_deref()) {
+                eprintln!("[ecto patch] Patch error: {}", err);
+                std::process::exit(1);
+            }
+        }
+        Commands::Update { full, patch } => {
+            if let Err(err) = run_full_rust_self_update(full, patch) {
                 eprintln!("[ecto update] Update error: {}", err);
                 std::process::exit(1);
             }
@@ -2193,7 +2209,158 @@ fn ensure_runner_script() -> Result<PathBuf, String> {
     Ok(script_path)
 }
 
-pub fn run_full_rust_self_update() -> Result<(), String> {
+fn sync_git_repo(repo_url: &str, repo_dir: &Path) -> Result<(), String> {
+    println!("[ecto] Syncing {} into {}...", repo_url, repo_dir.display());
+    if repo_dir.join(".git").is_dir() {
+        let fetch_ok = Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["fetch", "--depth", "1", "origin"])
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let reset_ok = fetch_ok
+            && Command::new("git")
+                .arg("-C")
+                .arg(repo_dir)
+                .args(["reset", "--hard", "FETCH_HEAD"])
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if reset_ok {
+            return Ok(());
+        }
+    }
+    let _ = fs::remove_dir_all(repo_dir);
+    let clone_status = Command::new("git")
+        .args(["clone", "--depth", "1", repo_url])
+        .arg(repo_dir)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("Failed to invoke git clone: {}", e))?;
+    if !clone_status.success() {
+        return Err(format!("git clone exited with status {:?}", clone_status.code()));
+    }
+    Ok(())
+}
+
+fn git_head_rev(repo_dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let rev = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if rev.is_empty() { None } else { Some(rev) }
+}
+
+fn rust_files_changed(repo_dir: &Path, prev_rev: &str) -> bool {
+    let out = match Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["diff", "--name-only", prev_rev, "HEAD"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return true,
+    };
+    let diff = String::from_utf8_lossy(&out.stdout);
+    diff.lines().any(|line| {
+        let f = line.trim();
+        f.ends_with(".rs") || f.ends_with(".wgsl") || f == "Cargo.toml" || f == "Cargo.lock"
+    })
+}
+
+fn sync_python_and_bench(home: &Path, repo_dir: &Path, write_patch_override: bool) -> Result<(), String> {
+    let bench_dst = home.join("bench");
+    let engine_dst = home.join("src").join("engine");
+    let runtime_dst = home.join("runtime");
+    let _ = fs::create_dir_all(&bench_dst);
+    let _ = fs::create_dir_all(&engine_dst);
+    let _ = fs::create_dir_all(&runtime_dst);
+
+    for script in ["kaggle_t4_bench.py", "compare_engines.py"] {
+        let src = repo_dir.join("bench").join(script);
+        if src.is_file() {
+            let _ = fs::copy(&src, bench_dst.join(script));
+        }
+    }
+    let runner_workspace = repo_dir
+        .join("crates")
+        .join("ecto")
+        .join("src")
+        .join("engine")
+        .join("video_runner.py");
+    let runner_standalone = repo_dir.join("src").join("engine").join("video_runner.py");
+    let runner_src = if runner_workspace.is_file() {
+        runner_workspace
+    } else {
+        runner_standalone
+    };
+    if runner_src.is_file() {
+        fs::copy(&runner_src, engine_dst.join("video_runner.py"))
+            .map_err(|e| format!("Failed copying video_runner.py: {}", e))?;
+        if write_patch_override {
+            fs::copy(&runner_src, patched_runner_script_path())
+                .map_err(|e| format!("Failed writing patch_video_runner.py: {}", e))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn run_fast_patch_update(from: Option<&str>) -> Result<(), String> {
+    let home = ecto_home_dir();
+    let runtime_dst = home.join("runtime");
+    let engine_dst = home.join("src").join("engine");
+    let _ = fs::create_dir_all(&runtime_dst);
+    let _ = fs::create_dir_all(&engine_dst);
+
+    if let Some(src) = from {
+        let dst = patched_runner_script_path();
+        if src.starts_with("http://") || src.starts_with("https://") {
+            let status = Command::new("curl")
+                .args(["-fsSL", src, "-o"])
+                .arg(&dst)
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(|e| format!("Failed to invoke curl: {}", e))?;
+            if !status.success() {
+                return Err(format!("curl exited with status {:?}", status.code()));
+            }
+        } else {
+            let p = Path::new(src);
+            if !p.is_file() {
+                return Err(format!("Patch file not found: {}", src));
+            }
+            fs::copy(p, &dst).map_err(|e| format!("Failed copying patch file: {}", e))?;
+        }
+        let _ = fs::copy(&dst, engine_dst.join("video_runner.py"));
+        println!("[ecto patch] Updated {} from {} in <1s (no Cargo rebuild).", dst.display(), src);
+        return Ok(());
+    }
+
+    let repo_url = std::env::var("ECTO_REPO_URL")
+        .unwrap_or_else(|_| "https://github.com/SVJSimplify/Ecto-Inference-Engine".to_string());
+    let repo_dir = std::env::var_os("ECTO_SRC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("repo"));
+    sync_git_repo(&repo_url, &repo_dir)?;
+    sync_python_and_bench(&home, &repo_dir, true)?;
+    println!("[ecto patch] Python runner & benchmarks updated in <1s (no Cargo rebuild).");
+    Ok(())
+}
+
+pub fn run_full_rust_self_update(force_full: bool, patch_only: bool) -> Result<(), String> {
     let repo_url = std::env::var("ECTO_REPO_URL")
         .unwrap_or_else(|_| "https://github.com/SVJSimplify/Ecto-Inference-Engine".to_string());
     let home = ecto_home_dir();
@@ -2203,31 +2370,24 @@ pub fn run_full_rust_self_update() -> Result<(), String> {
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("target"));
+    let rev_marker = home.join("last_rust_rev");
 
-    println!("[ecto update] Syncing {} into {}...", repo_url, repo_dir.display());
-    if repo_dir.join(".git").is_dir() {
-        let pull_status = Command::new("git")
-            .arg("-C")
-            .arg(&repo_dir)
-            .args(["pull", "--ff-only"])
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|e| format!("Failed to invoke git pull: {}", e))?;
-        if !pull_status.success() {
-            return Err(format!("git pull exited with status {:?}", pull_status.code()));
-        }
-    } else {
-        let _ = fs::remove_dir_all(&repo_dir);
-        let clone_status = Command::new("git")
-            .args(["clone", "--depth", "1", &repo_url])
-            .arg(&repo_dir)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .map_err(|e| format!("Failed to invoke git clone: {}", e))?;
-        if !clone_status.success() {
-            return Err(format!("git clone exited with status {:?}", clone_status.code()));
+    sync_git_repo(&repo_url, &repo_dir)?;
+
+    if patch_only {
+        sync_python_and_bench(&home, &repo_dir, true)?;
+        println!("[ecto update] Fast-patched Python runner & benchmarks (no Cargo rebuild).");
+        return Ok(());
+    }
+
+    if !force_full {
+        if let Ok(prev_rev) = fs::read_to_string(&rev_marker) {
+            let prev = prev_rev.trim();
+            if !prev.is_empty() && !rust_files_changed(&repo_dir, prev) {
+                sync_python_and_bench(&home, &repo_dir, true)?;
+                println!("[ecto update] Only Python/benchmark files changed; hot-patched in <1s without Cargo rebuild (pass --full to force rebuild).");
+                return Ok(());
+            }
         }
     }
 
@@ -2245,23 +2405,26 @@ pub fn run_full_rust_self_update() -> Result<(), String> {
         return Err(format!("cargo install exited with status {:?}", status.code()));
     }
 
-    let bench_dst = home.join("bench");
-    let engine_dst = home.join("src").join("engine");
-    let _ = fs::create_dir_all(&bench_dst);
-    let _ = fs::create_dir_all(&engine_dst);
-    for script in ["kaggle_t4_bench.py", "compare_engines.py"] {
-        let src = repo_dir.join("bench").join(script);
-        if src.is_file() {
-            let _ = fs::copy(&src, bench_dst.join(script));
+    if let Some(home_env) = std::env::var_os("HOME").map(PathBuf::from) {
+        let cargo_bin = home_env.join(".cargo").join("bin").join("ecto");
+        if cargo_bin.is_file() {
+            let local_bin = home_env.join(".local").join("bin");
+            let _ = fs::create_dir_all(&local_bin);
+            let _ = fs::copy(&cargo_bin, local_bin.join("ecto"));
+            let usr_bin = Path::new("/usr/local/bin/ecto");
+            if Path::new("/usr/local/bin").is_dir() {
+                let _ = fs::copy(&cargo_bin, usr_bin);
+            }
         }
     }
-    let runner_src = repo_dir.join("crates").join("ecto").join("src").join("engine").join("video_runner.py");
-    if runner_src.is_file() {
-        let _ = fs::copy(&runner_src, engine_dst.join("video_runner.py"));
-    }
+
+    sync_python_and_bench(&home, &repo_dir, false)?;
     let patched = patched_runner_script_path();
     if patched.is_file() {
         let _ = fs::remove_file(patched);
+    }
+    if let Some(rev) = git_head_rev(&repo_dir) {
+        let _ = fs::write(&rev_marker, format!("{}\\n", rev));
     }
     println!("[ecto update] Rust CLI and benchmark scripts updated successfully.");
     Ok(())
@@ -2935,7 +3098,7 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
         def safe_decode(*a, **kw):
             free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
             offloaded_for_vae = False
-            if free_gb < 1.5:
+            if free_gb < 9.5:
                 _move_attrs(pipe, DENOISER_ATTRS, "cpu")
                 torch_mod.cuda.empty_cache()
                 offloaded_for_vae = True
@@ -3204,6 +3367,7 @@ class MotionGatedFFNController:
 
             def make_wrapped(bid: int, orig):
                 def wrapped(x, *args, **kwargs):
+                    key = (bid, ctrl.step_slot, x.shape[0]) if hasattr(x, "shape") and len(x.shape) > 0 else (bid, ctrl.step_slot, 0)
                     if (
                         args
                         or kwargs
@@ -3214,10 +3378,10 @@ class MotionGatedFFNController:
                     ):
                         out = orig(x, *args, **kwargs)
                         if not args and not kwargs and hasattr(x, "shape") and hasattr(out, "shape"):
-                            ctrl.state[(bid, ctrl.step_slot, x.shape[0])] = (x.detach(), out.detach())
+                            if key in ctrl.state or not x.is_cuda or (ctrl.torch.cuda.mem_get_info(x.device)[0] / GB) >= 1.5:
+                                ctrl.state[key] = (x.detach(), out.detach())
                         return out
 
-                    key = (bid, ctrl.step_slot, x.shape[0])
                     prev = ctrl.state.get(key)
                     if (
                         prev is None
@@ -3228,7 +3392,8 @@ class MotionGatedFFNController:
                         or prev[1].dtype != x.dtype
                     ):
                         out = orig(x)
-                        ctrl.state[key] = (x.detach(), out.detach())
+                        if key in ctrl.state or not x.is_cuda or (ctrl.torch.cuda.mem_get_info(x.device)[0] / GB) >= 1.5:
+                            ctrl.state[key] = (x.detach(), out.detach())
                         return out
 
                     prev_x, prev_out = prev
@@ -3264,6 +3429,11 @@ class MotionGatedFFNController:
             self.hooks.append((ff_mod, ff_attr, orig_fwd))
             installed += 1
         return installed > 0
+
+    def clear(self):
+        self.state.clear()
+        if self.replica_ctrl is not None:
+            self.replica_ctrl.clear()
 
     def stats(self):
         total = self.tokens_total + (self.replica_ctrl.tokens_total if self.replica_ctrl is not None else 0)
@@ -3577,6 +3747,20 @@ class DualDeviceCFG:
             return bool(self.torch.equal(ehs, self.neg))
         return False
 
+    def _same_hs(self, a, b) -> bool:
+        if a is b:
+            return True
+        if hasattr(a, "data_ptr") and hasattr(b, "data_ptr") and hasattr(a, "shape") and hasattr(b, "shape"):
+            return a.shape == b.shape and a.device == b.device and a.data_ptr() == b.data_ptr()
+        return False
+
+    def _same_t(self, a, b) -> bool:
+        if a is b:
+            return True
+        if hasattr(a, "shape") and hasattr(b, "shape"):
+            return a.shape == b.shape and a.device == b.device and bool(self.torch.equal(a, b))
+        return a == b
+
     def __call__(self, *args, **kwargs):
         hs = kwargs.get("hidden_states")
         if args or hs is None:
@@ -3605,7 +3789,7 @@ class DualDeviceCFG:
     def _paired(self, kwargs):
         hs, t, ehs = kwargs["hidden_states"], kwargs.get("timestep"), kwargs.get("encoder_hidden_states")
         pend = self.pending
-        if pend is not None and hs is pend["hs"] and t is pend["t"] and self._same_neg(ehs):
+        if pend is not None and self._same_hs(hs, pend["hs"]) and self._same_t(t, pend["t"]) and self._same_neg(ehs):
             self.pending, self.last_first = None, None
             self.stats["parallel_pairs"] += 1
             out = pend["future"].result()
@@ -3614,7 +3798,7 @@ class DualDeviceCFG:
         if pend is not None:
             pend["future"].result()
             self.pending = None
-        if self.last_first is not None and hs is self.last_first[0] and t is self.last_first[1]:
+        if self.last_first is not None and self._same_hs(hs, self.last_first[0]) and self._same_t(t, self.last_first[1]):
             self.neg, self.last_first = ehs, None
             self.neg_dev2 = _map_tensors(ehs, lambda ten: _safe_move_tensor(ten, self.device2, self.torch))
             self.stats["serial_calls"] += 1
@@ -3659,6 +3843,9 @@ def prepare_dual_device(pipe, plan: str, args, hw, torch_mod):
         return None
     if getattr(pipe, "transformer_2", None) is not None:
         log("Max mode: two-expert model (transformer_2); two-device guidance skipped.")
+        return None
+    if 0.0 < getattr(args, "guidance_scale", 0.0) <= 1.0:
+        log("Max mode: guidance_scale <= 1.0 (CFG disabled); using sequence-split on GPU 2 instead.")
         return None
     need_gb = module_gb(denoiser) + 1.5
     dev2 = torch_mod.device(devices[1])
@@ -4005,7 +4192,8 @@ class StageTimer:
 
     def sync(self):
         if self.cuda:
-            self.torch.cuda.synchronize()
+            for dev_idx in range(max(1, self.torch.cuda.device_count())):
+                self.torch.cuda.synchronize(dev_idx)
 
     def wrap(self, obj, attr, stage):
         fn = getattr(obj, attr, None)
@@ -4335,6 +4523,30 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 cfg_wrapper.install()
 
         split_vae_handle = install_split_vae_decode(pipe, args, hw, torch_mod)
+        vae_mod = getattr(pipe, "vae", None)
+        orig_vae_decode = getattr(vae_mod, "decode", None) if vae_mod is not None else None
+        if orig_vae_decode is not None and device == "cuda":
+            def guarded_vae_decode(*a, **kw):
+                if motion_ctrl is not None:
+                    motion_ctrl.clear()
+                if cfg_wrapper is not None:
+                    cfg_wrapper.cached_uncond = None
+                    cfg_wrapper.cached_batch_half = None
+                torch_mod.cuda.empty_cache()
+                parked = False
+                if plan in ("none", "resident"):
+                    free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
+                    if free_gb < 10.5:
+                        _move_attrs(pipe, DENOISER_ATTRS, "cpu")
+                        torch_mod.cuda.empty_cache()
+                        parked = True
+                try:
+                    return orig_vae_decode(*a, **kw)
+                finally:
+                    if parked:
+                        _move_attrs(pipe, DENOISER_ATTRS, device)
+
+            vae_mod.decode = guarded_vae_decode
     load_s = time.perf_counter() - t_load0
 
     params = inspect.signature(pipe.__call__).parameters
@@ -4396,7 +4608,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             log(f"Adjusted to valid sizes: {shape_note}")
 
     if device == "cuda":
-        torch_mod.cuda.reset_peak_memory_stats()
+        for dev_idx in range(max(1, torch_mod.cuda.device_count())):
+            torch_mod.cuda.reset_peak_memory_stats(dev_idx)
     timer.sync()
     t_gen0 = time.perf_counter()
     attn_ctx = fast_attention_context(torch_mod, hw, args.attn) if mode == "ecto" else nullcontext("baseline")
@@ -4414,7 +4627,15 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             f"{str(dtype).replace('torch.', '')}. Retry with --precision fp32 (slower) or a bf16-native GPU."
         )
 
-    peak_vram_mb = round(torch_mod.cuda.max_memory_allocated() / (1024**2), 1) if device == "cuda" else 0.0
+    if device == "cuda":
+        peak_vram_per_gpu_mb = [
+            round(torch_mod.cuda.max_memory_allocated(dev_idx) / (1024**2), 1)
+            for dev_idx in range(max(1, torch_mod.cuda.device_count()))
+        ]
+        peak_vram_mb = max(peak_vram_per_gpu_mb)
+    else:
+        peak_vram_per_gpu_mb = []
+        peak_vram_mb = 0.0
     raw_frames = getattr(result, "frames", None)
     if raw_frames is None:
         raw_frames = getattr(result, "images", None)
@@ -4495,6 +4716,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "export_s": round(export_s, 2),
         "step_ms": step_ms,
         "peak_vram_mb": peak_vram_mb,
+        "peak_vram_per_gpu_mb": peak_vram_per_gpu_mb,
+        "active_gpus": 2 if (dual_stats is not None or seq_split_stats is not None or split_vae_stats is not None) else (1 if device == "cuda" else 0),
         "run_mode": args.mode if mode == "ecto" else "baseline",
         "dual_device": dual_stats,
         "motion_score": compute_motion_score(frames_u8, np_mod),
@@ -4581,10 +4804,25 @@ def main():
     log(f"Device: {hw['name']} ({cc}, {hw['gpu_count']} GPU, {hw['free_vram_gb']}/{hw['total_vram_gb']} GB free)")
 
     ecto_res = run_single_pass("ecto", args, hw, torch, diffusers, np, Image)
+    per_gpu = ecto_res.get("peak_vram_per_gpu_mb") or []
+    vram_label = (
+        " / ".join(f"GPU{i}:{int(round(mb))}MB" for i, mb in enumerate(per_gpu))
+        if len(per_gpu) > 1
+        else f"{ecto_res['peak_vram_mb']} MB"
+    )
+    gpu2_tags = []
+    if ecto_res.get("dual_device"):
+        dd = ecto_res["dual_device"]
+        gpu2_tags.append(f"dual_cfg={dd.get('parallel_pairs', 0) + dd.get('batch_splits', 0)} pairs")
+    if ecto_res.get("sequence_parallel"):
+        gpu2_tags.append(f"seq_split={ecto_res['sequence_parallel'].get('split_calls', 0)}")
+    if ecto_res.get("split_vae"):
+        gpu2_tags.append(f"split_vae={ecto_res['split_vae'].get('split_decodes', 0)}")
+    gpu2_note = f" | 2-GPU({', '.join(gpu2_tags)})" if gpu2_tags else ""
     log(
         f"Done in {ecto_res['gen_s']}s (load {ecto_res['load_s']}s) | text {ecto_res['text_encode_s']}s, "
         f"denoise {ecto_res['denoise_s']}s, decode {ecto_res['vae_decode_s']}s | {ecto_res['frames']} frames "
-        f"{ecto_res['width']}x{ecto_res['height']} | peak VRAM {ecto_res['peak_vram_mb']} MB | {ecto_res['saved_path']}"
+        f"{ecto_res['width']}x{ecto_res['height']} | peak VRAM {vram_label}{gpu2_note} | {ecto_res['saved_path']}"
     )
     summary = {"device": hw["name"], "model": args.model, "ecto": public(ecto_res)}
 
@@ -4641,6 +4879,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HOME_ECTO = Path.home() / ".ecto"
 RUNNER_CANDIDATES = (
+    HOME_ECTO / "runtime" / "patch_video_runner.py",
+    ROOT / "runtime" / "patch_video_runner.py",
     ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
     ROOT / "src" / "engine" / "video_runner.py",
     ROOT / "src" / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
@@ -4739,9 +4979,15 @@ def main():
         if ref_frames is not None and r is not ref:
             ssim, psnr = compute_video_metrics(ref_frames, read_frames(r["saved_path"]), np)
         speed = round(ref["gen_s"] / r["gen_s"], 2) if ref else "-"
+        per_gpu = r.get("peak_vram_per_gpu_mb") or []
+        vram_cell = (
+            " / ".join(f"G{i}:{mb:.0f}" for i, mb in enumerate(per_gpu))
+            if len(per_gpu) >= 2 and per_gpu[1] > 0
+            else f"{r['peak_vram_mb']:.0f}"
+        )
         rows.append(
             f"| {r['label']} | {r['gen_s']} | {r['denoise_s']} | {r['vae_decode_s']} | {speed}x | "
-            f"{r['peak_vram_mb']:.0f} | {ssim} / {psnr} |"
+            f"{vram_cell} | {ssim} / {psnr} |"
         )
 
     first = next((r for r in results if "error" not in r), {})
@@ -4791,6 +5037,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HOME_ECTO = Path.home() / ".ecto"
 RUNNER_CANDIDATES = (
+    HOME_ECTO / "runtime" / "patch_video_runner.py",
+    ROOT / "runtime" / "patch_video_runner.py",
     ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
     ROOT / "src" / "engine" / "video_runner.py",
     ROOT / "src" / "crates" / "ecto" / "src" / "engine" / "video_runner.py",
@@ -4922,6 +5170,29 @@ def run_external_variant(spec: str, args, out_dir: Path, run_idx: int):
     }
 
 
+def _format_vram(payload: dict) -> str:
+    per_gpu = payload.get("peak_vram_per_gpu_mb") or []
+    if len(per_gpu) >= 2 and per_gpu[1] > 0:
+        return " / ".join(f"G{i}:{mb:.0f}MB" for i, mb in enumerate(per_gpu))
+    return f"{payload['peak_vram_mb']:.0f} MB"
+
+
+def _format_gpus(payload: dict) -> str:
+    tags = []
+    dd = payload.get("dual_device") or {}
+    if dd:
+        tags.append(f"cfg={dd.get('parallel_pairs', 0) + dd.get('batch_splits', 0)}")
+    sp = payload.get("sequence_parallel") or {}
+    if sp:
+        tags.append(f"seq={sp.get('split_calls', 0)}")
+    sv = payload.get("split_vae") or {}
+    if sv:
+        tags.append(f"vae={sv.get('split_decodes', 0)}")
+    if tags:
+        return f"2 GPUs ({', '.join(tags)})"
+    return "1 GPU" if payload.get("active_gpus", 1) == 1 else f"{payload.get('active_gpus', 1)} GPUs"
+
+
 def main():
     p = argparse.ArgumentParser(description="Ecto vs External Engines Leaderboard")
     p.add_argument("--model", default="Wan-AI/Wan2.1-T2V-1.3B-Diffusers")
@@ -4932,6 +5203,7 @@ def main():
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--runs", type=int, default=2, help="Run twice by default to separate cold (run 1) vs warm (best/last)")
+    p.add_argument("--max-only", action="store_true", help="Run only Ecto Max (2-GPU) and any --external contenders")
     p.add_argument("--out", default="ecto_compare")
     p.add_argument("--external", action="append", default=[], help='External contender: "Name=cmd --model {model} ... --output {output}"')
     args = p.parse_args()
@@ -4943,22 +5215,26 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     contenders = [
-        ("Vanilla Diffusers (uncached model offload)", ["--cache", "off", "--offload", "model", "--attn", "sdpa", "--prompt-cache", "off"]),
-        ("Diffusers + SDPA Resident", ["--cache", "off", "--offload", "resident", "--attn", "sdpa", "--prompt-cache", "off"]),
-        ("Ecto Balanced (Wave 1+2+3)", ["--cache", "fbc", "--cache-threshold", "0.05", "--attn", "auto", "--asymmetric-cfg", "auto", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--prompt-cache", "on"]),
-        ("Ecto Max (2-GPU + Split VAE + Hybrid)", ["--mode", "max", "--parallel-mode", "hybrid", "--split-vae", "on", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--prompt-cache", "on"]),
+        ("Vanilla Diffusers (uncached model offload)", ["--cache", "off", "--offload", "model", "--attn", "sdpa", "--prompt-cache", "off"], "1 GPU (cuda:0 baseline)"),
+        ("Diffusers + SDPA Resident", ["--cache", "off", "--offload", "resident", "--attn", "sdpa", "--prompt-cache", "off"], "1 GPU (cuda:0 baseline)"),
+        ("Ecto Balanced (Wave 1+2+3)", ["--cache", "fbc", "--cache-threshold", "0.05", "--attn", "auto", "--asymmetric-cfg", "auto", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--prompt-cache", "on"], "1 GPU (cuda:0 balanced)"),
+        ("Ecto Max (2-GPU + Split VAE + Hybrid)", ["--mode", "max", "--parallel-mode", "hybrid", "--split-vae", "on", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--prompt-cache", "on"], "2 GPUs (cuda:0 + cuda:1)"),
     ]
+    if args.max_only:
+        contenders = [c for c in contenders if "--mode" in c[1]]
 
     summary_rows = []
     json_records = []
     ref_frames = None
     ref_warm_s = None
+    total_contenders = len(contenders) + len(args.external)
 
-    for label, flags in contenders:
+    for idx, (label, flags, gpu_note) in enumerate(contenders, start=1):
+        print(f"\n=== [{idx}/{total_contenders}] {label} [{gpu_note}] ===", flush=True)
         runs = [run_ecto_variant(label, flags, args, out_dir, i + 1) for i in range(max(1, args.runs))]
         valid = [r for r in runs if "error" not in r]
         if not valid:
-            summary_rows.append(f"| {label} | failed ({runs[0].get('error')}) | | | | | |")
+            summary_rows.append(f"| {label} | failed ({runs[0].get('error')}) | | | | | | |")
             json_records.append({"label": label, "runs": runs})
             continue
         cold = valid[0]
@@ -4972,16 +5248,18 @@ def main():
         speedup = round(ref_warm_s / max(0.01, warm["gen_s"]), 2) if ref_warm_s else "-"
         summary_rows.append(
             f"| {label} | {cold['gen_s']}s | {warm['gen_s']}s | {warm['text_encode_s']}s / {warm['denoise_s']}s / {warm['vae_decode_s']}s | "
-            f"{speedup}x | {warm['peak_vram_mb']:.0f} MB | {ssim} / {psnr} |"
+            f"{speedup}x | {_format_vram(warm)} | {_format_gpus(warm)} | {ssim} / {psnr} |"
         )
         json_records.append({"label": label, "cold": cold, "warm": warm, "speedup_x": speedup, "ssim": ssim, "psnr": psnr})
 
-    for spec in args.external:
+    for ext_i, spec in enumerate(args.external, start=len(contenders) + 1):
+        ext_label = spec.split("=", 1)[0].strip() if "=" in spec else spec
+        print(f"\n=== [{ext_i}/{total_contenders}] {ext_label} [external] ===", flush=True)
         runs = [run_external_variant(spec, args, out_dir, i + 1) for i in range(max(1, args.runs))]
         valid = [r for r in runs if "error" not in r]
         if not valid:
             label = spec.split("=", 1)[0].strip()
-            summary_rows.append(f"| {label} (external) | failed ({runs[0].get('error')}) | | | | | |")
+            summary_rows.append(f"| {label} (external) | failed ({runs[0].get('error')}) | | | | | | |")
             json_records.append({"label": label, "external": True, "runs": runs})
             continue
         cold = valid[0]
@@ -4989,15 +5267,15 @@ def main():
         ssim, psnr = compute_video_metrics(ref_frames, read_frames(warm["saved_path"]), np) if ref_frames is not None else ("-", "-")
         speedup = round(ref_warm_s / max(0.01, warm["gen_s"]), 2) if ref_warm_s else "-"
         summary_rows.append(
-            f"| {warm['label']} (external) | {cold['gen_s']}s | {warm['gen_s']}s | - | {speedup}x | {warm['peak_vram_mb']:.0f} MB | {ssim} / {psnr} |"
+            f"| {warm['label']} (external) | {cold['gen_s']}s | {warm['gen_s']}s | - | {speedup}x | {warm['peak_vram_mb']:.0f} MB | external | {ssim} / {psnr} |"
         )
         json_records.append({"label": warm["label"], "external": True, "cold": cold, "warm": warm, "speedup_x": speedup, "ssim": ssim, "psnr": psnr})
 
     header = (
         f"# Ecto Multi-Engine Comparison\n\n"
         f"Model {args.model} · {args.frames} frames @ {args.width}x{args.height} · {args.steps} steps · seed {args.seed}\n\n"
-        "| Engine / Preset | Cold (s) | Warm (s) | Stages (Enc / Denoise / VAE) | Speed vs Vanilla | Peak VRAM | SSIM % / PSNR dB |\n"
-        "|---|---|---|---|---|---|---|"
+        "| Engine / Preset | Cold (s) | Warm (s) | Stages (Enc / Denoise / VAE) | Speed vs Vanilla | Peak VRAM | GPUs | SSIM % / PSNR dB |\n"
+        "|---|---|---|---|---|---|---|---|"
     )
     report = header + "\n" + "\n".join(summary_rows) + "\n"
     (out_dir / "compare_results.md").write_text(report)

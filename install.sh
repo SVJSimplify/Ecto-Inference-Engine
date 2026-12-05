@@ -93,7 +93,10 @@ if [ -f "Cargo.toml" ] && grep -q 'name = "ecto"' Cargo.toml 2>/dev/null; then
   [ -f "crates/ecto/src/engine/video_runner.py" ] && cp -f crates/ecto/src/engine/video_runner.py "$ECTO_HOME_DIR/src/engine/video_runner.py" || true
 else
   if [ -d "$REPO_SRC_DIR/.git" ]; then
-    git -C "$REPO_SRC_DIR" pull --ff-only || true
+    if ! (git -C "$REPO_SRC_DIR" fetch --depth 1 origin && git -C "$REPO_SRC_DIR" reset --hard FETCH_HEAD); then
+      rm -rf "$REPO_SRC_DIR"
+      git clone --depth 1 "$REPO_URL" "$REPO_SRC_DIR"
+    fi
   else
     rm -rf "$REPO_SRC_DIR"
     git clone --depth 1 "$REPO_URL" "$REPO_SRC_DIR"
@@ -103,13 +106,19 @@ else
   cp -f "$REPO_SRC_DIR"/bench/*.py "$ECTO_HOME_DIR/bench/" 2>/dev/null || true
   cp -f "$REPO_SRC_DIR"/tests/*.py "$ECTO_HOME_DIR/tests/" 2>/dev/null || true
   [ -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" ] && cp -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" "$ECTO_HOME_DIR/src/engine/video_runner.py" || true
+  if [ -d "$REPO_SRC_DIR/.git" ]; then
+    git -C "$REPO_SRC_DIR" rev-parse HEAD > "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true
+  fi
 fi
 rm -f "$ECTO_HOME_DIR/runtime/patch_video_runner.py"
 
-ECTO_BIN="$(command -v ecto || echo "$HOME/.cargo/bin/ecto")"
+ECTO_BIN="$HOME/.cargo/bin/ecto"
+[ -x "$ECTO_BIN" ] || ECTO_BIN="$(command -v ecto || true)"
 mkdir -p "$HOME/.local/bin"
 if [ -x "$ECTO_BIN" ]; then
-  cp -f "$ECTO_BIN" "$HOME/.local/bin/ecto" 2>/dev/null || true
+  if [ "$ECTO_BIN" != "$HOME/.local/bin/ecto" ]; then
+    cp -f "$ECTO_BIN" "$HOME/.local/bin/ecto" 2>/dev/null || true
+  fi
   if [ -w "/usr/local/bin" ]; then
     ln -sf "$ECTO_BIN" "/usr/local/bin/ecto" 2>/dev/null || cp -f "$ECTO_BIN" "/usr/local/bin/ecto"
   fi

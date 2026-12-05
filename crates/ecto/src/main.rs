@@ -5,7 +5,7 @@ use ecto::engine::format_loader::{
 use ecto::engine::gpu_profile::{EctoRuntime, GpuTargetArg};
 use ecto::engine::memory_tier::TierBudget;
 use ecto::engine::model_puller::pull_model;
-use ecto::engine::video_engine::{run_full_rust_self_update, RunnerTuning};
+use ecto::engine::video_engine::{run_fast_patch_update, run_full_rust_self_update, RunnerTuning};
 use ecto::server;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -147,11 +147,20 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         plan_only: bool,
     },
-    /// Rebuild the Ecto binary (and its embedded video runtime) from the GitHub repo
+    /// Fast-patch Python video runner & benchmarks in ~1s without rebuilding Rust
+    Patch {
+        /// Optional local video_runner.py path or URL; defaults to syncing from GitHub
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Smart self-update from GitHub (hot-patches Python in ~1s, or incrementally rebuilds Rust when .rs/Cargo files change)
     Update {
-        /// Kept for compatibility; update always rebuilds
-        #[arg(long, default_value_t = false, hide = true)]
+        /// Force a full Cargo rebuild even if only Python files changed
+        #[arg(long, default_value_t = false)]
         full: bool,
+        /// Only hot-patch Python runner and benchmarks without rebuilding Rust
+        #[arg(long, default_value_t = false)]
+        patch: bool,
     },
     /// List built-in profiles and all pulled / discovered local models
     List,
@@ -337,8 +346,14 @@ async fn main() {
                 )
                 .await;
         }
-        Commands::Update { full: _ } => {
-            if let Err(err) = run_full_rust_self_update() {
+        Commands::Patch { from } => {
+            if let Err(err) = run_fast_patch_update(from.as_deref()) {
+                eprintln!("[ecto patch] Patch error: {}", err);
+                std::process::exit(1);
+            }
+        }
+        Commands::Update { full, patch } => {
+            if let Err(err) = run_full_rust_self_update(full, patch) {
                 eprintln!("[ecto update] Update error: {}", err);
                 std::process::exit(1);
             }

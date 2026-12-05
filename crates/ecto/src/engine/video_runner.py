@@ -434,7 +434,7 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
         def safe_decode(*a, **kw):
             free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
             offloaded_for_vae = False
-            if free_gb < 1.5:
+            if free_gb < 9.5:
                 _move_attrs(pipe, DENOISER_ATTRS, "cpu")
                 torch_mod.cuda.empty_cache()
                 offloaded_for_vae = True
@@ -703,6 +703,7 @@ class MotionGatedFFNController:
 
             def make_wrapped(bid: int, orig):
                 def wrapped(x, *args, **kwargs):
+                    key = (bid, ctrl.step_slot, x.shape[0]) if hasattr(x, "shape") and len(x.shape) > 0 else (bid, ctrl.step_slot, 0)
                     if (
                         args
                         or kwargs
@@ -713,10 +714,10 @@ class MotionGatedFFNController:
                     ):
                         out = orig(x, *args, **kwargs)
                         if not args and not kwargs and hasattr(x, "shape") and hasattr(out, "shape"):
-                            ctrl.state[(bid, ctrl.step_slot, x.shape[0])] = (x.detach(), out.detach())
+                            if key in ctrl.state or not x.is_cuda or (ctrl.torch.cuda.mem_get_info(x.device)[0] / GB) >= 1.5:
+                                ctrl.state[key] = (x.detach(), out.detach())
                         return out
 
-                    key = (bid, ctrl.step_slot, x.shape[0])
                     prev = ctrl.state.get(key)
                     if (
                         prev is None
@@ -727,7 +728,8 @@ class MotionGatedFFNController:
                         or prev[1].dtype != x.dtype
                     ):
                         out = orig(x)
-                        ctrl.state[key] = (x.detach(), out.detach())
+                        if key in ctrl.state or not x.is_cuda or (ctrl.torch.cuda.mem_get_info(x.device)[0] / GB) >= 1.5:
+                            ctrl.state[key] = (x.detach(), out.detach())
                         return out
 
                     prev_x, prev_out = prev
@@ -763,6 +765,11 @@ class MotionGatedFFNController:
             self.hooks.append((ff_mod, ff_attr, orig_fwd))
             installed += 1
         return installed > 0
+
+    def clear(self):
+        self.state.clear()
+        if self.replica_ctrl is not None:
+            self.replica_ctrl.clear()
 
     def stats(self):
         total = self.tokens_total + (self.replica_ctrl.tokens_total if self.replica_ctrl is not None else 0)
@@ -1076,6 +1083,20 @@ class DualDeviceCFG:
             return bool(self.torch.equal(ehs, self.neg))
         return False
 
+    def _same_hs(self, a, b) -> bool:
+        if a is b:
+            return True
+        if hasattr(a, "data_ptr") and hasattr(b, "data_ptr") and hasattr(a, "shape") and hasattr(b, "shape"):
+            return a.shape == b.shape and a.device == b.device and a.data_ptr() == b.data_ptr()
+        return False
+
+    def _same_t(self, a, b) -> bool:
+        if a is b:
+            return True
+        if hasattr(a, "shape") and hasattr(b, "shape"):
+            return a.shape == b.shape and a.device == b.device and bool(self.torch.equal(a, b))
+        return a == b
+
     def __call__(self, *args, **kwargs):
         hs = kwargs.get("hidden_states")
         if args or hs is None:
@@ -1104,7 +1125,7 @@ class DualDeviceCFG:
     def _paired(self, kwargs):
         hs, t, ehs = kwargs["hidden_states"], kwargs.get("timestep"), kwargs.get("encoder_hidden_states")
         pend = self.pending
-        if pend is not None and hs is pend["hs"] and t is pend["t"] and self._same_neg(ehs):
+        if pend is not None and self._same_hs(hs, pend["hs"]) and self._same_t(t, pend["t"]) and self._same_neg(ehs):
             self.pending, self.last_first = None, None
             self.stats["parallel_pairs"] += 1
             out = pend["future"].result()
@@ -1113,7 +1134,7 @@ class DualDeviceCFG:
         if pend is not None:
             pend["future"].result()
             self.pending = None
-        if self.last_first is not None and hs is self.last_first[0] and t is self.last_first[1]:
+        if self.last_first is not None and self._same_hs(hs, self.last_first[0]) and self._same_t(t, self.last_first[1]):
             self.neg, self.last_first = ehs, None
             self.neg_dev2 = _map_tensors(ehs, lambda ten: _safe_move_tensor(ten, self.device2, self.torch))
             self.stats["serial_calls"] += 1
@@ -1158,6 +1179,9 @@ def prepare_dual_device(pipe, plan: str, args, hw, torch_mod):
         return None
     if getattr(pipe, "transformer_2", None) is not None:
         log("Max mode: two-expert model (transformer_2); two-device guidance skipped.")
+        return None
+    if 0.0 < getattr(args, "guidance_scale", 0.0) <= 1.0:
+        log("Max mode: guidance_scale <= 1.0 (CFG disabled); using sequence-split on GPU 2 instead.")
         return None
     need_gb = module_gb(denoiser) + 1.5
     dev2 = torch_mod.device(devices[1])
@@ -1504,7 +1528,8 @@ class StageTimer:
 
     def sync(self):
         if self.cuda:
-            self.torch.cuda.synchronize()
+            for dev_idx in range(max(1, self.torch.cuda.device_count())):
+                self.torch.cuda.synchronize(dev_idx)
 
     def wrap(self, obj, attr, stage):
         fn = getattr(obj, attr, None)
@@ -1834,6 +1859,30 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 cfg_wrapper.install()
 
         split_vae_handle = install_split_vae_decode(pipe, args, hw, torch_mod)
+        vae_mod = getattr(pipe, "vae", None)
+        orig_vae_decode = getattr(vae_mod, "decode", None) if vae_mod is not None else None
+        if orig_vae_decode is not None and device == "cuda":
+            def guarded_vae_decode(*a, **kw):
+                if motion_ctrl is not None:
+                    motion_ctrl.clear()
+                if cfg_wrapper is not None:
+                    cfg_wrapper.cached_uncond = None
+                    cfg_wrapper.cached_batch_half = None
+                torch_mod.cuda.empty_cache()
+                parked = False
+                if plan in ("none", "resident"):
+                    free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
+                    if free_gb < 10.5:
+                        _move_attrs(pipe, DENOISER_ATTRS, "cpu")
+                        torch_mod.cuda.empty_cache()
+                        parked = True
+                try:
+                    return orig_vae_decode(*a, **kw)
+                finally:
+                    if parked:
+                        _move_attrs(pipe, DENOISER_ATTRS, device)
+
+            vae_mod.decode = guarded_vae_decode
     load_s = time.perf_counter() - t_load0
 
     params = inspect.signature(pipe.__call__).parameters
@@ -1895,7 +1944,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             log(f"Adjusted to valid sizes: {shape_note}")
 
     if device == "cuda":
-        torch_mod.cuda.reset_peak_memory_stats()
+        for dev_idx in range(max(1, torch_mod.cuda.device_count())):
+            torch_mod.cuda.reset_peak_memory_stats(dev_idx)
     timer.sync()
     t_gen0 = time.perf_counter()
     attn_ctx = fast_attention_context(torch_mod, hw, args.attn) if mode == "ecto" else nullcontext("baseline")
@@ -1913,7 +1963,15 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             f"{str(dtype).replace('torch.', '')}. Retry with --precision fp32 (slower) or a bf16-native GPU."
         )
 
-    peak_vram_mb = round(torch_mod.cuda.max_memory_allocated() / (1024**2), 1) if device == "cuda" else 0.0
+    if device == "cuda":
+        peak_vram_per_gpu_mb = [
+            round(torch_mod.cuda.max_memory_allocated(dev_idx) / (1024**2), 1)
+            for dev_idx in range(max(1, torch_mod.cuda.device_count()))
+        ]
+        peak_vram_mb = max(peak_vram_per_gpu_mb)
+    else:
+        peak_vram_per_gpu_mb = []
+        peak_vram_mb = 0.0
     raw_frames = getattr(result, "frames", None)
     if raw_frames is None:
         raw_frames = getattr(result, "images", None)
@@ -1994,6 +2052,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "export_s": round(export_s, 2),
         "step_ms": step_ms,
         "peak_vram_mb": peak_vram_mb,
+        "peak_vram_per_gpu_mb": peak_vram_per_gpu_mb,
+        "active_gpus": 2 if (dual_stats is not None or seq_split_stats is not None or split_vae_stats is not None) else (1 if device == "cuda" else 0),
         "run_mode": args.mode if mode == "ecto" else "baseline",
         "dual_device": dual_stats,
         "motion_score": compute_motion_score(frames_u8, np_mod),
@@ -2080,10 +2140,25 @@ def main():
     log(f"Device: {hw['name']} ({cc}, {hw['gpu_count']} GPU, {hw['free_vram_gb']}/{hw['total_vram_gb']} GB free)")
 
     ecto_res = run_single_pass("ecto", args, hw, torch, diffusers, np, Image)
+    per_gpu = ecto_res.get("peak_vram_per_gpu_mb") or []
+    vram_label = (
+        " / ".join(f"GPU{i}:{int(round(mb))}MB" for i, mb in enumerate(per_gpu))
+        if len(per_gpu) > 1
+        else f"{ecto_res['peak_vram_mb']} MB"
+    )
+    gpu2_tags = []
+    if ecto_res.get("dual_device"):
+        dd = ecto_res["dual_device"]
+        gpu2_tags.append(f"dual_cfg={dd.get('parallel_pairs', 0) + dd.get('batch_splits', 0)} pairs")
+    if ecto_res.get("sequence_parallel"):
+        gpu2_tags.append(f"seq_split={ecto_res['sequence_parallel'].get('split_calls', 0)}")
+    if ecto_res.get("split_vae"):
+        gpu2_tags.append(f"split_vae={ecto_res['split_vae'].get('split_decodes', 0)}")
+    gpu2_note = f" | 2-GPU({', '.join(gpu2_tags)})" if gpu2_tags else ""
     log(
         f"Done in {ecto_res['gen_s']}s (load {ecto_res['load_s']}s) | text {ecto_res['text_encode_s']}s, "
         f"denoise {ecto_res['denoise_s']}s, decode {ecto_res['vae_decode_s']}s | {ecto_res['frames']} frames "
-        f"{ecto_res['width']}x{ecto_res['height']} | peak VRAM {ecto_res['peak_vram_mb']} MB | {ecto_res['saved_path']}"
+        f"{ecto_res['width']}x{ecto_res['height']} | peak VRAM {vram_label}{gpu2_note} | {ecto_res['saved_path']}"
     )
     summary = {"device": hw["name"], "model": args.model, "ecto": public(ecto_res)}
 
