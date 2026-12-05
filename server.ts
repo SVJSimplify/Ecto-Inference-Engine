@@ -12,7 +12,10 @@ import {
   calculateTierAllocation,
   estimatePerformanceAndQuality,
 } from './src/shared/ectoTypes.ts';
-import {generateSingleInstallerScript} from './src/engine/rustExporter.ts';
+import {
+  generateFastRuntimePatchScript,
+  generateSingleInstallerScript,
+} from './src/engine/rustExporter.ts';
 import {
   inspectLocalModelPath,
   pullModelFromSource,
@@ -156,6 +159,22 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
     });
     res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
     res.setHeader('Content-Disposition', 'inline; filename="install-ecto.sh"');
+    res.send(script);
+  });
+
+  // 1-second Python runtime + benchmark hot-patch (no apt/pip/cargo rebuild)
+  app.get('/patch.sh', (req, res) => {
+    const crateName = typeof req.query.name === 'string' ? req.query.name : 'ecto';
+    const rawPort = Number(req.query.port || 7432);
+    const serverPort =
+      Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 7432;
+    const script = generateFastRuntimePatchScript({
+      crateName,
+      serverPort,
+      config: activeEngineConfig,
+    });
+    res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline; filename="patch-ecto.sh"');
     res.send(script);
   });
 

@@ -4,6 +4,7 @@ import {EngineConfig, GPU_PROFILES} from '../shared/ectoTypes';
 import {
   downloadRustCrateZip,
   downloadSingleInstaller,
+  generateFastPatchCommand,
   generateOneLineInstallerCommand,
   generateRustCrateFiles,
 } from '../engine/rustExporter';
@@ -17,7 +18,7 @@ export const RustExporterView: React.FC<RustExporterViewProps> = ({config}) => {
   const [serverPort, setServerPort] = useState(7432);
   const [selectedPath, setSelectedPath] = useState('src/engine/gpu_profile.rs');
   const [copiedFile, setCopiedFile] = useState(false);
-  const [copiedOneLine, setCopiedOneLine] = useState<'terminal' | 'notebook' | null>(null);
+  const [copiedOneLine, setCopiedOneLine] = useState<'terminal' | 'notebook' | 'patch-terminal' | 'patch-notebook' | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
 
   const files = useMemo(
@@ -37,6 +38,16 @@ export const RustExporterView: React.FC<RustExporterViewProps> = ({config}) => {
 
   const oneLineNotebook = useMemo(
     () => generateOneLineInstallerCommand({crateName, serverPort, config}, 'notebook'),
+    [crateName, serverPort, config]
+  );
+
+  const fastPatchTerminal = useMemo(
+    () => generateFastPatchCommand({crateName, serverPort, config}, 'terminal'),
+    [crateName, serverPort, config]
+  );
+
+  const fastPatchNotebook = useMemo(
+    () => generateFastPatchCommand({crateName, serverPort, config}, 'notebook'),
     [crateName, serverPort, config]
   );
 
@@ -178,6 +189,67 @@ export const RustExporterView: React.FC<RustExporterViewProps> = ({config}) => {
         </div>
         <div className="rounded-lg bg-slate-900 px-3.5 py-2.5 text-xs font-mono text-slate-200 truncate">
           {oneLineTerminal}
+        </div>
+      </section>
+
+      {/* Fast 1-Second Runtime Patch */}
+      <section className="bg-white border border-emerald-200 rounded-xl p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Ship Python &amp; Benchmark Fixes in 1 Second (No Reinstall / No Cargo Rebuild)
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Updates only video_runner.py and bench scripts in ~/.ecto without touching apt, pip, or Rust. Run the Full Installer once first so your binary checks ~/.ecto/runtime/patch_video_runner.py.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                await navigator.clipboard.writeText(fastPatchTerminal);
+                setCopiedOneLine('patch-terminal');
+                window.setTimeout(() => setCopiedOneLine(null), 1800);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900 hover:bg-slate-50 whitespace-nowrap shrink-0"
+            >
+              {copiedOneLine === 'patch-terminal' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                  <span>Copied Fast Patch</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Copy Fast Patch (Terminal)</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await navigator.clipboard.writeText(fastPatchNotebook);
+                setCopiedOneLine('patch-notebook');
+                window.setTimeout(() => setCopiedOneLine(null), 1800);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-medium text-white hover:bg-emerald-800 whitespace-nowrap shrink-0"
+            >
+              {copiedOneLine === 'patch-notebook' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-200" aria-hidden="true" />
+                  <span>Copied Notebook Patch</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Copy Fast Patch (Kaggle / Colab)</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+        <div className="rounded-lg bg-slate-900 px-3.5 py-2.5 text-xs font-mono text-emerald-200 truncate">
+          {fastPatchTerminal}
         </div>
       </section>
 

@@ -99,10 +99,23 @@ fn runner_script_path() -> PathBuf {
     ecto_home_dir().join("runtime").join("ecto_video_runner.py")
 }
 
-/// Writes the runner compiled into this binary. Remote hot-updates were removed: the runner
-/// executes with the user's privileges, so it only changes when the signed-off binary does
-/// (`ecto update` rebuilds from the GitHub repo).
+fn patched_runner_script_path() -> PathBuf {
+    ecto_home_dir().join("runtime").join("patch_video_runner.py")
+}
+
+/// Resolves the video runner script: explicit ECTO_VIDEO_RUNNER override,
+/// local fast-patch (~/.ecto/runtime/patch_video_runner.py), or embedded runner.
 fn ensure_runner_script() -> Result<PathBuf, String> {
+    if let Some(custom) = std::env::var_os("ECTO_VIDEO_RUNNER") {
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let patched = patched_runner_script_path();
+    if patched.is_file() {
+        return Ok(patched);
+    }
     let script_path = runner_script_path();
     if let Some(dir) = script_path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Failed creating runtime dir: {}", e))?;
@@ -118,9 +131,47 @@ fn ensure_runner_script() -> Result<PathBuf, String> {
 pub fn run_full_rust_self_update() -> Result<(), String> {
     let repo_url = std::env::var("ECTO_REPO_URL")
         .unwrap_or_else(|_| "https://github.com/SVJSimplify/Ecto-Inference-Engine".to_string());
-    println!("[ecto update] Rebuilding Rust CLI binary from {}...", repo_url);
+    let home = ecto_home_dir();
+    let repo_dir = std::env::var_os("ECTO_SRC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("repo"));
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("target"));
+
+    println!("[ecto update] Syncing {} into {}...", repo_url, repo_dir.display());
+    if repo_dir.join(".git").is_dir() {
+        let pull_status = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["pull", "--ff-only"])
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| format!("Failed to invoke git pull: {}", e))?;
+        if !pull_status.success() {
+            return Err(format!("git pull exited with status {:?}", pull_status.code()));
+        }
+    } else {
+        let _ = fs::remove_dir_all(&repo_dir);
+        let clone_status = Command::new("git")
+            .args(["clone", "--depth", "1", &repo_url])
+            .arg(&repo_dir)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| format!("Failed to invoke git clone: {}", e))?;
+        if !clone_status.success() {
+            return Err(format!("git clone exited with status {:?}", clone_status.code()));
+        }
+    }
+
+    println!("[ecto update] Rebuilding incrementally with cached target {}...", target_dir.display());
     let status = Command::new("cargo")
-        .args(["install", "--git", &repo_url, "--force"])
+        .args(["install", "--path"])
+        .arg(&repo_dir)
+        .arg("--force")
+        .env("CARGO_TARGET_DIR", &target_dir)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
@@ -128,7 +179,26 @@ pub fn run_full_rust_self_update() -> Result<(), String> {
     if !status.success() {
         return Err(format!("cargo install exited with status {:?}", status.code()));
     }
-    println!("[ecto update] Rust CLI binary updated successfully.");
+
+    let bench_dst = home.join("bench");
+    let engine_dst = home.join("src").join("engine");
+    let _ = fs::create_dir_all(&bench_dst);
+    let _ = fs::create_dir_all(&engine_dst);
+    for script in ["kaggle_t4_bench.py", "compare_engines.py"] {
+        let src = repo_dir.join("bench").join(script);
+        if src.is_file() {
+            let _ = fs::copy(&src, bench_dst.join(script));
+        }
+    }
+    let runner_src = repo_dir.join("crates").join("ecto").join("src").join("engine").join("video_runner.py");
+    if runner_src.is_file() {
+        let _ = fs::copy(&runner_src, engine_dst.join("video_runner.py"));
+    }
+    let patched = patched_runner_script_path();
+    if patched.is_file() {
+        let _ = fs::remove_file(patched);
+    }
+    println!("[ecto update] Rust CLI and benchmark scripts updated successfully.");
     Ok(())
 }
 

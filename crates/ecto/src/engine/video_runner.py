@@ -718,7 +718,14 @@ class MotionGatedFFNController:
 
                     key = (bid, ctrl.step_slot, x.shape[0])
                     prev = ctrl.state.get(key)
-                    if prev is None or prev[0].shape != x.shape or prev[0].device != x.device:
+                    if (
+                        prev is None
+                        or prev[0].shape != x.shape
+                        or prev[1].shape != x.shape
+                        or prev[0].device != x.device
+                        or prev[1].device != x.device
+                        or prev[1].dtype != x.dtype
+                    ):
                         out = orig(x)
                         ctrl.state[key] = (x.detach(), out.detach())
                         return out
@@ -726,7 +733,7 @@ class MotionGatedFFNController:
                     prev_x, prev_out = prev
                     eff_skip = min(0.58, max(0.0, ctrl.base_skip * ctrl.throttle.aggressiveness))
                     seq_len = x.shape[1]
-                    k_active = max(4, int(round(seq_len * (1.0 - eff_skip))))
+                    k_active = max(4, min(seq_len, int(round(seq_len * (1.0 - eff_skip)))))
                     if k_active >= seq_len:
                         out = orig(x)
                         ctrl.state[key] = (x.detach(), out.detach())
@@ -741,6 +748,8 @@ class MotionGatedFFNController:
                     x_active = ctrl.torch.gather(x.contiguous(), 1, gather_idx)
                     y_active = orig(x_active)
                     out = prev_out.clone()
+                    if y_active.dtype != out.dtype:
+                        y_active = y_active.to(out.dtype)
                     out.scatter_(1, gather_idx, y_active)
 
                     ctrl.tokens_total += x.shape[0] * seq_len
@@ -995,6 +1004,25 @@ def _map_tensors(obj, fn):
     return obj
 
 
+def _safe_move_tensor(ten, dst_dev, torch_mod):
+    """Moves a tensor across GPUs without async stream races or unstable container P2P DMA."""
+    if not hasattr(ten, "device") or ten.device == dst_dev:
+        return ten
+    src_dev = ten.device
+    if src_dev.type == "cuda":
+        torch_mod.cuda.current_stream(src_dev).synchronize()
+    if src_dev.type == "cuda" and dst_dev.type == "cuda":
+        use_p2p = os.environ.get("ECTO_CUDA_P2P", "0") == "1"
+        if not use_p2p:
+            out = ten.detach().cpu().to(dst_dev)
+            torch_mod.cuda.current_stream(dst_dev).synchronize()
+            return out
+    out = ten.to(dst_dev)
+    if dst_dev.type == "cuda":
+        torch_mod.cuda.current_stream(dst_dev).synchronize()
+    return out
+
+
 class DualDeviceCFG:
     """Runs classifier-free guidance's two denoiser passes on two devices at once."""
 
@@ -1003,7 +1031,6 @@ class DualDeviceCFG:
         self.replica = replica
         self.device2 = torch_mod.device(device2)
         self.use_cache_context = use_cache_context
-        self.stream2 = torch_mod.cuda.Stream(device=self.device2) if self.device2.type == "cuda" else None
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.orig = None
         self.neg = None
@@ -1020,21 +1047,20 @@ class DualDeviceCFG:
         def move_val(k, v):
             if use_cached_neg and k == "encoder_hidden_states" and self.neg_dev2 is not None:
                 return self.neg_dev2
-            return _map_tensors(v, lambda ten: ten.to(self.device2) if ten.device != self.device2 else ten)
+            return _map_tensors(v, lambda ten: _safe_move_tensor(ten, self.device2, self.torch))
 
         return {k: move_val(k, v) for k, v in kwargs.items()}
 
     def _run_replica(self, kwargs, context_name):
         torch = self.torch
         device_ctx = torch.cuda.device(self.device2) if self.device2.type == "cuda" else nullcontext()
-        stream_ctx = torch.cuda.stream(self.stream2) if self.stream2 is not None else nullcontext()
-        with torch.inference_mode(), device_ctx, stream_ctx:
-            kw = _map_tensors(kwargs, lambda t: t.to(self.device2) if t.device != self.device2 else t)
+        with torch.inference_mode(), device_ctx:
+            kw = _map_tensors(kwargs, lambda t: _safe_move_tensor(t, self.device2, torch))
             ctx = self.replica.cache_context(context_name) if self.use_cache_context else nullcontext()
             with ctx:
                 out = self.replica(**kw)
-            if self.stream2 is not None:
-                self.stream2.synchronize()
+            if self.device2.type == "cuda":
+                torch.cuda.synchronize(self.device2)
             return out
 
     def _same_neg(self, ehs) -> bool:
@@ -1073,7 +1099,7 @@ class DualDeviceCFG:
         s0, rebuild = _sample_parts(out0)
         s1, _ = _sample_parts(out1)
         self.stats["batch_splits"] += 1
-        return rebuild(self.torch.cat([s0, s1.to(s0.device)], dim=0))
+        return rebuild(self.torch.cat([s0, _safe_move_tensor(s1, s0.device, self.torch)], dim=0))
 
     def _paired(self, kwargs):
         hs, t, ehs = kwargs["hidden_states"], kwargs.get("timestep"), kwargs.get("encoder_hidden_states")
@@ -1083,17 +1109,17 @@ class DualDeviceCFG:
             self.stats["parallel_pairs"] += 1
             out = pend["future"].result()
             s, rebuild = _sample_parts(out)
-            return rebuild(s.to(hs.device))
+            return rebuild(_safe_move_tensor(s, hs.device, self.torch))
         if pend is not None:
             pend["future"].result()
             self.pending = None
         if self.last_first is not None and hs is self.last_first[0] and t is self.last_first[1]:
             self.neg, self.last_first = ehs, None
-            self.neg_dev2 = _map_tensors(ehs, lambda ten: ten.to(self.device2) if ten.device != self.device2 else ten)
+            self.neg_dev2 = _map_tensors(ehs, lambda ten: _safe_move_tensor(ten, self.device2, self.torch))
             self.stats["serial_calls"] += 1
             out = self._run_replica(self._to_dev2(kwargs, use_cached_neg=True), "uncond")
             s, rebuild = _sample_parts(out)
-            return rebuild(s.to(hs.device))
+            return rebuild(_safe_move_tensor(s, hs.device, self.torch))
         self.last_first = (hs, t)
         if self.neg is not None:
             kw2 = self._to_dev2(kwargs, use_cached_neg=True)
@@ -1173,7 +1199,6 @@ def install_split_vae_decode(pipe, args, hw, torch_mod):
     _move_extra_tensors(vae2, dev2, torch_mod)
     vae2.eval()
     orig_decode = vae.decode
-    stream2 = torch_mod.cuda.Stream(device=dev2) if dev2.type == "cuda" else None
     pool = ThreadPoolExecutor(max_workers=1)
     stats = {"split_decodes": 0, "device2": str(dev2)}
 
@@ -1188,15 +1213,14 @@ def install_split_vae_decode(pipe, args, hw, torch_mod):
             return orig_decode(latents, *a, **kw)
 
         top_lat = latents[:, :, :, : mid + overlap, :]
-        bot_lat_dev2 = latents[:, :, :, mid - overlap :, :].to(dev2)
+        bot_lat_dev2 = _safe_move_tensor(latents[:, :, :, mid - overlap :, :], dev2, torch_mod)
 
         def run_bot():
             d_ctx = torch_mod.cuda.device(dev2) if dev2.type == "cuda" else nullcontext()
-            s_ctx = torch_mod.cuda.stream(stream2) if stream2 is not None else nullcontext()
-            with torch_mod.inference_mode(), d_ctx, s_ctx:
+            with torch_mod.inference_mode(), d_ctx:
                 out_b = vae2.decode(bot_lat_dev2, *a, **kw)
-                if stream2 is not None:
-                    stream2.synchronize()
+                if dev2.type == "cuda":
+                    torch_mod.cuda.synchronize(dev2)
                 return out_b
 
         fut = pool.submit(run_bot)
@@ -1205,7 +1229,7 @@ def install_split_vae_decode(pipe, args, hw, torch_mod):
 
         top_px, rebuild = _sample_parts(out_top)
         bot_px, _ = _sample_parts(out_bot)
-        bot_px = bot_px.to(top_px.device)
+        bot_px = _safe_move_tensor(bot_px, top_px.device, torch_mod)
 
         scale_h = top_px.shape[3] // top_lat.shape[3]
         top_cut = mid * scale_h
@@ -1239,7 +1263,6 @@ class SequenceSplitFFNController:
         self.torch = torch_mod
         self.denoiser = denoiser
         self.dev2 = torch_mod.device(device2_str)
-        self.stream2 = torch_mod.cuda.Stream(device=self.dev2) if self.dev2.type == "cuda" else None
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.split_calls = 0
         self.installed_blocks = 0
@@ -1283,20 +1306,19 @@ class SequenceSplitFFNController:
 
                     mid = x.shape[1] // 2
                     x0 = x[:, :mid, :]
-                    x1_dev2 = x[:, mid:, :].to(ctrl.dev2)
+                    x1_dev2 = _safe_move_tensor(x[:, mid:, :], ctrl.dev2, ctrl.torch)
 
                     def run_rep():
                         d_ctx = ctrl.torch.cuda.device(ctrl.dev2) if ctrl.dev2.type == "cuda" else nullcontext()
-                        s_ctx = ctrl.torch.cuda.stream(ctrl.stream2) if ctrl.stream2 is not None else nullcontext()
-                        with ctrl.torch.inference_mode(), d_ctx, s_ctx:
+                        with ctrl.torch.inference_mode(), d_ctx:
                             out1 = replica(x1_dev2)
-                            if ctrl.stream2 is not None:
-                                ctrl.stream2.synchronize()
+                            if ctrl.dev2.type == "cuda":
+                                ctrl.torch.cuda.synchronize(ctrl.dev2)
                             return out1
 
                     fut = ctrl.pool.submit(run_rep)
                     y0 = orig(x0)
-                    y1 = fut.result().to(y0.device)
+                    y1 = _safe_move_tensor(fut.result(), y0.device, ctrl.torch)
                     ctrl.split_calls += 1
                     return ctrl.torch.cat([y0, y1], dim=1)
 

@@ -13,12 +13,18 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ECTO_HOME_DIR/target}"
+
 if command -v apt-get >/dev/null 2>&1; then
-  SUDO=""
-  [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && SUDO="sudo"
-  $SUDO apt-get update -qq || true
-  $SUDO apt-get install -y -qq libvulkan1 mesa-vulkan-drivers pkg-config build-essential git ffmpeg python3-pip || true
+  if [ "${ECTO_FORCE_APT:-0}" = "1" ] || ! command -v ffmpeg >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1 || ! command -v cc >/dev/null 2>&1; then
+    SUDO=""
+    [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && SUDO="sudo"
+    $SUDO apt-get update -qq || true
+    $SUDO apt-get install -y -qq libvulkan1 mesa-vulkan-drivers pkg-config build-essential git ffmpeg python3-pip || true
+  fi
   if command -v nvidia-smi >/dev/null 2>&1 && [ ! -f /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
+    SUDO=""
+    [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && SUDO="sudo"
     $SUDO mkdir -p /usr/share/vulkan/icd.d || true
     printf '{\n  "file_format_version": "1.0.0",\n  "ICD": {\n    "library_path": "libGLX_nvidia.so.0",\n    "api_version": "1.3"\n  }\n}\n' | $SUDO tee /usr/share/vulkan/icd.d/nvidia_icd.json >/dev/null || true
   fi
@@ -40,11 +46,15 @@ pip_install() {
 }
 
 if [ -n "$PY_BIN" ]; then
-  if ! "$PY_BIN" -c "import torch" >/dev/null 2>&1; then
-    pip_install torch || true
+  if [ "${ECTO_FORCE_PIP:-0}" = "1" ] || ! "$PY_BIN" -c "import torch, diffusers, transformers, accelerate, peft, imageio_ffmpeg" >/dev/null 2>&1; then
+    if ! "$PY_BIN" -c "import torch" >/dev/null 2>&1; then
+      pip_install torch || true
+    fi
+    pip_install diffusers transformers accelerate safetensors sentencepiece ftfy imageio imageio-ffmpeg pillow numpy peft hf_transfer || true
+    pip_install torchao || true
+  else
+    echo "      Python video stack already installed (set ECTO_FORCE_PIP=1 to upgrade)."
   fi
-  pip_install diffusers transformers accelerate safetensors sentencepiece ftfy imageio imageio-ffmpeg pillow numpy peft hf_transfer || true
-  pip_install torchao || true
   if [ "${ECTO_SKIP_SAGE:-0}" != "1" ] && command -v nvidia-smi >/dev/null 2>&1 && command -v nvcc >/dev/null 2>&1; then
     GPU_CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
     CC_MAJOR="${GPU_CC%%.*}"
@@ -94,6 +104,7 @@ else
   cp -f "$REPO_SRC_DIR"/tests/*.py "$ECTO_HOME_DIR/tests/" 2>/dev/null || true
   [ -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" ] && cp -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" "$ECTO_HOME_DIR/src/engine/video_runner.py" || true
 fi
+rm -f "$ECTO_HOME_DIR/runtime/patch_video_runner.py"
 
 ECTO_BIN="$(command -v ecto || echo "$HOME/.cargo/bin/ecto")"
 mkdir -p "$HOME/.local/bin"
