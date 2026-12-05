@@ -197,6 +197,18 @@ def _compare_sig(args, extra_args, run_idx: int):
     }
 
 
+def _host_free_ram_gb() -> float:
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    return round(int(line.split()[1]) / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
 def run_ecto_variant(label: str, extra_args: list[str], args, out_dir: Path, run_idx: int, model_path: str, local_only: bool):
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", label).strip("_").lower() or "ecto"
     out_mp4 = out_dir / f"{slug}_r{run_idx}.mp4"
@@ -216,6 +228,7 @@ def run_ecto_variant(label: str, extra_args: list[str], args, out_dir: Path, run
 
     cmd = [
         sys.executable,
+        "-u",
         str(RUNNER),
         "--model",
         model_path,
@@ -239,16 +252,22 @@ def run_ecto_variant(label: str, extra_args: list[str], args, out_dir: Path, run
     ]
     if local_only:
         cmd.append("--local-files-only")
+    print(f"  $ {' '.join(cmd)}", flush=True)
     t0 = time.perf_counter()
     proc = subprocess.run(cmd)
     wall_s = round(time.perf_counter() - t0, 2)
     if proc.returncode != 0 or not metrics_json.exists():
-        reason = f"exit {proc.returncode}" if proc.returncode != 0 else "no metrics JSON"
+        if proc.returncode == -9 or proc.returncode == 137:
+            reason = f"exit {proc.returncode} (Linux OOM kill / out of host RAM)"
+        else:
+            reason = f"exit {proc.returncode}" if proc.returncode != 0 else "no metrics JSON"
+        print(f"  FAILED ({reason}) in {wall_s}s", flush=True)
         return {"label": label, "error": reason, "wall_s": wall_s}
     meta_file.write_text(json.dumps(sig))
     payload = json.loads(metrics_json.read_text())["ecto"]
     payload["label"] = label
     payload["wall_s"] = wall_s
+    print(f"  DONE in {wall_s}s (gen {payload.get('gen_s')}s, load {payload.get('load_s')}s)", flush=True)
     return payload
 
 
@@ -282,7 +301,11 @@ def run_external_variant(spec: str, args, out_dir: Path, run_idx: int):
     poller.join(timeout=1.0)
 
     if proc.returncode != 0 or not out_mp4.exists():
-        reason = f"exit {proc.returncode}" if proc.returncode != 0 else "no output video"
+        if proc.returncode == -9 or proc.returncode == 137:
+            reason = f"exit {proc.returncode} (Linux OOM kill / out of host RAM)"
+        else:
+            reason = f"exit {proc.returncode}" if proc.returncode != 0 else "no output video"
+        print(f"  FAILED ({reason}) in {wall_s}s", flush=True)
         return {"label": label, "error": reason, "wall_s": wall_s}
     return {
         "label": label,
@@ -344,13 +367,17 @@ def main():
     p.add_argument("--width", type=int, default=832)
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--runs", type=int, default=2, help="Run twice by default to separate cold (run 1) vs warm (best/last)")
+    p.add_argument("--runs", type=int, default=None, help="Number of runs per contender (default: 2, or 1 with --quick)")
     p.add_argument("--max-only", action="store_true", help="Run only Ecto Max (2-GPU) and any --external contenders")
+    p.add_argument("--only", default="", help="Only run first reference + contenders matching this substring (case-insensitive)")
     p.add_argument("--quick", action="store_true", help="Fast sanity benchmark (12 steps, 17 frames, 512x320, 1 run unless --runs specified)")
     p.add_argument("--resume", action="store_true", help="Reuse matching completed contender runs in --out")
     p.add_argument("--out", default="ecto_compare")
     p.add_argument("--external", action="append", default=[], help='External contender: "Name=cmd --model {model} ... --output {output}"')
     args = p.parse_args()
+
+    if args.runs is None:
+        args.runs = 1 if args.quick else 2
 
     if args.quick:
         if args.steps == 30:
@@ -364,13 +391,15 @@ def main():
 
     import numpy as np
     try:
-        import torch
-        if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
-            print(
-                "[ecto compare] WARNING: PyTorch sees 0 CUDA GPUs! Running fp32 on CPU will be 50x-100x slower.\n"
-                "               On Kaggle, enable Session Options -> Accelerator -> GPU T4 x2 (or P100).",
-                flush=True,
-            )
+        if shutil.which("nvidia-smi"):
+            smi = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=5)
+            gpu_lines = [ln for ln in smi.stdout.splitlines() if ln.strip().startswith("GPU ")]
+            if not gpu_lines:
+                print(
+                    "[ecto compare] WARNING: nvidia-smi sees 0 CUDA GPUs! Running fp32 on CPU will be 50x-100x slower.\n"
+                    "               On Kaggle, enable Session Options -> Accelerator -> GPU T4 x2 (or P100).",
+                    flush=True,
+                )
     except Exception:
         pass
     runner_mod = _load_runner_module()
@@ -388,6 +417,9 @@ def main():
     ]
     if args.max_only:
         contenders = [c for c in contenders if "max" in c[1]]
+    if args.only.strip():
+        needle = args.only.strip().lower()
+        contenders = [c for c in contenders if c is contenders[0] or needle in c[0].lower()]
 
     summary_rows = []
     json_records = []
@@ -397,7 +429,9 @@ def main():
     total_contenders = len(contenders) + len(args.external)
 
     for idx, (label, flags, gpu_note) in enumerate(contenders, start=1):
-        print(f"\n=== [{idx}/{total_contenders}] {label} [{gpu_note}] ===", flush=True)
+        free_ram = _host_free_ram_gb()
+        ram_note = f" | host RAM free: {free_ram:.2f} GB" if free_ram > 0 else ""
+        print(f"\n=== [{idx}/{total_contenders}] {label} [{gpu_note}{ram_note}] ===", flush=True)
         runs = [run_ecto_variant(label, flags, args, out_dir, i + 1, model_path, local_only) for i in range(max(1, args.runs))]
         valid = [r for r in runs if "error" not in r]
         if not valid:

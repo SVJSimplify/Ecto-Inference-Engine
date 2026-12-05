@@ -21,6 +21,7 @@ What Ecto adds on top of a plain Diffusers call:
 
 import argparse
 import copy
+import gc
 import hashlib
 import inspect
 import json
@@ -519,18 +520,29 @@ def load_pipeline(diffusers_mod, model_ref: str, dtype, skip_attrs=None, local_f
     local_kw = {"local_files_only": True} if (local_files_only or is_local) else {}
     if skip_attrs:
         try:
-            return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, **dkw, **skip_attrs, **local_kw)
+            pipe_obj = diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, **dkw, **skip_attrs, low_cpu_mem_usage=True, **local_kw)
+            gc.collect()
+            return pipe_obj
         except TypeError:
             try:
-                return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, **skip_attrs, **local_kw)
+                pipe_obj = diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, **skip_attrs, low_cpu_mem_usage=True, **local_kw)
+                gc.collect()
+                return pipe_obj
             except Exception:
                 pass
         except Exception:
             pass
     try:
-        return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, **dkw, **local_kw)
+        pipe_obj = diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, **dkw, low_cpu_mem_usage=True, **local_kw)
+        gc.collect()
+        return pipe_obj
     except TypeError:
-        return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, **local_kw)
+        try:
+            pipe_obj = diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, low_cpu_mem_usage=True, **local_kw)
+        except TypeError:
+            pipe_obj = diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, **local_kw)
+        gc.collect()
+        return pipe_obj
 
 
 def detect_family(pipe):
@@ -718,20 +730,26 @@ def _contains_any(mod, targets) -> bool:
     return any(_contains_any(c, targets) for c in getattr(mod, "_modules", {}).values() if c is not None)
 
 
-def _move_module_preserving_shards(mod, target_device, pinned_blocks=None):
+def _move_module_preserving_shards(mod, target_device, pinned_blocks=None, preserve_streamed: bool = True):
+    target_is_cpu = str(target_device) == "cpu"
     if pinned_blocks is None:
         pinned_blocks = getattr(mod, "_ecto_stage1_blocks", None)
-    if not pinned_blocks:
+    skip_blocks = set(pinned_blocks) if pinned_blocks else set()
+    if preserve_streamed and not target_is_cpu:
+        streamed_blocks = getattr(mod, "_ecto_streamed_blocks", None)
+        if streamed_blocks:
+            skip_blocks.update(streamed_blocks)
+    if not skip_blocks:
         mod.to(target_device)
         return
-    if mod in pinned_blocks:
+    if mod in skip_blocks:
         return
-    if not _contains_any(mod, pinned_blocks):
+    if not _contains_any(mod, skip_blocks):
         mod.to(target_device)
         return
     for child in mod._modules.values():
         if child is not None:
-            _move_module_preserving_shards(child, target_device, pinned_blocks)
+            _move_module_preserving_shards(child, target_device, skip_blocks, preserve_streamed=False)
     target_str = str(target_device)
     for param in mod._parameters.values():
         if param is not None and str(param.device) != target_str:
@@ -760,6 +778,19 @@ def _move_pipeline_preserving_shards(pipe, target_device):
         pipe.to(target_device)
 
 
+def _mem_debug_str(torch_mod) -> str:
+    avail_ram = _available_system_ram_gb()
+    parts = [f"ram_avail={avail_ram:.2f}GB" if avail_ram > 0 else "ram_avail=?"]
+    if torch_mod is not None and torch_mod.cuda.is_available():
+        for i in range(torch_mod.cuda.device_count()):
+            try:
+                free_b, _tot_b = torch_mod.cuda.mem_get_info(i)
+                parts.append(f"gpu{i}_free={free_b / GB:.2f}GB")
+            except Exception:
+                pass
+    return " | ".join(parts)
+
+
 def _install_resident_hooks(pipe, torch_mod, device: str):
     """Run text encoders on GPU once during encode_prompt, then keep only denoiser + VAE on GPU."""
     _move_attrs(pipe, (*DENOISER_ATTRS, "vae"), device)
@@ -767,24 +798,44 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
     if orig_encode is not None:
         def resident_encode(*a, **kw):
             te_gb = sum(module_gb(getattr(pipe, attr, None)) for attr in TEXT_ENCODER_ATTRS)
-            parked_denoiser = False
+            parked_attrs = []
             if torch_mod.device(device).type == "cuda":
                 free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
-                if te_gb + 1.0 >= free_gb:
-                    _move_attrs(pipe, DENOISER_ATTRS, "cpu")
+                if te_gb + 1.5 >= free_gb:
+                    for attr in (*DENOISER_ATTRS, "vae"):
+                        if getattr(pipe, attr, None) is not None:
+                            _move_attrs(pipe, (attr,), "cpu")
+                            parked_attrs.append(attr)
                     torch_mod.cuda.empty_cache()
-                    parked_denoiser = True
                 free_after = torch_mod.cuda.mem_get_info(0)[0] / GB
-                if te_gb + 0.75 < free_after:
+                if te_gb + 0.5 < free_after:
                     _move_attrs(pipe, TEXT_ENCODER_ATTRS, device)
             try:
                 return orig_encode(*a, **kw)
             finally:
-                _move_attrs(pipe, TEXT_ENCODER_ATTRS, "cpu")
-                if torch_mod.device(device).type == "cuda":
-                    torch_mod.cuda.empty_cache()
-                if parked_denoiser:
-                    _move_attrs(pipe, DENOISER_ATTRS, device)
+                avail_ram = _available_system_ram_gb()
+                # Release large (>=4GB) spent text encoders directly instead of copying 10+ GB back into CPU RAM.
+                if te_gb >= 4.0 or (0 < avail_ram < 14.0 and te_gb >= 1.5):
+                    released = []
+                    for attr in TEXT_ENCODER_ATTRS:
+                        if getattr(pipe, attr, None) is not None:
+                            try:
+                                setattr(pipe, attr, None)
+                                released.append(attr)
+                            except Exception:
+                                pass
+                    gc.collect()
+                    if torch_mod.device(device).type == "cuda":
+                        torch_mod.cuda.empty_cache()
+                    if released:
+                        log(f"Released {', '.join(released)} ({te_gb:.2f} GB) after prompt encoding ({_mem_debug_str(torch_mod)})")
+                else:
+                    _move_attrs(pipe, TEXT_ENCODER_ATTRS, "cpu")
+                    gc.collect()
+                    if torch_mod.device(device).type == "cuda":
+                        torch_mod.cuda.empty_cache()
+                if parked_attrs:
+                    _move_attrs(pipe, tuple(parked_attrs), device)
 
         resident_encode.__wrapped__ = getattr(orig_encode, "__wrapped__", orig_encode)
         pipe.encode_prompt = resident_encode
@@ -845,6 +896,7 @@ class AsyncPredictiveStreamer:
         self.streamed_blocks = n_blocks - pinned
         streamed_set = set(range(pinned, n_blocks))
 
+        denoiser._ecto_streamed_blocks = {block_list[idx] for idx in streamed_set}
         for idx in range(pinned):
             block_list[idx].to(device)
         for idx in streamed_set:
@@ -1998,6 +2050,8 @@ def prepare_dual_device(pipe, plan: str, args, hw, torch_mod):
     replica = copy.deepcopy(denoiser).to(dev2)
     _move_extra_tensors(replica, dev2, torch_mod)
     replica.eval()
+    if torch_mod.cuda.is_available():
+        torch_mod.cuda.empty_cache()
     return DualDeviceCFG(torch_mod, replica, devices[1], use_cache_context=hasattr(replica, "cache_context"))
 
 
@@ -2675,6 +2729,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     skip_te = _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype) if mode == "ecto" else None
     if skip_te:
         log("Prompt cache hit detected; skipping text encoder weights during load.")
+    log(f"Stage 1/3: Loading pipeline ({_mem_debug_str(torch_mod)})")
     pipe = load_pipeline(
         diffusers_mod,
         args.model,
@@ -2683,6 +2738,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         local_files_only=getattr(args, "local_files_only", False),
         fast_shards=(mode == "ecto" and fast_shards_enabled),
     )
+    log(f"Stage 2/3: Pipeline loaded in {time.perf_counter() - t_load0:.1f}s ({_mem_debug_str(torch_mod)})")
     family, spec = detect_family(pipe)
     is_video = is_video_pipeline(pipe)
     want_video = Path(args.output).suffix.lower() in VIDEO_EXTS
@@ -3033,6 +3089,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if shape_note:
             log(f"Adjusted to valid sizes: {shape_note}")
 
+    log(f"Stage 3/3: Running inference ({_mem_debug_str(torch_mod)})")
     if device == "cuda":
         for dev_idx in range(max(1, torch_mod.cuda.device_count())):
             torch_mod.cuda.reset_peak_memory_stats(dev_idx)
@@ -3042,10 +3099,14 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     try:
         with torch_mod.inference_mode(), attn_ctx as active_attn:
             result = pipe(**call_kwargs)
+    except Exception as exc:
+        log(f"Stage 3/3 FAILED after {time.perf_counter() - t_gen0:.1f}s: {exc!r} ({_mem_debug_str(torch_mod)})")
+        raise
     finally:
         timer.restore()
     timer.sync()
     gen_s = time.perf_counter() - t_gen0
+    log(f"Stage 3/3 complete in {gen_s:.1f}s ({_mem_debug_str(torch_mod)})")
 
     if "non_finite_step" in state:
         raise SystemExit(

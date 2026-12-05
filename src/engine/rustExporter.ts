@@ -2866,6 +2866,7 @@ What Ecto adds on top of a plain Diffusers call:
 
 import argparse
 import copy
+import gc
 import hashlib
 import inspect
 import json
@@ -3364,18 +3365,29 @@ def load_pipeline(diffusers_mod, model_ref: str, dtype, skip_attrs=None, local_f
     local_kw = {"local_files_only": True} if (local_files_only or is_local) else {}
     if skip_attrs:
         try:
-            return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, **dkw, **skip_attrs, **local_kw)
+            pipe_obj = diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, **dkw, **skip_attrs, low_cpu_mem_usage=True, **local_kw)
+            gc.collect()
+            return pipe_obj
         except TypeError:
             try:
-                return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, **skip_attrs, **local_kw)
+                pipe_obj = diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, **skip_attrs, low_cpu_mem_usage=True, **local_kw)
+                gc.collect()
+                return pipe_obj
             except Exception:
                 pass
         except Exception:
             pass
     try:
-        return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, **dkw, **local_kw)
+        pipe_obj = diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, **dkw, low_cpu_mem_usage=True, **local_kw)
+        gc.collect()
+        return pipe_obj
     except TypeError:
-        return diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, **local_kw)
+        try:
+            pipe_obj = diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, low_cpu_mem_usage=True, **local_kw)
+        except TypeError:
+            pipe_obj = diffusers_mod.DiffusionPipeline.from_pretrained(resolved_ref, torch_dtype=dtype, **local_kw)
+        gc.collect()
+        return pipe_obj
 
 
 def detect_family(pipe):
@@ -3563,20 +3575,26 @@ def _contains_any(mod, targets) -> bool:
     return any(_contains_any(c, targets) for c in getattr(mod, "_modules", {}).values() if c is not None)
 
 
-def _move_module_preserving_shards(mod, target_device, pinned_blocks=None):
+def _move_module_preserving_shards(mod, target_device, pinned_blocks=None, preserve_streamed: bool = True):
+    target_is_cpu = str(target_device) == "cpu"
     if pinned_blocks is None:
         pinned_blocks = getattr(mod, "_ecto_stage1_blocks", None)
-    if not pinned_blocks:
+    skip_blocks = set(pinned_blocks) if pinned_blocks else set()
+    if preserve_streamed and not target_is_cpu:
+        streamed_blocks = getattr(mod, "_ecto_streamed_blocks", None)
+        if streamed_blocks:
+            skip_blocks.update(streamed_blocks)
+    if not skip_blocks:
         mod.to(target_device)
         return
-    if mod in pinned_blocks:
+    if mod in skip_blocks:
         return
-    if not _contains_any(mod, pinned_blocks):
+    if not _contains_any(mod, skip_blocks):
         mod.to(target_device)
         return
     for child in mod._modules.values():
         if child is not None:
-            _move_module_preserving_shards(child, target_device, pinned_blocks)
+            _move_module_preserving_shards(child, target_device, skip_blocks, preserve_streamed=False)
     target_str = str(target_device)
     for param in mod._parameters.values():
         if param is not None and str(param.device) != target_str:
@@ -3605,6 +3623,19 @@ def _move_pipeline_preserving_shards(pipe, target_device):
         pipe.to(target_device)
 
 
+def _mem_debug_str(torch_mod) -> str:
+    avail_ram = _available_system_ram_gb()
+    parts = [f"ram_avail={avail_ram:.2f}GB" if avail_ram > 0 else "ram_avail=?"]
+    if torch_mod is not None and torch_mod.cuda.is_available():
+        for i in range(torch_mod.cuda.device_count()):
+            try:
+                free_b, _tot_b = torch_mod.cuda.mem_get_info(i)
+                parts.append(f"gpu{i}_free={free_b / GB:.2f}GB")
+            except Exception:
+                pass
+    return " | ".join(parts)
+
+
 def _install_resident_hooks(pipe, torch_mod, device: str):
     """Run text encoders on GPU once during encode_prompt, then keep only denoiser + VAE on GPU."""
     _move_attrs(pipe, (*DENOISER_ATTRS, "vae"), device)
@@ -3612,24 +3643,44 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
     if orig_encode is not None:
         def resident_encode(*a, **kw):
             te_gb = sum(module_gb(getattr(pipe, attr, None)) for attr in TEXT_ENCODER_ATTRS)
-            parked_denoiser = False
+            parked_attrs = []
             if torch_mod.device(device).type == "cuda":
                 free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
-                if te_gb + 1.0 >= free_gb:
-                    _move_attrs(pipe, DENOISER_ATTRS, "cpu")
+                if te_gb + 1.5 >= free_gb:
+                    for attr in (*DENOISER_ATTRS, "vae"):
+                        if getattr(pipe, attr, None) is not None:
+                            _move_attrs(pipe, (attr,), "cpu")
+                            parked_attrs.append(attr)
                     torch_mod.cuda.empty_cache()
-                    parked_denoiser = True
                 free_after = torch_mod.cuda.mem_get_info(0)[0] / GB
-                if te_gb + 0.75 < free_after:
+                if te_gb + 0.5 < free_after:
                     _move_attrs(pipe, TEXT_ENCODER_ATTRS, device)
             try:
                 return orig_encode(*a, **kw)
             finally:
-                _move_attrs(pipe, TEXT_ENCODER_ATTRS, "cpu")
-                if torch_mod.device(device).type == "cuda":
-                    torch_mod.cuda.empty_cache()
-                if parked_denoiser:
-                    _move_attrs(pipe, DENOISER_ATTRS, device)
+                avail_ram = _available_system_ram_gb()
+                # Release large (>=4GB) spent text encoders directly instead of copying 10+ GB back into CPU RAM.
+                if te_gb >= 4.0 or (0 < avail_ram < 14.0 and te_gb >= 1.5):
+                    released = []
+                    for attr in TEXT_ENCODER_ATTRS:
+                        if getattr(pipe, attr, None) is not None:
+                            try:
+                                setattr(pipe, attr, None)
+                                released.append(attr)
+                            except Exception:
+                                pass
+                    gc.collect()
+                    if torch_mod.device(device).type == "cuda":
+                        torch_mod.cuda.empty_cache()
+                    if released:
+                        log(f"Released {', '.join(released)} ({te_gb:.2f} GB) after prompt encoding ({_mem_debug_str(torch_mod)})")
+                else:
+                    _move_attrs(pipe, TEXT_ENCODER_ATTRS, "cpu")
+                    gc.collect()
+                    if torch_mod.device(device).type == "cuda":
+                        torch_mod.cuda.empty_cache()
+                if parked_attrs:
+                    _move_attrs(pipe, tuple(parked_attrs), device)
 
         resident_encode.__wrapped__ = getattr(orig_encode, "__wrapped__", orig_encode)
         pipe.encode_prompt = resident_encode
@@ -3690,6 +3741,7 @@ class AsyncPredictiveStreamer:
         self.streamed_blocks = n_blocks - pinned
         streamed_set = set(range(pinned, n_blocks))
 
+        denoiser._ecto_streamed_blocks = {block_list[idx] for idx in streamed_set}
         for idx in range(pinned):
             block_list[idx].to(device)
         for idx in streamed_set:
@@ -4843,6 +4895,8 @@ def prepare_dual_device(pipe, plan: str, args, hw, torch_mod):
     replica = copy.deepcopy(denoiser).to(dev2)
     _move_extra_tensors(replica, dev2, torch_mod)
     replica.eval()
+    if torch_mod.cuda.is_available():
+        torch_mod.cuda.empty_cache()
     return DualDeviceCFG(torch_mod, replica, devices[1], use_cache_context=hasattr(replica, "cache_context"))
 
 
@@ -5520,6 +5574,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     skip_te = _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype) if mode == "ecto" else None
     if skip_te:
         log("Prompt cache hit detected; skipping text encoder weights during load.")
+    log(f"Stage 1/3: Loading pipeline ({_mem_debug_str(torch_mod)})")
     pipe = load_pipeline(
         diffusers_mod,
         args.model,
@@ -5528,6 +5583,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         local_files_only=getattr(args, "local_files_only", False),
         fast_shards=(mode == "ecto" and fast_shards_enabled),
     )
+    log(f"Stage 2/3: Pipeline loaded in {time.perf_counter() - t_load0:.1f}s ({_mem_debug_str(torch_mod)})")
     family, spec = detect_family(pipe)
     is_video = is_video_pipeline(pipe)
     want_video = Path(args.output).suffix.lower() in VIDEO_EXTS
@@ -5878,6 +5934,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if shape_note:
             log(f"Adjusted to valid sizes: {shape_note}")
 
+    log(f"Stage 3/3: Running inference ({_mem_debug_str(torch_mod)})")
     if device == "cuda":
         for dev_idx in range(max(1, torch_mod.cuda.device_count())):
             torch_mod.cuda.reset_peak_memory_stats(dev_idx)
@@ -5887,10 +5944,14 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     try:
         with torch_mod.inference_mode(), attn_ctx as active_attn:
             result = pipe(**call_kwargs)
+    except Exception as exc:
+        log(f"Stage 3/3 FAILED after {time.perf_counter() - t_gen0:.1f}s: {exc!r} ({_mem_debug_str(torch_mod)})")
+        raise
     finally:
         timer.restore()
     timer.sync()
     gen_s = time.perf_counter() - t_gen0
+    log(f"Stage 3/3 complete in {gen_s:.1f}s ({_mem_debug_str(torch_mod)})")
 
     if "non_finite_step" in state:
         raise SystemExit(
@@ -6343,16 +6404,29 @@ def _bench_sig(args, extra):
     }
 
 
-def run_config(label, extra, args, out_dir: Path, model_path: str, local_only: bool):
+def _host_free_ram_gb() -> float:
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    return round(int(line.split()[1]) / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def run_config(label, extra, args, out_dir: Path, model_path: str, local_only: bool, idx: int = 0, total: int = 0):
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", label).strip("_").lower()
     out = out_dir / f"{slug}.mp4"
     metrics = out_dir / f"{slug}.json"
     meta_file = out_dir / f"{slug}.meta.json"
     sig = _bench_sig(args, extra)
+    prefix = f"[{idx}/{total}] " if total > 0 else ""
     if getattr(args, "resume", False) and metrics.exists() and out.exists() and meta_file.exists():
         try:
             if json.loads(meta_file.read_text()) == sig:
-                print(f"\n### {label} [resumed from {metrics.name}]", flush=True)
+                print(f"\n### {prefix}{label} [resumed from {metrics.name}]", flush=True)
                 data = json.loads(metrics.read_text())["ecto"]
                 data["label"] = label
                 return data
@@ -6360,23 +6434,30 @@ def run_config(label, extra, args, out_dir: Path, model_path: str, local_only: b
             pass
 
     cmd = [
-        sys.executable, str(RUNNER), "--model", model_path, "--prompt", args.prompt,
+        sys.executable, "-u", str(RUNNER), "--model", model_path, "--prompt", args.prompt,
         "--steps", str(args.steps), "--frames", str(args.frames),
         "--width", str(args.width), "--height", str(args.height),
         "--seed", str(args.seed), "--output", str(out), "--metrics-json", str(metrics), *extra,
     ]
     if local_only:
         cmd.append("--local-files-only")
-    print(f"\n### {label}\n$ {' '.join(cmd)}", flush=True)
+    free_ram = _host_free_ram_gb()
+    ram_note = f" (host RAM free: {free_ram:.2f} GB)" if free_ram > 0 else ""
+    print(f"\n### {prefix}{label}{ram_note}\n$ {' '.join(cmd)}", flush=True)
     proc = subprocess.run(cmd)
     if proc.returncode != 0 or not metrics.exists():
-        reason = f"exit {proc.returncode}"
+        if proc.returncode == -9 or proc.returncode == 137:
+            reason = f"exit {proc.returncode} (Linux OOM kill / out of host RAM)"
+        else:
+            reason = f"exit {proc.returncode}"
         if proc.returncode == 0 and not metrics.exists():
             reason = "no metrics JSON written"
+        print(f"[ecto bench] {prefix}{label} FAILED: {reason}", flush=True)
         return {"label": label, "error": reason}
     meta_file.write_text(json.dumps(sig))
     data = json.loads(metrics.read_text())["ecto"]
     data["label"] = label
+    print(f"[ecto bench] {prefix}{label} OK: {data.get('gen_s')}s (load {data.get('load_s')}s)", flush=True)
     return data
 
 
@@ -6436,6 +6517,7 @@ def main():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default="ecto_bench")
     p.add_argument("--max-only", action="store_true", help="Run only plain reference + 2-GPU max configs")
+    p.add_argument("--only", default="", help="Only run plain reference + configs matching this substring (case-insensitive)")
     p.add_argument("--quick", action="store_true", help="Fast sanity benchmark (12 steps, 17 frames, 512x320)")
     p.add_argument("--resume", action="store_true", help="Reuse matching completed variants in --out instead of rerunning")
     p.add_argument("--include-bf16", action="store_true")
@@ -6452,14 +6534,17 @@ def main():
             args.height = 320
 
     import numpy as np
+    import shutil
     try:
-        import torch
-        if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
-            print(
-                "[ecto bench] WARNING: PyTorch sees 0 CUDA GPUs! Running fp32 on CPU will be 50x-100x slower.\n"
-                "             On Kaggle, enable Session Options -> Accelerator -> GPU T4 x2 (or P100).",
-                flush=True,
-            )
+        if shutil.which("nvidia-smi"):
+            smi = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=5)
+            gpu_lines = [ln for ln in smi.stdout.splitlines() if ln.strip().startswith("GPU ")]
+            if not gpu_lines:
+                print(
+                    "[ecto bench] WARNING: nvidia-smi sees 0 CUDA GPUs! Running fp32 on CPU will be 50x-100x slower.\n"
+                    "             On Kaggle, enable Session Options -> Accelerator -> GPU T4 x2 (or P100).",
+                    flush=True,
+                )
     except Exception:
         pass
     runner_mod = _load_runner_module()
@@ -6471,12 +6556,16 @@ def main():
     configs = list(CONFIGS)
     if args.max_only:
         configs = [c for c in configs if c[0].startswith("plain") or "--mode" in c[1] and "max" in c[1]]
+    if args.only.strip():
+        needle = args.only.strip().lower()
+        configs = [c for c in configs if c[0].startswith("plain") or needle in c[0].lower()]
     if args.include_bf16:
         configs.append(("model-card recipe (bf16, no cache, 1 GPU)", ["--mode", "balanced", "--cache", "off", "--precision", "bf16"]))
 
     results = []
-    for label, extra in configs:
-        results.append(run_config(label, extra, args, out_dir, model_path, local_only))
+    total_cfg = len(configs)
+    for idx, (label, extra) in enumerate(configs, start=1):
+        results.append(run_config(label, extra, args, out_dir, model_path, local_only, idx=idx, total=total_cfg))
         table = render_table(results, args, compute_video_metrics, resolve_ffmpeg_bin, np)
         (out_dir / "results.md").write_text(table)
         (out_dir / "results.json").write_text(json.dumps(results, indent=2))
@@ -6689,6 +6778,18 @@ def _compare_sig(args, extra_args, run_idx: int):
     }
 
 
+def _host_free_ram_gb() -> float:
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    return round(int(line.split()[1]) / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
 def run_ecto_variant(label: str, extra_args: list[str], args, out_dir: Path, run_idx: int, model_path: str, local_only: bool):
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", label).strip("_").lower() or "ecto"
     out_mp4 = out_dir / f"{slug}_r{run_idx}.mp4"
@@ -6708,6 +6809,7 @@ def run_ecto_variant(label: str, extra_args: list[str], args, out_dir: Path, run
 
     cmd = [
         sys.executable,
+        "-u",
         str(RUNNER),
         "--model",
         model_path,
@@ -6731,16 +6833,22 @@ def run_ecto_variant(label: str, extra_args: list[str], args, out_dir: Path, run
     ]
     if local_only:
         cmd.append("--local-files-only")
+    print(f"  $ {' '.join(cmd)}", flush=True)
     t0 = time.perf_counter()
     proc = subprocess.run(cmd)
     wall_s = round(time.perf_counter() - t0, 2)
     if proc.returncode != 0 or not metrics_json.exists():
-        reason = f"exit {proc.returncode}" if proc.returncode != 0 else "no metrics JSON"
+        if proc.returncode == -9 or proc.returncode == 137:
+            reason = f"exit {proc.returncode} (Linux OOM kill / out of host RAM)"
+        else:
+            reason = f"exit {proc.returncode}" if proc.returncode != 0 else "no metrics JSON"
+        print(f"  FAILED ({reason}) in {wall_s}s", flush=True)
         return {"label": label, "error": reason, "wall_s": wall_s}
     meta_file.write_text(json.dumps(sig))
     payload = json.loads(metrics_json.read_text())["ecto"]
     payload["label"] = label
     payload["wall_s"] = wall_s
+    print(f"  DONE in {wall_s}s (gen {payload.get('gen_s')}s, load {payload.get('load_s')}s)", flush=True)
     return payload
 
 
@@ -6774,7 +6882,11 @@ def run_external_variant(spec: str, args, out_dir: Path, run_idx: int):
     poller.join(timeout=1.0)
 
     if proc.returncode != 0 or not out_mp4.exists():
-        reason = f"exit {proc.returncode}" if proc.returncode != 0 else "no output video"
+        if proc.returncode == -9 or proc.returncode == 137:
+            reason = f"exit {proc.returncode} (Linux OOM kill / out of host RAM)"
+        else:
+            reason = f"exit {proc.returncode}" if proc.returncode != 0 else "no output video"
+        print(f"  FAILED ({reason}) in {wall_s}s", flush=True)
         return {"label": label, "error": reason, "wall_s": wall_s}
     return {
         "label": label,
@@ -6836,13 +6948,17 @@ def main():
     p.add_argument("--width", type=int, default=832)
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--runs", type=int, default=2, help="Run twice by default to separate cold (run 1) vs warm (best/last)")
+    p.add_argument("--runs", type=int, default=None, help="Number of runs per contender (default: 2, or 1 with --quick)")
     p.add_argument("--max-only", action="store_true", help="Run only Ecto Max (2-GPU) and any --external contenders")
+    p.add_argument("--only", default="", help="Only run first reference + contenders matching this substring (case-insensitive)")
     p.add_argument("--quick", action="store_true", help="Fast sanity benchmark (12 steps, 17 frames, 512x320, 1 run unless --runs specified)")
     p.add_argument("--resume", action="store_true", help="Reuse matching completed contender runs in --out")
     p.add_argument("--out", default="ecto_compare")
     p.add_argument("--external", action="append", default=[], help='External contender: "Name=cmd --model {model} ... --output {output}"')
     args = p.parse_args()
+
+    if args.runs is None:
+        args.runs = 1 if args.quick else 2
 
     if args.quick:
         if args.steps == 30:
@@ -6856,13 +6972,15 @@ def main():
 
     import numpy as np
     try:
-        import torch
-        if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
-            print(
-                "[ecto compare] WARNING: PyTorch sees 0 CUDA GPUs! Running fp32 on CPU will be 50x-100x slower.\n"
-                "               On Kaggle, enable Session Options -> Accelerator -> GPU T4 x2 (or P100).",
-                flush=True,
-            )
+        if shutil.which("nvidia-smi"):
+            smi = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=5)
+            gpu_lines = [ln for ln in smi.stdout.splitlines() if ln.strip().startswith("GPU ")]
+            if not gpu_lines:
+                print(
+                    "[ecto compare] WARNING: nvidia-smi sees 0 CUDA GPUs! Running fp32 on CPU will be 50x-100x slower.\n"
+                    "               On Kaggle, enable Session Options -> Accelerator -> GPU T4 x2 (or P100).",
+                    flush=True,
+                )
     except Exception:
         pass
     runner_mod = _load_runner_module()
@@ -6880,6 +6998,9 @@ def main():
     ]
     if args.max_only:
         contenders = [c for c in contenders if "max" in c[1]]
+    if args.only.strip():
+        needle = args.only.strip().lower()
+        contenders = [c for c in contenders if c is contenders[0] or needle in c[0].lower()]
 
     summary_rows = []
     json_records = []
@@ -6889,7 +7010,9 @@ def main():
     total_contenders = len(contenders) + len(args.external)
 
     for idx, (label, flags, gpu_note) in enumerate(contenders, start=1):
-        print(f"\n=== [{idx}/{total_contenders}] {label} [{gpu_note}] ===", flush=True)
+        free_ram = _host_free_ram_gb()
+        ram_note = f" | host RAM free: {free_ram:.2f} GB" if free_ram > 0 else ""
+        print(f"\n=== [{idx}/{total_contenders}] {label} [{gpu_note}{ram_note}] ===", flush=True)
         runs = [run_ecto_variant(label, flags, args, out_dir, i + 1, model_path, local_only) for i in range(max(1, args.runs))]
         valid = [r for r in runs if "error" not in r]
         if not valid:

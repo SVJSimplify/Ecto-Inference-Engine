@@ -189,16 +189,29 @@ def _bench_sig(args, extra):
     }
 
 
-def run_config(label, extra, args, out_dir: Path, model_path: str, local_only: bool):
+def _host_free_ram_gb() -> float:
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    return round(int(line.split()[1]) / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def run_config(label, extra, args, out_dir: Path, model_path: str, local_only: bool, idx: int = 0, total: int = 0):
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", label).strip("_").lower()
     out = out_dir / f"{slug}.mp4"
     metrics = out_dir / f"{slug}.json"
     meta_file = out_dir / f"{slug}.meta.json"
     sig = _bench_sig(args, extra)
+    prefix = f"[{idx}/{total}] " if total > 0 else ""
     if getattr(args, "resume", False) and metrics.exists() and out.exists() and meta_file.exists():
         try:
             if json.loads(meta_file.read_text()) == sig:
-                print(f"\n### {label} [resumed from {metrics.name}]", flush=True)
+                print(f"\n### {prefix}{label} [resumed from {metrics.name}]", flush=True)
                 data = json.loads(metrics.read_text())["ecto"]
                 data["label"] = label
                 return data
@@ -206,23 +219,30 @@ def run_config(label, extra, args, out_dir: Path, model_path: str, local_only: b
             pass
 
     cmd = [
-        sys.executable, str(RUNNER), "--model", model_path, "--prompt", args.prompt,
+        sys.executable, "-u", str(RUNNER), "--model", model_path, "--prompt", args.prompt,
         "--steps", str(args.steps), "--frames", str(args.frames),
         "--width", str(args.width), "--height", str(args.height),
         "--seed", str(args.seed), "--output", str(out), "--metrics-json", str(metrics), *extra,
     ]
     if local_only:
         cmd.append("--local-files-only")
-    print(f"\n### {label}\n$ {' '.join(cmd)}", flush=True)
+    free_ram = _host_free_ram_gb()
+    ram_note = f" (host RAM free: {free_ram:.2f} GB)" if free_ram > 0 else ""
+    print(f"\n### {prefix}{label}{ram_note}\n$ {' '.join(cmd)}", flush=True)
     proc = subprocess.run(cmd)
     if proc.returncode != 0 or not metrics.exists():
-        reason = f"exit {proc.returncode}"
+        if proc.returncode == -9 or proc.returncode == 137:
+            reason = f"exit {proc.returncode} (Linux OOM kill / out of host RAM)"
+        else:
+            reason = f"exit {proc.returncode}"
         if proc.returncode == 0 and not metrics.exists():
             reason = "no metrics JSON written"
+        print(f"[ecto bench] {prefix}{label} FAILED: {reason}", flush=True)
         return {"label": label, "error": reason}
     meta_file.write_text(json.dumps(sig))
     data = json.loads(metrics.read_text())["ecto"]
     data["label"] = label
+    print(f"[ecto bench] {prefix}{label} OK: {data.get('gen_s')}s (load {data.get('load_s')}s)", flush=True)
     return data
 
 
@@ -282,6 +302,7 @@ def main():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default="ecto_bench")
     p.add_argument("--max-only", action="store_true", help="Run only plain reference + 2-GPU max configs")
+    p.add_argument("--only", default="", help="Only run plain reference + configs matching this substring (case-insensitive)")
     p.add_argument("--quick", action="store_true", help="Fast sanity benchmark (12 steps, 17 frames, 512x320)")
     p.add_argument("--resume", action="store_true", help="Reuse matching completed variants in --out instead of rerunning")
     p.add_argument("--include-bf16", action="store_true")
@@ -298,14 +319,17 @@ def main():
             args.height = 320
 
     import numpy as np
+    import shutil
     try:
-        import torch
-        if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
-            print(
-                "[ecto bench] WARNING: PyTorch sees 0 CUDA GPUs! Running fp32 on CPU will be 50x-100x slower.\n"
-                "             On Kaggle, enable Session Options -> Accelerator -> GPU T4 x2 (or P100).",
-                flush=True,
-            )
+        if shutil.which("nvidia-smi"):
+            smi = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=5)
+            gpu_lines = [ln for ln in smi.stdout.splitlines() if ln.strip().startswith("GPU ")]
+            if not gpu_lines:
+                print(
+                    "[ecto bench] WARNING: nvidia-smi sees 0 CUDA GPUs! Running fp32 on CPU will be 50x-100x slower.\n"
+                    "             On Kaggle, enable Session Options -> Accelerator -> GPU T4 x2 (or P100).",
+                    flush=True,
+                )
     except Exception:
         pass
     runner_mod = _load_runner_module()
@@ -317,12 +341,16 @@ def main():
     configs = list(CONFIGS)
     if args.max_only:
         configs = [c for c in configs if c[0].startswith("plain") or "--mode" in c[1] and "max" in c[1]]
+    if args.only.strip():
+        needle = args.only.strip().lower()
+        configs = [c for c in configs if c[0].startswith("plain") or needle in c[0].lower()]
     if args.include_bf16:
         configs.append(("model-card recipe (bf16, no cache, 1 GPU)", ["--mode", "balanced", "--cache", "off", "--precision", "bf16"]))
 
     results = []
-    for label, extra in configs:
-        results.append(run_config(label, extra, args, out_dir, model_path, local_only))
+    total_cfg = len(configs)
+    for idx, (label, extra) in enumerate(configs, start=1):
+        results.append(run_config(label, extra, args, out_dir, model_path, local_only, idx=idx, total=total_cfg))
         table = render_table(results, args, compute_video_metrics, resolve_ffmpeg_bin, np)
         (out_dir / "results.md").write_text(table)
         (out_dir / "results.json").write_text(json.dumps(results, indent=2))
