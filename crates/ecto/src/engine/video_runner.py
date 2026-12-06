@@ -4451,14 +4451,15 @@ CAUSVID_LORA = "Kijai/WanVideo_comfy::Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank
 PRESETS = {
     "fast": {  # ~53 s: sharpest and fastest, but a glossy CG look on natural scenes
         "lora": CAUSVID_LORA, "lora_scale": 0.95, "steps": 8, "guidance_scale": 1.0, "cache": "off", "vae": "tiny",
+        "text_encoder": "int8",
     },
     "balanced": {  # ~70 s: CausVid at 0.6 + light CFG on the first 3 steps; natural look
         "lora": CAUSVID_LORA, "lora_scale": 0.6, "steps": 8, "guidance_scale": 1.5, "cfg_steps": 3,
-        "cache": "off", "vae": "tiny",
+        "cache": "off", "vae": "tiny", "text_encoder": "int8",
     },
     "turbo": {  # ~10 s target on T4 (server mode / cached prompt): half-size CausVid + light VAE + upscale
         "lora": CAUSVID_LORA, "lora_scale": 0.95, "steps": 8, "guidance_scale": 1.0, "cache": "off", "vae": "tiny",
-        "upscale": 2, "upscaler": "esrgan",
+        "upscale": 2, "upscaler": "esrgan", "text_encoder": "int8",
     },
     "quality": {  # T4, 1 GPU: FBC 0.15 + compile + full fp16 VAE = 169 s at 99.2% SSIM vs plain (= the defaults)
         "cache": "fbc", "cache_threshold": 0.15, "vae": "full", "compile": "auto",

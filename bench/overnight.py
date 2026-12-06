@@ -176,7 +176,7 @@ def run_serve(stage_dir, model, label, extra, timeout):
     log(f"{label}: {len(walls)} jobs, per-job wall {walls}")
 
 
-def summarize(out):
+def summarize(out, final=False):
     lines = ["# Ecto overnight benchmark", "",
              f"Prompt: {PROMPT!r}; 832x480, 33 frames, 30 steps, seed 42. Times exclude model loading.", ""]
     for stage, (model, rounds) in STAGES.items():
@@ -209,7 +209,8 @@ def summarize(out):
                          f"{m.get('frames')} | {sim if sim is not None else '–'} | {m.get('peak_vram_mb')} | {'; '.join(notes)[:300]} |")
         lines.append("")
     (out / "SUMMARY.md").write_text("\n".join(lines))
-    print("\n".join(lines))
+    if final:
+        print("\n".join(lines))
 
 
 def main():
@@ -256,7 +257,7 @@ def main():
                 iio.imwrite(image, iio.imread(sd / f"{label}.mp4")[0])
                 log(f"Saved image-to-video input: {image}")
             summarize(out)
-    summarize(out)
+    summarize(out, final=True)
     log(f"Finished. Summary: {out / 'SUMMARY.md'}")
 
 

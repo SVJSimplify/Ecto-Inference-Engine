@@ -96,12 +96,12 @@ python ~/.ecto/repo/crates/ecto/src/engine/video_runner.py \
 
 | Preset | What it sets | Look |
 |---|---|---|
-| `turbo` | `fast` at half width/height, then Real-ESRGAN x2 upscale (target ~10 s on T4 with a cached prompt; benchmark pending) | previews/drafts; softer, upscaler look |
+| `turbo` | `fast` at half width/height, then Real-ESRGAN x2 upscale. T4: 39 s on a new prompt with the full text encoder; ~14 s with a cached prompt | previews/drafts; softer, upscaler look |
 | `fast` | CausVid LoRA 0.95, 8 steps, no CFG, light VAE | sharpest, glossy/CG on natural scenes |
 | `balanced` | CausVid LoRA 0.6, 8 steps, CFG 1.5 on the first 3 steps only, light VAE | natural, recommended |
 | `quality` | Step skip (FBC 0.15), full fp16 VAE, auto compile (= the defaults) | closest to plain Wan (99.2% SSIM) |
 
-With no flags at all you get the `quality` settings. Flags you pass yourself override the preset. `fast` and `balanced` need Wan2.1 T2V 1.3B; `quality`
+`turbo`, `fast` and `balanced` also use the int8 text encoder (T4: text encoding 23 s -> 4 s; same visual quality, a slightly different take on the prompt). With no flags at all you get the `quality` settings. Flags you pass yourself override the preset. `fast` and `balanced` need Wan2.1 T2V 1.3B; `quality`
 works with any supported model.
 
 ### Server mode
