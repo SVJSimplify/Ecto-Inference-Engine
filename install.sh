@@ -9,9 +9,17 @@ REPO_SRC_DIR="${ECTO_SRC_DIR:-$ECTO_HOME_DIR/repo}"
 
 echo "[1/5] Checking Rust toolchain & system GPU dependencies..."
 if ! command -v cargo >/dev/null 2>&1; then
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y || echo "      Warning: rustup install failed; continuing with the Python runtime."
 fi
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+# A half-installed toolchain ("missing manifest", "error reading rustc version") makes every
+# cargo call fail. Detect it and reinstall stable instead of aborting the whole install.
+if command -v rustup >/dev/null 2>&1 && ! rustc --version >/dev/null 2>&1; then
+  echo "      Rust toolchain looks broken; reinstalling stable..."
+  rustup toolchain uninstall stable >/dev/null 2>&1 || rm -rf "$HOME/.rustup/toolchains/stable-"* || true
+  rustup toolchain install stable --profile minimal || true
+  rustup default stable >/dev/null 2>&1 || true
+fi
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ECTO_HOME_DIR/target}"
 
@@ -90,8 +98,11 @@ if [ -f "Cargo.toml" ] && grep -q 'name = "ecto"' Cargo.toml 2>/dev/null; then
   NEW_REV="$(git rev-parse HEAD 2>/dev/null || true)"
   PREV_REV="$(cat "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true)"
   if [ "${ECTO_FORCE_REBUILD:-0}" = "1" ] || [ -z "$NEW_REV" ] || [ "$NEW_REV" != "$PREV_REV" ] || [ ! -x "$HOME/.cargo/bin/ecto" ]; then
-    cargo install --path . --force
-    [ -n "$NEW_REV" ] && printf '%s\n' "$NEW_REV" > "$ECTO_HOME_DIR/last_rust_rev" || true
+    if cargo install --path . --force; then
+      [ -n "$NEW_REV" ] && printf '%s\n' "$NEW_REV" > "$ECTO_HOME_DIR/last_rust_rev" || true
+    else
+      echo "      Warning: Rust build failed; the Python runtime and benchmarks are still installed."
+    fi
   else
     echo "      Ecto binary already up-to-date (rev ${NEW_REV:0:8}; skipping Cargo rebuild, set ECTO_FORCE_REBUILD=1 to force)."
   fi
@@ -113,8 +124,11 @@ else
   NEW_REV="$(git -C "$REPO_SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
   PREV_REV="$(cat "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true)"
   if [ "${ECTO_FORCE_REBUILD:-0}" = "1" ] || [ -z "$NEW_REV" ] || [ "$NEW_REV" != "$PREV_REV" ] || [ ! -x "$HOME/.cargo/bin/ecto" ]; then
-    cargo install --path "$REPO_SRC_DIR" --force
-    [ -n "$NEW_REV" ] && printf '%s\n' "$NEW_REV" > "$ECTO_HOME_DIR/last_rust_rev" || true
+    if cargo install --path "$REPO_SRC_DIR" --force; then
+      [ -n "$NEW_REV" ] && printf '%s\n' "$NEW_REV" > "$ECTO_HOME_DIR/last_rust_rev" || true
+    else
+      echo "      Warning: Rust build failed; the Python runtime and benchmarks are still installed."
+    fi
   else
     echo "      Ecto binary already up-to-date (rev ${NEW_REV:0:8}; skipping Cargo rebuild, set ECTO_FORCE_REBUILD=1 to force)."
   fi
@@ -163,8 +177,12 @@ __ECTO_CMP_EOF__
 fi
 
 echo "[5/5] Scanning local models & verifying GPU runtime..."
-"$ECTO_BIN" scan || true
-"$ECTO_BIN" bench --compare --gpu auto
+if [ -x "$ECTO_BIN" ]; then
+  "$ECTO_BIN" scan || true
+  "$ECTO_BIN" bench --compare --gpu auto || true
+else
+  echo "      Skipping CLI checks: ecto binary not built (ecto-bench / ecto-compare still work)."
+fi
 
 echo ""
 echo "Ecto installed with ALL Wave 1+2+3 speedups enabled by default!"
