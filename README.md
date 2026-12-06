@@ -173,6 +173,15 @@ Every run prints stage timings, peak VRAM per GPU and the options used as `ECTO_
 
 ## Benchmarking
 
+**Overnight run (every feature, ~4–5 h on Kaggle 2x T4, resumable):**
+
+```bash
+python bench/overnight.py --out /kaggle/working/overnight          # stages A (Wan2.1 1.3B), B (Wan2.2 TI2V-5B), C (VACE 1.3B)
+python bench/overnight.py --out /kaggle/working/overnight --skip-audio
+```
+
+Re-running skips finished rounds. Results go to `SUMMARY.md` plus one `.json`/`.mp4`/`.log` per round.
+
 **Reproduce everything on a free Kaggle T4:** open [`bench/ecto_t4_reproduce.ipynb`](bench/ecto_t4_reproduce.ipynb)
 in Kaggle (GPU T4 ×2, Internet on) and run all cells (~1.5 h). It installs Ecto, runs both Diffusers
 baselines and the Ecto settings, installs WanGP in a separate environment, runs it with the same

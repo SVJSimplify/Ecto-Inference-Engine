@@ -1,0 +1,264 @@
+"""Ecto overnight benchmark: every feature, one command, resumable.
+
+    python bench/overnight.py --out /kaggle/working/overnight            # ~7 h on Kaggle 2x T4
+    python bench/overnight.py --out ... --stages A                       # one stage only
+    python bench/overnight.py --out ... --skip-audio                     # skip MMAudio (CC-BY-NC weights)
+
+Re-running the same command skips finished rounds, so a Kaggle restart only costs the round in flight.
+Results: <out>/SUMMARY.md (tables per stage), <out>/<stage>/<round>.json and .mp4 per round.
+
+Stages (each downloads its model once; older model caches are deleted when disk runs low):
+  A  Wan2.1 T2V 1.3B: baselines, defaults, extrapolated skipping, int8 text encoder, presets, upscale,
+     VRAM tiers (--vram-limit), interpolation, 81 frames, server mode, audio
+  B  Wan2.2 TI2V-5B: text-to-video, image-to-video, extension, 2 GPUs, 8 GB tier
+  C  Wan2.1 VACE 1.3B: low-VRAM image-to-video and extension
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNNER = ROOT / "crates" / "ecto" / "src" / "engine" / "video_runner.py"
+PROMPT = "A wooden sailboat crossing calm fjord waters at dawn, gentle waves, cinematic"
+SERVE_PROMPTS = [
+    "A golden retriever running fast through a sunny meadow, grass flying, tracking shot",
+    "Close-up of human hands playing a grand piano, fingers pressing keys, soft light",
+    "A crowded city street at night, neon signs, people walking, rain reflections",
+]
+BASE = ["--steps", "30", "--frames", "33", "--width", "832", "--height", "480", "--seed", "42", "--prompt-cache", "off"]
+REF = ["--mode", "balanced", "--cache", "off", "--compile", "off"]
+
+WAN13 = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+TI2V5 = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+VACE13 = "Wan-AI/Wan2.1-VACE-1.3B-diffusers"
+
+# (label, extra args, compare-to-reference). "{IMAGE}" becomes the stage-A first frame.
+STAGES = {
+    "A": (WAN13, [
+        ("ref_plain_fp16vae", REF, False),
+        ("stock_diffusers_fp32vae", ["--mode", "balanced", "--cache", "off", "--compile", "off", "--offload", "model", "--vae-precision", "fp32"], True),
+        ("defaults_1gpu", ["--mode", "balanced"], True),
+        ("defaults_2gpu", ["--mode", "max"], True),
+        ("skip0.20_extrap1.0", ["--mode", "balanced", "--cache-threshold", "0.20", "--cache-extrapolate", "1.0"], True),
+        ("skip0.25_extrap1.0", ["--mode", "balanced", "--cache-threshold", "0.25", "--cache-extrapolate", "1.0"], True),
+        ("skip0.30_extrap1.0", ["--mode", "balanced", "--cache-threshold", "0.30", "--cache-extrapolate", "1.0"], True),
+        ("skip0.20_extrap0.5", ["--mode", "balanced", "--cache-threshold", "0.20", "--cache-extrapolate", "0.5"], True),
+        ("defaults_int8_text_encoder", ["--mode", "balanced", "--text-encoder", "int8"], True),
+        ("preset_turbo", ["--mode", "balanced", "--preset", "turbo"], True),
+        ("preset_fast", ["--mode", "balanced", "--preset", "fast"], True),
+        ("preset_balanced_1gpu", ["--mode", "balanced", "--preset", "balanced"], True),
+        ("preset_balanced_2gpu", ["--mode", "max", "--preset", "balanced"], True),
+        ("defaults_half_size_esrgan", ["--mode", "balanced", "--upscale", "2"], True),
+        ("vram12_defaults", ["--mode", "balanced", "--vram-limit", "12"], True),
+        ("vram8_defaults", ["--mode", "balanced", "--vram-limit", "8"], True),
+        ("vram6_defaults", ["--mode", "balanced", "--vram-limit", "6"], True),
+        ("vram4_defaults", ["--mode", "balanced", "--vram-limit", "4"], True),
+        ("vram4_turbo", ["--mode", "balanced", "--vram-limit", "4", "--preset", "turbo"], True),
+        ("defaults_interp2_grain", ["--mode", "balanced", "--interpolate", "2", "--grain", "0.2"], False),
+        ("defaults_81_frames", ["--mode", "balanced", "--frames", "81"], False),
+        ("SERVE_balanced_x3", ["--mode", "balanced", "--preset", "balanced"], False),
+        ("AUDIO_turbo_mmaudio", ["--mode", "balanced", "--preset", "turbo", "--audio", "mmaudio"], False),
+    ]),
+    "B": (TI2V5, [
+        ("ref_plain_5b", REF, False),
+        ("defaults_5b_1gpu", ["--mode", "balanced"], True),
+        ("defaults_5b_2gpu", ["--mode", "max"], True),
+        ("i2v_5b_defaults", ["--mode", "balanced", "--image", "{IMAGE}"], False),
+        ("i2v_5b_extend1", ["--mode", "balanced", "--image", "{IMAGE}", "--extend", "1"], False),
+        ("vram8_5b_defaults", ["--mode", "balanced", "--vram-limit", "8"], True),
+    ]),
+    "C": (VACE13, [
+        ("vace_i2v_defaults", ["--mode", "balanced", "--image", "{IMAGE}"], False),
+        ("vace_i2v_extend2", ["--mode", "balanced", "--image", "{IMAGE}", "--extend", "2"], False),
+        ("vace_i2v_vram6", ["--mode", "balanced", "--image", "{IMAGE}", "--vram-limit", "6"], False),
+    ]),
+}
+
+
+def base_for(extra):
+    """Presets choose their own step count (e.g. 8 for CausVid), so don't pin --steps for them."""
+    if "--preset" in extra:
+        out, skip = [], False
+        for a in BASE:
+            if skip:
+                skip = False
+                continue
+            if a == "--steps":
+                skip = True
+                continue
+            out.append(a)
+        return out
+    return BASE
+
+
+def log(msg):
+    print(f"[overnight {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def free_disk_gb(path="/"):
+    return shutil.disk_usage(path).free / 1024**3
+
+
+def hf_cache_dir(repo):
+    root = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
+    return root / ("models--" + repo.replace("/", "--"))
+
+
+def make_room(keep_repo, need_gb=45.0):
+    if free_disk_gb() >= need_gb:
+        return
+    for _, (repo, _) in STAGES.items():
+        if repo != keep_repo and hf_cache_dir(repo).exists():
+            log(f"Low disk ({free_disk_gb():.0f} GB free): deleting cached {repo}")
+            shutil.rmtree(hf_cache_dir(repo), ignore_errors=True)
+    te8 = Path(os.environ.get("ECTO_HOME", Path.home() / ".ecto")) / "cache" / "te_int8"
+    if free_disk_gb() < need_gb and te8.exists():
+        shutil.rmtree(te8, ignore_errors=True)
+
+
+def ssim_pct(a_path, b_path):
+    try:
+        import imageio.v3 as iio
+        import numpy as np
+        from skimage.metrics import structural_similarity as ssim
+    except Exception:
+        return None
+    try:
+        A, B = iio.imread(a_path), iio.imread(b_path)
+        if A.shape != B.shape:
+            return None
+        idx = range(0, len(A), 2)
+        return round(100 * float(np.mean([ssim(A[i], B[i], channel_axis=2, data_range=255) for i in idx])), 2)
+    except Exception:
+        return None
+
+
+def run_round(stage_dir, model, label, extra, timeout):
+    out_mp4, out_json = stage_dir / f"{label}.mp4", stage_dir / f"{label}.json"
+    cmd = [sys.executable, "-u", str(RUNNER), "--model", model, "--prompt", PROMPT, *base_for(extra), *extra,
+           "--output", str(out_mp4), "--metrics-json", str(out_json)]
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        tail = (r.stdout + r.stderr)[-3000:]
+        ok = r.returncode == 0 and out_json.is_file()
+    except subprocess.TimeoutExpired as e:
+        ok, tail = False, f"timeout after {timeout}s\n" + str(e.stdout or "")[-1500:]
+    if not ok:
+        out_json.write_text(json.dumps({"error": tail.strip().splitlines()[-1] if tail.strip() else "failed", "log_tail": tail}))
+    (stage_dir / f"{label}.log").write_text(tail)
+    log(f"{label}: {'OK' if ok else 'FAILED'} in {time.time() - t0:.0f}s")
+
+
+def run_serve(stage_dir, model, label, extra, timeout):
+    """Server mode: 3 different prompts through one process (model + text encoder stay loaded)."""
+    jobs = "".join(json.dumps({"prompt": p, "seed": 42 + i, "output": str(stage_dir / f"{label}_{i}.mp4"),
+                               "metrics_json": str(stage_dir / f"{label}_{i}.json")}) + "\n" for i, p in enumerate(SERVE_PROMPTS))
+    cmd = [sys.executable, "-u", str(RUNNER), "--model", model, "--prompt", PROMPT, *base_for(extra), *extra, "--serve",
+           "--output", str(stage_dir / "_unused.mp4")]
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, input=jobs + "quit\n", capture_output=True, text=True, timeout=timeout)
+        out = r.stdout + r.stderr
+    except subprocess.TimeoutExpired as e:
+        out = str(e.stdout or "") + "\ntimeout"
+    walls = [json.loads(l.split(" ", 1)[1])["wall_s"] for l in out.splitlines() if l.startswith("ECTO_JOB_DONE ")]
+    res = {"serve_jobs": len(walls), "job_wall_s": walls, "process_wall_s": round(time.time() - t0, 1)}
+    if len(walls) < len(SERVE_PROMPTS):
+        res["error"] = "not all serve jobs finished"
+    (stage_dir / f"{label}.json").write_text(json.dumps(res))
+    (stage_dir / f"{label}.log").write_text(out[-4000:])
+    log(f"{label}: {len(walls)} jobs, per-job wall {walls}")
+
+
+def summarize(out):
+    lines = ["# Ecto overnight benchmark", "",
+             f"Prompt: {PROMPT!r}; 832x480, 33 frames, 30 steps, seed 42. Times exclude model loading.", ""]
+    for stage, (model, rounds) in STAGES.items():
+        sd = out / stage
+        if not sd.exists():
+            continue
+        ref = sd / f"{rounds[0][0]}.mp4"
+        lines += [f"## Stage {stage}: {model}", "",
+                  "| round | total s | text s | denoise s | decode s | frames | similarity % | peak VRAM MB | notes |",
+                  "|---|---|---|---|---|---|---|---|---|"]
+        for label, _, compare in rounds:
+            f = sd / f"{label}.json"
+            if not f.is_file():
+                continue
+            d = json.loads(f.read_text())
+            if "error" in d and "serve_jobs" not in d:
+                lines.append(f"| {label} | – | – | – | – | – | – | – | FAILED: {d['error'][:120]} |")
+                continue
+            if "serve_jobs" in d:
+                lines.append(f"| {label} | per job: {d['job_wall_s']} | – | – | – | – | – | – | one process, {d['serve_jobs']} jobs, {d['process_wall_s']} s incl. load |")
+                continue
+            m = d.get("ecto") or {}
+            sim = ssim_pct(ref, sd / f"{label}.mp4") if compare and ref.is_file() else None
+            notes = []
+            for key in ("upscale", "post", "audio", "text_encoder", "vram_limit_gb", "cache", "lora"):
+                if m.get(key):
+                    v = m[key]
+                    notes.append(f"{key}={json.dumps(v) if isinstance(v, dict) else v}")
+            lines.append(f"| {label} | {m.get('gen_s')} | {m.get('text_encode_s')} | {m.get('denoise_s')} | {m.get('vae_decode_s')} | "
+                         f"{m.get('frames')} | {sim if sim is not None else '–'} | {m.get('peak_vram_mb')} | {'; '.join(notes)[:300]} |")
+        lines.append("")
+    (out / "SUMMARY.md").write_text("\n".join(lines))
+    print("\n".join(lines))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--out", default="/kaggle/working/overnight")
+    p.add_argument("--stages", default="ABC")
+    p.add_argument("--skip-audio", action="store_true")
+    p.add_argument("--round-timeout", type=int, default=3600)
+    p.add_argument("--models", default="", help=argparse.SUPPRESS)  # testing: A=path,B=path,C=path
+    p.add_argument("--base", default="", help=argparse.SUPPRESS)  # testing: replaces the size/steps args
+    args = p.parse_args()
+    global BASE
+    if args.base:
+        BASE = args.base.split()
+    for pair in filter(None, args.models.split(",")):
+        k, v = pair.split("=", 1)
+        STAGES[k] = (v, STAGES[k][1])
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    image = out / "input_first_frame.png"
+    for stage in args.stages.upper():
+        model, rounds = STAGES[stage]
+        sd = out / stage
+        sd.mkdir(exist_ok=True)
+        make_room(model)
+        log(f"=== Stage {stage}: {model} ({len(rounds)} rounds, {free_disk_gb():.0f} GB disk free) ===")
+        for label, extra, _ in rounds:
+            if (sd / f"{label}.json").is_file() and "error" not in json.loads((sd / f"{label}.json").read_text()):
+                log(f"{label}: done earlier, skipping")
+                continue
+            if label.startswith("AUDIO") and args.skip_audio:
+                continue
+            if "{IMAGE}" in extra and not image.is_file():
+                log(f"{label}: needs stage A's first frame ({image}); run stage A first")
+                continue
+            extra = [str(image) if a == "{IMAGE}" else a for a in extra]
+            if label.startswith("SERVE"):
+                run_serve(sd, model, label, extra, args.round_timeout)
+            else:
+                run_round(sd, model, label, extra, args.round_timeout)
+            if stage == "A" and label == rounds[0][0] and not image.is_file() and (sd / f"{label}.mp4").is_file():
+                import imageio.v3 as iio
+
+                iio.imwrite(image, iio.imread(sd / f"{label}.mp4")[0])
+                log(f"Saved image-to-video input: {image}")
+            summarize(out)
+    summarize(out)
+    log(f"Finished. Summary: {out / 'SUMMARY.md'}")
+
+
+if __name__ == "__main__":
+    main()
