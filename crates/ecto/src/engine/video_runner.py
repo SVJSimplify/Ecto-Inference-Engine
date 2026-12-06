@@ -3243,6 +3243,96 @@ def set_conditioning(pipe, call_kwargs, cond_frames, total_frames: int, width: i
     return 1
 
 
+# ---------------------------------------------------------------- post-processing
+
+
+def interpolate_frames(frames_u8, factor: int, method: str, np_mod):
+    """Insert factor-1 frames between each pair. 'flow' warps both neighbours along OpenCV DIS optical
+    flow and blends them (motion-aware); 'blend' cross-fades (cheap, ghosts on fast motion)."""
+    if factor <= 1 or len(frames_u8) < 2:
+        return frames_u8, None
+    cv2 = None
+    if method == "flow":
+        try:
+            import cv2  # noqa: F811
+        except Exception:
+            log("OpenCV not available; frame interpolation falls back to blending.")
+            method = "blend"
+    out = []
+    if method == "flow":
+        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        h, w = frames_u8[0].shape[:2]
+        gx, gy = np_mod.meshgrid(np_mod.arange(w, dtype=np_mod.float32), np_mod.arange(h, dtype=np_mod.float32))
+    for a, b in zip(frames_u8, frames_u8[1:]):
+        out.append(a)
+        if method == "flow":
+            ga, gb = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY), cv2.cvtColor(b, cv2.COLOR_RGB2GRAY)
+            f_ab, f_ba = dis.calc(ga, gb, None), dis.calc(gb, ga, None)
+        for k in range(1, factor):
+            t = k / factor
+            if method == "flow":
+                wa = cv2.remap(a, gx - t * f_ab[..., 0], gy - t * f_ab[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                wb = cv2.remap(b, gx - (1 - t) * f_ba[..., 0], gy - (1 - t) * f_ba[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                mid = (1 - t) * wa.astype(np_mod.float32) + t * wb.astype(np_mod.float32)
+            else:
+                mid = (1 - t) * a.astype(np_mod.float32) + t * b.astype(np_mod.float32)
+            out.append(np_mod.clip(mid + 0.5, 0, 255).astype(np_mod.uint8))
+    out.append(frames_u8[-1])
+    return out, method
+
+
+def finish_frames(frames_u8, grain: float, sharpen: float, np_mod, pil_image_mod, seed: int = 0):
+    """Optional unsharp mask and film grain (hides the over-smooth AI look)."""
+    if sharpen > 0:
+        from PIL import ImageFilter
+
+        f = ImageFilter.UnsharpMask(radius=1.6, percent=int(60 + 140 * min(1.0, sharpen)), threshold=2)
+        frames_u8 = [np_mod.asarray(pil_image_mod.fromarray(x).filter(f)) for x in frames_u8]
+    if grain > 0:
+        rng = np_mod.random.default_rng(seed)
+        amp = 14.0 * min(1.0, grain)
+        frames_u8 = [
+            np_mod.clip(x.astype(np_mod.float32) + rng.normal(0, amp, x.shape[:2])[..., None], 0, 255).astype(np_mod.uint8)
+            for x in frames_u8
+        ]
+    return frames_u8
+
+
+MMAUDIO_REPO = "https://github.com/hkchengrex/MMAudio.git"
+
+
+def add_audio_mmaudio(video_path: str, prompt: str, duration_s: float) -> dict:
+    """Generate a soundtrack for the finished video with MMAudio (code MIT; weights CC-BY-NC 4.0, so
+    non-commercial only) and mux it into the MP4. Installs MMAudio into ~/.ecto/tools on first use.
+    Never fails the job: on error the silent video is kept and the reason is returned."""
+    import shutil
+    import tempfile
+
+    repo = ecto_home() / "tools" / "MMAudio"
+    t0 = time.perf_counter()
+    try:
+        if not (repo / "demo.py").is_file():
+            log("Installing MMAudio (first use; weights are CC-BY-NC 4.0: non-commercial use only)...")
+            repo.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "clone", "-q", "--depth", "1", MMAUDIO_REPO, str(repo)], check=True)
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", str(repo)], check=True)
+        outdir = Path(tempfile.mkdtemp(prefix="ecto_audio_"))
+        cmd = [sys.executable, "demo.py", f"--duration={duration_s:.2f}", f"--video={Path(video_path).resolve()}",
+               "--prompt", prompt, "--output", str(outdir)]
+        r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1][:200] if (r.stderr or r.stdout) else f"exit {r.returncode}")
+        made = sorted(outdir.rglob("*.mp4"), key=lambda p: p.stat().st_mtime)
+        if not made:
+            raise RuntimeError("MMAudio produced no video")
+        shutil.move(str(made[-1]), video_path)
+        shutil.rmtree(outdir, ignore_errors=True)
+        return {"method": "mmaudio", "seconds": round(time.perf_counter() - t0, 2), "license": "CC-BY-NC-4.0 weights"}
+    except Exception as exc:
+        log(f"Audio generation skipped ({exc}); keeping the silent video.")
+        return {"method": None, "error": str(exc)[:200]}
+
+
 REALESRGAN_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth"
 _UPSCALER_CACHE = {}
 
@@ -3981,12 +4071,30 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         height, width = out_h, out_w
         upscale_info = {"factor": up_factor, "method": up_method, "generated": f"{gen_hw[0]}x{gen_hw[1]}", "upscale_s": round(upscale_s, 2)}
 
+    post_info = None
+    if mode == "ecto" and frames_u8 and (int(getattr(args, "interpolate", 1) or 1) > 1 or getattr(args, "grain", 0) > 0 or getattr(args, "sharpen", 0) > 0):
+        t_pp0 = time.perf_counter()
+        frames_u8, interp_used = interpolate_frames(frames_u8, int(args.interpolate), args.interpolator, np_mod)
+        if interp_used:
+            fps = fps * int(args.interpolate)
+        frames_u8 = finish_frames(frames_u8, float(args.grain), float(args.sharpen), np_mod, pil_image_mod, seed=args.seed)
+        pp_s = time.perf_counter() - t_pp0
+        gen_s += pp_s
+        post_info = {"interpolate": int(args.interpolate) if interp_used else 1, "interpolator": interp_used,
+                     "grain": args.grain, "sharpen": args.sharpen, "seconds": round(pp_s, 2), "fps": fps}
+
     base_out = Path(args.output)
     out_file = str(base_out.with_name(f"baseline_{base_out.name}")) if mode == "baseline" else str(base_out)
     t_exp0 = time.perf_counter()
     serve_event("stage", stage="saving")
     saved_path = write_video(frames_u8, out_file, fps, pil_image_mod, prefer_nvenc=(device == "cuda"))
     export_s = time.perf_counter() - t_exp0
+    audio_info = None
+    if mode == "ecto" and getattr(args, "audio", "off") == "mmaudio" and is_video:
+        serve_event("stage", stage="audio")
+        audio_info = add_audio_mmaudio(saved_path, args.audio_prompt or args.prompt, len(frames_u8) / max(1, fps))
+        if audio_info.get("seconds"):
+            gen_s += audio_info["seconds"]
 
     step_ms = []
     if len(timer.step_marks) >= 2:
@@ -4039,6 +4147,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "cfg_skipped": cfg_skipped,
         "cfg_steps": state.get("cfg_cut_at"),
         "upscale": upscale_info,
+        "post": post_info,
+        "audio": audio_info,
         "cache_predicted_steps": sum(x.predicted for x in extrap_ctrls) if extrap_ctrls else None,
         "asymmetric_cfg": args.asymmetric_cfg if asym_wrapper else "off",
         "asymmetric_uncond_calls": asym_calls,
@@ -4105,6 +4215,15 @@ def build_parser():
     p.add_argument("--image", default="", help="Input image (path or URL) for image-to-video: becomes the first frame")
     p.add_argument("--extend", type=int, default=0,
                    help="Continue the clip N more times from its last frames (long video; needs an image-conditioned model)")
+    p.add_argument("--interpolate", type=int, choices=[1, 2, 3, 4], default=1,
+                   help="Frame interpolation factor (2 = 16 -> 32 fps): smoother motion")
+    p.add_argument("--interpolator", choices=["flow", "blend"], default="flow",
+                   help="flow = optical-flow warping (OpenCV DIS); blend = cross-fade")
+    p.add_argument("--grain", type=float, default=0.0, help="Film grain 0..1 (hides the over-smooth AI look)")
+    p.add_argument("--sharpen", type=float, default=0.0, help="Unsharp mask 0..1")
+    p.add_argument("--audio", choices=["off", "mmaudio"], default="off",
+                   help="Generate a soundtrack with MMAudio (weights CC-BY-NC 4.0: non-commercial only)")
+    p.add_argument("--audio-prompt", default="", help="Sound description (default: the video prompt)")
     p.add_argument("--upscale", type=int, choices=[1, 2, 3, 4], default=1,
                    help="Generate at 1/N width and height, then upscale to the requested size (much faster, softer)")
     p.add_argument("--upscaler", choices=["esrgan", "lanczos"], default="esrgan",

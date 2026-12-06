@@ -205,6 +205,8 @@ def main():
         la, lb = _make_lora(tmp / "lora_a", 1), _make_lora(tmp / "lora_b", 2)
         lm = run(wan, tmp / "wan_lora2.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--lora", f"{la},{lb}", "--lora-scale", "1.0,0.5")
         checks["two LoRAs with separate strengths fused"] = (lm["ecto"].get("lora") or "").count("@") == 2
+        pp = run(wan, tmp / "wan_pp.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--interpolate", "2", "--grain", "0.3", "--sharpen", "0.5")
+        checks["flow interpolation x2: 17 frames at 32 fps"] = (pp["ecto"].get("post") or {}).get("interpolator") == "flow" and pp["ecto"]["fps"] == 32
         up = run(wan, tmp / "wan_up.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--width", "64", "--height", "64",
                  "--upscale", "2", "--upscaler", "lanczos")
         checks["upscale: generated half size, output full size"] = (

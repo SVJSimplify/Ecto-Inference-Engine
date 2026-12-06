@@ -142,6 +142,12 @@ curl -N localhost:7432/v1/video/events        # live progress (server-sent event
 | `--lora owner/repo::file.safetensors --lora-scale` | Fuse a LoRA (e.g. CausVid) |
 | `--cfg-steps N` | Classifier-free guidance only for the first N steps, one pass per step after |
 | `--upscale 2 --upscaler esrgan\|lanczos` | Generate at half width/height and upscale to the requested size (~4x fewer tokens, much faster, softer detail). `esrgan` = Real-ESRGAN compact (BSD-3, ~5 MB, auto-download) |
+| `--image path\|url` | Image-to-video: the image becomes the first frame (Wan2.2 TI2V-5B, Wan2.1 VACE 1.3B, LTX-Video; Wan2.1 T2V refuses with a hint) |
+| `--extend N` | Long video: continue the clip N more times from its own last frames (same models as `--image`) |
+| `--lora a,b --lora-scale 0.8,0.5` | Several LoRAs, each with its own strength; names from `~/.ecto/loras`, URLs (downloaded once), files or `repo::file` |
+| `--interpolate 2 --interpolator flow\|blend` | Frame interpolation (16 -> 32 fps) with optical-flow warping |
+| `--grain 0..1`, `--sharpen 0..1` | Film grain / unsharp mask |
+| `--audio mmaudio [--audio-prompt ...]` | Soundtrack via MMAudio, installed on first use. **Weights are CC-BY-NC 4.0: non-commercial only.** |
 | `--vae tiny` | Light VAE decoder (TAEW2.1): ~0.8 s decode, softer fine detail |
 | `--vae-precision auto\|fp16\|fp32` | Full-VAE decode precision; auto = fp16 on sm_70+, fp32 retry on overflow |
 | `--compile auto\|default` | Per-block `torch.compile` (compatible with step skipping) |
