@@ -74,7 +74,7 @@ if [ -n "$PY_BIN" ]; then
     if ! "$PY_BIN" -c "import torch" >/dev/null 2>&1; then
       pip_install torch || true
     fi
-    pip_install diffusers transformers accelerate safetensors sentencepiece ftfy imageio imageio-ffmpeg pillow numpy peft hf_transfer || true
+    pip_install diffusers transformers accelerate safetensors sentencepiece ftfy imageio imageio-ffmpeg pillow numpy peft hf_transfer scikit-image opencv-python-headless || true
     pip_install torchao || true
   else
     echo "      Python video stack already installed (set ECTO_FORCE_PIP=1 to upgrade)."

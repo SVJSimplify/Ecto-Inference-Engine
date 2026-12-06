@@ -8,6 +8,11 @@ runtime is an embedded Python/PyTorch runner.
 **Status:** experimental. Measured on Kaggle 2× Tesla T4 with Wan2.1 T2V 1.3B. Other GPUs and models
 are supported by the code but not yet benchmarked.
 
+> **Correction (2026-12-06):** similarity numbers in the tables below marked "(global)" were measured with a
+> lenient single-window SSIM. Standard windowed SSIM (what other tools and the WanGP comparison use) is much
+> lower for the same videos — e.g. Ecto defaults: 99.2% global vs 79.9% windowed. Those rows are being
+> re-measured with windowed SSIM; until then, do not compare them with other tools' SSIM.
+
 ## Results (Kaggle T4, Wan2.1 T2V 1.3B, 832×480, 33 frames, 30 steps, seed 42)
 
 Times exclude model loading (~75–95 s, paid once per process; `--serve` pays it once per session)
@@ -16,7 +21,7 @@ Two baselines: **stock Diffusers** (its default fp32 VAE, what most users run) a
 fp16 VAE** (same decode as Ecto, the fairer like-for-like). Similarity is SSIM against the fp16-VAE
 Diffusers video. All Ecto rows use the full VAE in fp16.
 
-| Setting (1 GPU) | Time | vs stock Diffusers | vs fp16-VAE Diffusers | Similarity |
+| Setting (1 GPU) | Time | vs stock Diffusers | vs fp16-VAE Diffusers | Similarity (global) |
 |---|---|---|---|---|
 | Stock Diffusers (fp32 VAE) | 468 s | 1.0× | – | – |
 | Diffusers, fp16 VAE | 383 s | 1.22× | 1.0× | reference |
@@ -49,7 +54,7 @@ encoding between runs (text 0 s); Ecto's times below include ~21 s of text encod
 | Mode | WanGP | Ecto | Result |
 |---|---|---|---|
 | Plain 30 steps | 352 s | 356 s (336 s without text) | tie |
-| Step skipping | 183 s, TeaCache ×2, 86% SSIM to its own plain (MagCache ×2: 183 s, 47%, different scene) | **139 s at 97.7%** (step skip 0.20) | **Ecto: faster and closer to the original** |
+| Step skipping | 183 s, TeaCache ×2, 86% SSIM to its own plain (MagCache ×2: 183 s, 47%, different scene) | **139 s at 97.7%** (step skip 0.20) | **needs re-measurement:** Ecto's 97.7% is global SSIM, WanGP's 86% is windowed |
 | CausVid 8 steps | 71 s | 80 s (**59 s** without text) | Ecto faster with a cached prompt |
 | Two GPUs | not supported | supported | Ecto |
 

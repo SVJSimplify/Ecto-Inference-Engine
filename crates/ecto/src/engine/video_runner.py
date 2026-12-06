@@ -3637,7 +3637,29 @@ def compute_motion_score(frames_u8, np_mod) -> float:
 
 
 def compute_video_metrics(base_frames, ecto_frames, np_mod):
-    """Mean global SSIM (%) and PSNR (dB) across frames."""
+    """Mean SSIM (%) and PSNR (dB) across frames.
+
+    SSIM is the standard windowed SSIM (scikit-image, 7x7 windows, colour). Before 2026-12-06 Ecto used a
+    single global window per frame, which is far more lenient (99% global ~ 80-90% windowed on Wan videos);
+    numbers from that metric are not comparable with other tools' SSIM.
+    """
+    try:
+        from skimage.metrics import structural_similarity
+    except Exception:
+        structural_similarity = None
+    if structural_similarity is not None:
+        n = min(len(base_frames), len(ecto_frames))
+        ssims, psnrs = [], []
+        for i in range(n):
+            a, b = base_frames[i], ecto_frames[i]
+            if a.shape != b.shape:
+                continue
+            ssims.append(structural_similarity(a, b, channel_axis=2, data_range=255))
+            mse = float(np_mod.mean((a.astype(np_mod.float32) / 255.0 - b.astype(np_mod.float32) / 255.0) ** 2))
+            psnrs.append(50.0 if mse < 1e-8 else 10.0 * math.log10(1.0 / mse))
+        if ssims:
+            return round(float(np_mod.mean(ssims)) * 100.0, 2), round(sum(psnrs) / len(psnrs), 2)
+    log("scikit-image missing: reporting the lenient global SSIM instead of windowed SSIM.")
     n = min(len(base_frames), len(ecto_frames))
     psnrs, ssims = [], []
     c1, c2 = 0.01**2, 0.03**2
