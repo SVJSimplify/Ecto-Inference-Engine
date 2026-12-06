@@ -35,6 +35,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".gif")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
@@ -45,7 +46,7 @@ DENOISER_ATTRS = ("transformer", "transformer_2", "unet")
 # must be multiples of it. Defaults are sized for a 16 GB T4.
 VIDEO_FAMILIES = {
     "wan": {
-        "pipelines": ("WanPipeline",),
+        "pipelines": ("WanPipeline", "WanImageToVideoPipeline", "WanVACEPipeline"),
         "frame_mult": 4,
         "res_mult": 16,
         "fps": 16,
@@ -54,7 +55,7 @@ VIDEO_FAMILIES = {
         "vae_fp32": True,
     },
     "ltx": {
-        "pipelines": ("LTXPipeline", "LTXConditionPipeline"),
+        "pipelines": ("LTXPipeline", "LTXConditionPipeline", "LTXImageToVideoPipeline"),
         "frame_mult": 8,
         "res_mult": 32,
         "fps": 24,
@@ -3010,25 +3011,84 @@ def _bypass_incompatible_torchao():
         return
 
 
+def ecto_home() -> Path:
+    return Path(os.environ.get("ECTO_HOME") or Path.home() / ".ecto")
+
+
+def lora_specs(args):
+    """[(ref, scale), ...] from --lora "a,b" (or a JSON list) and --lora-scale "0.8,0.5" (or one value for all)."""
+    loras = getattr(args, "lora", "") or []
+    if isinstance(loras, str):
+        loras = [x.strip() for x in loras.split(",") if x.strip()]
+    scales = getattr(args, "lora_scale", 1.0)
+    if isinstance(scales, str):
+        scales = [float(x) for x in scales.split(",") if x.strip()]
+    elif not isinstance(scales, (list, tuple)):
+        scales = [float(scales)]
+    scales = [float(x) for x in scales] or [1.0]
+    if len(scales) == 1:
+        scales = scales * len(loras)
+    if len(scales) != len(loras):
+        raise SystemExit(f"[ecto video] {len(loras)} LoRA(s) but {len(scales)} --lora-scale values.")
+    return list(zip(loras, scales))
+
+
+def resolve_lora_ref(ref: str):
+    """Returns (source, weight_name). Accepts a library name (~/.ecto/loras), a URL (downloaded into the
+    library once), owner/repo::file.safetensors, a local file or a Hugging Face repo id."""
+    lib = ecto_home() / "loras"
+    if ref.startswith(("http://", "https://")):
+        fname = re.sub(r"[^A-Za-z0-9._-]", "_", ref.split("?")[0].rstrip("/").rsplit("/", 1)[-1]) or "lora.safetensors"
+        dest = lib / fname
+        if not dest.is_file():
+            import urllib.request
+
+            lib.mkdir(parents=True, exist_ok=True)
+            log(f"Downloading LoRA {ref} -> {dest}")
+            tmp = dest.with_suffix(dest.suffix + ".part")
+            urllib.request.urlretrieve(ref, tmp)
+            tmp.replace(dest)
+        return str(dest), None
+    for cand in (lib / ref, lib / f"{ref}.safetensors"):
+        if cand.is_file():
+            return str(cand), None
+    repo, _, weight = ref.partition("::")
+    return (repo, weight) if weight else (ref, None)
+
+
 def apply_lora_and_scheduler(pipe, diffusers_mod, args):
     """Wave 3: Optional few-step distilled LoRA fusing + fast scheduler override."""
     lora_label = None
     sched_label = None
-    if getattr(args, "lora", ""):
+    specs = lora_specs(args)
+    if specs:
         _bypass_incompatible_torchao()
-        try:
-            repo, _, weight = str(args.lora).partition("::")
-            if weight:  # "owner/repo::file.safetensors" picks one file from a multi-LoRA repo
-                pipe.load_lora_weights(repo, weight_name=weight, local_files_only=getattr(args, "local_files_only", False))
-            else:
-                pipe.load_lora_weights(args.lora)
-            if hasattr(pipe, "fuse_lora"):
-                pipe.fuse_lora(lora_scale=float(args.lora_scale))
-            lora_label = f"{args.lora}@{args.lora_scale}"
-        except Exception as exc:
-            # A requested LoRA that silently fails turns an 8-step distilled run into a broken video
-            # that still looks "fast"; fail loudly instead.
-            raise RuntimeError(f"LoRA '{args.lora}' failed to load ({exc}); ensure peft is installed and compatible.") from exc
+        names = []
+        for i, (ref, scale) in enumerate(specs):
+            name = f"ecto{i}"
+            try:
+                src, weight = resolve_lora_ref(ref)
+                kw = {"adapter_name": name}
+                if weight:  # "owner/repo::file.safetensors" picks one file from a multi-LoRA repo
+                    kw.update(weight_name=weight, local_files_only=getattr(args, "local_files_only", False))
+                pipe.load_lora_weights(src, **kw)
+            except Exception as exc:
+                # A requested LoRA that silently fails turns an 8-step distilled run into a broken video
+                # that still looks "fast"; fail loudly instead.
+                raise RuntimeError(f"LoRA '{ref}' failed to load ({exc}); ensure peft is installed and compatible.") from exc
+            hits = sum(1 for m in pipe.transformer.modules() if name in (getattr(m, "lora_A", None) or {}))
+            if hits == 0:
+                raise RuntimeError(
+                    f"LoRA '{ref}' matched no layers of {type(pipe.transformer).__name__}: it was made for a different model."
+                )
+            names.append(name)
+            log(f"LoRA '{ref}' @ {scale}: {hits} layers.")
+        if len(names) == 1:
+            pipe.fuse_lora(lora_scale=float(specs[0][1]))
+        else:
+            pipe.set_adapters(names, adapter_weights=[float(sc) for _, sc in specs])
+            pipe.fuse_lora(adapter_names=names, lora_scale=1.0)
+        lora_label = " + ".join(f"{ref}@{scale}" for ref, scale in specs)
 
     req_sched = getattr(args, "scheduler", "auto")
     if req_sched != "auto" and getattr(pipe, "scheduler", None) is not None:
@@ -3121,6 +3181,68 @@ class StageTimer:
 # ---------------------------------------------------------------- frames & export
 
 
+# ---------------------------------------------------------------- image-to-video / continuation
+
+
+def load_rgb_image(path_or_url: str, pil_image_mod):
+    if str(path_or_url).startswith(("http://", "https://")):
+        import io
+        import urllib.request
+
+        with urllib.request.urlopen(path_or_url, timeout=60) as r:
+            return pil_image_mod.open(io.BytesIO(r.read())).convert("RGB")
+    return pil_image_mod.open(path_or_url).convert("RGB")
+
+
+def fit_image(img, width: int, height: int, pil_image_mod):
+    """Center-crop to the target aspect, then resize (keeps the subject undistorted)."""
+    w, h = img.size
+    target = width / height
+    if w / h > target:
+        nw = int(round(h * target))
+        img = img.crop(((w - nw) // 2, 0, (w - nw) // 2 + nw, h))
+    else:
+        nh = int(round(w / target))
+        img = img.crop((0, (h - nh) // 2, w, (h - nh) // 2 + nh))
+    resample = getattr(getattr(pil_image_mod, "Resampling", pil_image_mod), "LANCZOS")
+    return img.resize((width, height), resample)
+
+
+def to_conditioning_pipeline(pipe, diffusers_mod):
+    """Return a pipeline that accepts an input image (or VACE conditioning), sharing all loaded weights.
+    Raises SystemExit with a clear message for models that cannot be conditioned on an image."""
+    name = type(pipe).__name__
+    if name in ("WanImageToVideoPipeline", "WanVACEPipeline", "LTXImageToVideoPipeline", "LTXConditionPipeline"):
+        return pipe
+    if name == "WanPipeline":
+        tr = getattr(pipe, "transformer", None)
+        in_ch = int(getattr(getattr(tr, "config", None), "in_channels", 16) or 16)
+        if getattr(pipe.config, "expand_timesteps", False) or in_ch == 36:
+            return diffusers_mod.WanImageToVideoPipeline.from_pipe(pipe)
+        raise SystemExit(
+            "[ecto video] This Wan model is text-to-video only (Wan2.1 T2V). For --image / --extend use "
+            "Wan-AI/Wan2.2-TI2V-5B-Diffusers (image-to-video on 16 GB) or Wan-AI/Wan2.1-VACE-1.3B-diffusers (low VRAM)."
+        )
+    if name == "LTXPipeline":
+        return diffusers_mod.LTXImageToVideoPipeline.from_pipe(pipe)
+    raise SystemExit(f"[ecto video] {name} cannot take an input image.")
+
+
+def set_conditioning(pipe, call_kwargs, cond_frames, total_frames: int, width: int, height: int, pil_image_mod):
+    """Condition the next generation on cond_frames (PIL list). Image-to-video pipelines use the last frame;
+    VACE keeps all of them (better motion continuity) and generates the rest."""
+    if type(pipe).__name__ == "WanVACEPipeline":
+        k = max(1, min(len(cond_frames), (total_frames - 1) // 4))  # keep ~1/4 of the chunk as overlap
+        gray = pil_image_mod.new("RGB", (width, height), (127, 127, 127))
+        keep = pil_image_mod.new("L", (width, height), 0)
+        gen = pil_image_mod.new("L", (width, height), 255)
+        call_kwargs["video"] = list(cond_frames[-k:]) + [gray] * (total_frames - k)
+        call_kwargs["mask"] = [keep] * k + [gen] * (total_frames - k)
+        return k
+    call_kwargs["image"] = cond_frames[-1]
+    return 1
+
+
 REALESRGAN_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth"
 _UPSCALER_CACHE = {}
 
@@ -3193,6 +3315,13 @@ def upscale_frames(frames_u8, out_h: int, out_w: int, method: str, torch_mod, np
             log(f"Real-ESRGAN upscale unavailable ({str(exc).splitlines()[0][:120]}); using Lanczos.")
     resample = getattr(getattr(pil_image_mod, "Resampling", pil_image_mod), "LANCZOS")
     return [np_mod.asarray(pil_image_mod.fromarray(f).resize((out_w, out_h), resample)) for f in frames_u8], "lanczos"
+
+
+def _result_frames(result):
+    raw = getattr(result, "frames", None)
+    if raw is None:
+        raw = getattr(result, "images", None)
+    return result[0] if raw is None else raw
 
 
 def frames_to_uint8_list(frames_obj, np_mod, pil_image_mod):
@@ -3370,6 +3499,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if comps:
             SERVE_STATE["te_cache"][te_key] = comps
     log(f"Stage 2/3: Pipeline loaded in {time.perf_counter() - t_load0:.1f}s ({_mem_debug_str(torch_mod)})")
+    if getattr(args, "image", "") or int(getattr(args, "extend", 0) or 0) > 0:
+        pipe = to_conditioning_pipeline(pipe, diffusers_mod)
     family, spec = detect_family(pipe)
     is_video = is_video_pipeline(pipe)
     want_video = Path(args.output).suffix.lower() in VIDEO_EXTS
@@ -3722,6 +3853,12 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     fps = args.fps if args.fps > 0 else (spec["fps"] if spec else 8)
     if spec and spec.get("frame_rate_kwarg") and "frame_rate" in params:
         call_kwargs["frame_rate"] = fps
+    input_image = None
+    if getattr(args, "image", ""):
+        input_image = fit_image(load_rgb_image(args.image, pil_image_mod), width, height, pil_image_mod)
+        set_conditioning(pipe, call_kwargs, [input_image], frames, width, height, pil_image_mod)
+        log(f"Image-to-video: conditioning on {args.image} ({type(pipe).__name__}).")
+    extend_chunks = int(getattr(args, "extend", 0) or 0)
 
     adaptive_prec = mode == "ecto" and args.adaptive_precision == "auto"
     timer = StageTimer(
@@ -3788,6 +3925,20 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     try:
         with torch_mod.inference_mode(), attn_ctx as active_attn:
             result = pipe(**call_kwargs)
+            if extend_chunks > 0:
+                # Continue the clip chunk by chunk from its own last frames (long video).
+                all_frames = frames_to_uint8_list(_result_frames(result), np_mod, pil_image_mod)
+                for chunk in range(1, extend_chunks + 1):
+                    serve_event("stage", stage=f"extending {chunk}/{extend_chunks}")
+                    tail = [pil_image_mod.fromarray(f) for f in all_frames[-max(1, (frames - 1) // 4):]]
+                    for k in ("image", "video", "mask"):
+                        call_kwargs.pop(k, None)
+                    kept = set_conditioning(pipe, call_kwargs, tail, frames, width, height, pil_image_mod)
+                    call_kwargs["generator"] = torch_mod.Generator(device=gen_device).manual_seed(args.seed + chunk)
+                    nxt = frames_to_uint8_list(_result_frames(pipe(**call_kwargs)), np_mod, pil_image_mod)
+                    all_frames.extend(nxt[kept:])  # the first `kept` frames repeat the conditioning frames
+                    log(f"Extended chunk {chunk}/{extend_chunks}: {len(all_frames)} frames so far.")
+                result = SimpleNamespace(frames=[all_frames])
     except Exception as exc:
         log(f"Stage 3/3 FAILED after {time.perf_counter() - t_gen0:.1f}s: {exc!r} ({_mem_debug_str(torch_mod)})")
         raise
@@ -3951,6 +4102,9 @@ def build_parser():
     p.add_argument("--cache", choices=["fbc", "taylorseer", "pab", "off"], default="fbc")
     p.add_argument("--cache-threshold", type=float, default=0.15,
                    help="FBC skip threshold; 0.15 measured 99.2%% SSIM at 2.27x on T4 (0.20: 97.7%%, 2.76x)")
+    p.add_argument("--image", default="", help="Input image (path or URL) for image-to-video: becomes the first frame")
+    p.add_argument("--extend", type=int, default=0,
+                   help="Continue the clip N more times from its last frames (long video; needs an image-conditioned model)")
     p.add_argument("--upscale", type=int, choices=[1, 2, 3, 4], default=1,
                    help="Generate at 1/N width and height, then upscale to the requested size (much faster, softer)")
     p.add_argument("--upscaler", choices=["esrgan", "lanczos"], default="esrgan",
@@ -4000,8 +4154,9 @@ def build_parser():
                    help="Warm safetensors shards in parallel CPU threads and pin offloaded RAM buffers")
     p.add_argument("--local-files-only", action="store_true",
                    help="Load strictly from local snapshot cache without remote Hugging Face checks")
-    p.add_argument("--lora", default="", help="Optional distilled/few-step LoRA repo or .safetensors path")
-    p.add_argument("--lora-scale", type=float, default=1.0, help="Scale for fused LoRA adapter")
+    p.add_argument("--lora", default="",
+                   help="LoRA(s), comma-separated: library name (~/.ecto/loras), URL, .safetensors path, repo or repo::file")
+    p.add_argument("--lora-scale", default="1.0", help="LoRA strength; comma-separated for several LoRAs (one value = all)")
     p.add_argument("--scheduler", choices=["auto", "unipc", "euler", "lcm", "dpm"], default="auto",
                    help="Optional fast scheduler override")
     p.add_argument("--quantize", choices=["off", "int8", "fp8", "int8-te"], default="off",

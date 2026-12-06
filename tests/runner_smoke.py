@@ -34,7 +34,7 @@ def tiny_tokenizer(save_dir: Path):
     return fast
 
 
-def build_wan(path: Path):
+def build_wan(path: Path, expand_timesteps: bool = False):
     import torch
     from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline, WanTransformer3DModel
     from transformers import UMT5Config, UMT5EncoderModel
@@ -51,8 +51,28 @@ def build_wan(path: Path):
     pipe = WanPipeline(
         tokenizer=tokenizer, text_encoder=text_encoder, vae=vae, transformer=transformer,
         scheduler=UniPCMultistepScheduler(prediction_type="flow_prediction", use_flow_sigmas=True, flow_shift=3.0),
+        expand_timesteps=expand_timesteps,  # Wan2.2 TI2V-5B style: image-to-video by replacing the first latent frame
     )
     pipe.save_pretrained(path)
+
+
+def build_wan_vace(path: Path):
+    import torch
+    from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanVACEPipeline, WanVACETransformer3DModel
+    from transformers import UMT5Config, UMT5EncoderModel
+
+    torch.manual_seed(0)
+    transformer = WanVACETransformer3DModel(
+        patch_size=(1, 2, 2), num_attention_heads=2, attention_head_dim=12, in_channels=16, out_channels=16,
+        text_dim=32, freq_dim=256, ffn_dim=32, num_layers=3, cross_attn_norm=True, qk_norm="rms_norm_across_heads",
+        rope_max_seq_len=32, vace_layers=[0, 2], vace_in_channels=96,
+    )
+    vae = AutoencoderKLWan(base_dim=3, z_dim=16, dim_mult=[1, 1, 1, 1], num_res_blocks=1, temperal_downsample=[False, True, True])
+    text_encoder = UMT5EncoderModel(UMT5Config(vocab_size=32, d_model=32, d_kv=8, d_ff=32, num_layers=2, num_heads=4))
+    WanVACEPipeline(
+        tokenizer=tiny_tokenizer(path / "_tok"), text_encoder=text_encoder, vae=vae, transformer=transformer,
+        scheduler=UniPCMultistepScheduler(prediction_type="flow_prediction", use_flow_sigmas=True, flow_shift=3.0),
+    ).save_pretrained(path)
 
 
 def build_ltx(path: Path):
@@ -157,6 +177,34 @@ def main():
         checks["cfg-steps: CFG cut after step 2"] = cs["ecto"].get("cfg_steps") == 2
         fv = run(wan, tmp / "wan_vae16.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--vae-precision", "fp16")
         checks["fp16 full-VAE decode active"] = fv["ecto"].get("vae") == "full-fp16"
+        wan5 = tmp / "tiny-wan-ti2v"
+        build_wan(wan5, expand_timesteps=True)
+        from PIL import Image as _Image
+        _Image.new("RGB", (40, 30), (200, 40, 40)).save(tmp / "in.png")
+        iv = run(wan5, tmp / "wan_i2v.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--image", str(tmp / "in.png"), "--extend", "2")
+        checks["image-to-video + extend x2 (TI2V-style): 25 frames"] = iv["ecto"]["pipeline"] == "WanImageToVideoPipeline" and iv["ecto"]["frames"] == 25
+        wanv = tmp / "tiny-wan-vace"
+        build_wan_vace(wanv)
+        vv = run(wanv, tmp / "wan_vace.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--image", str(tmp / "in.png"), "--extend", "1")
+        checks["VACE first-frame + extend: overlap-trimmed frames"] = vv["ecto"]["pipeline"] == "WanVACEPipeline" and vv["ecto"]["frames"] == 16
+        t2v_img = subprocess.run([sys.executable, str(RUNNER), "--model", str(wan), "--prompt", "x", "--image", str(tmp / "in.png"),
+                                  "--steps", "2", "--width", "32", "--height", "32", "--output", str(tmp / "no.mp4")], capture_output=True, text=True)
+        checks["T2V-only model refuses --image with guidance"] = t2v_img.returncode != 0 and "TI2V-5B" in (t2v_img.stdout + t2v_img.stderr)
+        import torch as _torch
+        from diffusers import WanPipeline as _WP, WanTransformer3DModel as _WT
+        from peft import LoraConfig as _LC
+        from peft.utils import get_peft_model_state_dict as _gsd
+
+        def _make_lora(out, seed):
+            _torch.manual_seed(seed)
+            tr = _WT.from_pretrained(wan, subfolder="transformer")
+            tr.add_adapter(_LC(r=4, lora_alpha=4, target_modules=["to_q", "to_k", "to_v"], init_lora_weights=False))
+            _WP.save_lora_weights(out, transformer_lora_layers={k: v * 20 for k, v in _gsd(tr).items()}, weight_name="l.safetensors")
+            return out / "l.safetensors"
+
+        la, lb = _make_lora(tmp / "lora_a", 1), _make_lora(tmp / "lora_b", 2)
+        lm = run(wan, tmp / "wan_lora2.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--lora", f"{la},{lb}", "--lora-scale", "1.0,0.5")
+        checks["two LoRAs with separate strengths fused"] = (lm["ecto"].get("lora") or "").count("@") == 2
         up = run(wan, tmp / "wan_up.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--width", "64", "--height", "64",
                  "--upscale", "2", "--upscaler", "lanczos")
         checks["upscale: generated half size, output full size"] = (

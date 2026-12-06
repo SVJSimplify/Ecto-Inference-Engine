@@ -81,6 +81,7 @@ pub fn video_router(jobs: Arc<JobManager>) -> Router {
         .route("/v1/video/jobs/:id/cancel", post(cancel_job))
         .route("/v1/video/events", get(job_events))
         .route("/v1/video/outputs/:file", get(get_output))
+        .route("/v1/video/loras", get(list_loras))
         .with_state(jobs)
 }
 
@@ -256,4 +257,21 @@ async fn get_output(State(jobs): State<Arc<JobManager>>, UrlPath(file): UrlPath<
             .unwrap(),
         _ => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "no such output" }))).into_response(),
     }
+}
+
+/// LoRAs in the local library (~/.ecto/loras). Jobs can use them by name: {"lora": "name"}.
+async fn list_loras() -> Json<serde_json::Value> {
+    let dir = crate::engine::format_loader::ecto_home_dir().join("loras");
+    let mut loras = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("safetensors") {
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                let name = p.file_stem().and_then(|x| x.to_str()).unwrap_or("").to_string();
+                loras.push(serde_json::json!({ "name": name, "path": p, "bytes": size }));
+            }
+        }
+    }
+    Json(serde_json::json!({ "dir": dir, "loras": loras }))
 }
