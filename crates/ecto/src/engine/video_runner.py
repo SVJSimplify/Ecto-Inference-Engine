@@ -1798,14 +1798,18 @@ def _safe_move_tensor(ten, dst_dev, torch_mod):
 
 
 class DualDeviceCFG:
-    """Runs classifier-free guidance's two denoiser passes on two devices at once."""
+    """Runs classifier-free guidance's two denoiser passes on two devices at once.
+
+    Single host thread: the replica's kernels are queued on device 2 (CUDA launches are
+    asynchronous), then the main pass is queued on device 1, so both GPUs compute concurrently.
+    A worker thread driving device 2 raced into illegal-address faults on Kaggle 2xT4.
+    """
 
     def __init__(self, torch_mod, replica, device2, use_cache_context: bool):
         self.torch = torch_mod
         self.replica = replica
         self.device2 = torch_mod.device(device2)
         self.use_cache_context = use_cache_context
-        self.pool = ThreadPoolExecutor(max_workers=1)
         self.orig = None
         self.neg = None
         self.neg_dev2 = None
@@ -1824,6 +1828,15 @@ class DualDeviceCFG:
             return _map_tensors(v, lambda ten: _safe_move_tensor(ten, self.device2, self.torch))
 
         return {k: move_val(k, v) for k, v in kwargs.items()}
+
+    def _launch_replica(self, kwargs, context_name):
+        """Queue the replica pass on device 2 without waiting; results are synced when moved back."""
+        torch = self.torch
+        device_ctx = torch.cuda.device(self.device2) if self.device2.type == "cuda" else nullcontext()
+        with torch.inference_mode(), device_ctx:
+            ctx = self.replica.cache_context(context_name) if self.use_cache_context else nullcontext()
+            with ctx:
+                return self.replica(**kwargs)
 
     def _run_replica(self, kwargs, context_name):
         torch = self.torch
@@ -1882,9 +1895,8 @@ class DualDeviceCFG:
         # Stage inputs on device 2 from THIS thread: the worker must never touch device 1 while
         # the main thread is computing on it (cross-thread access raced into illegal-address faults).
         kw2 = self._to_dev2(part(kwargs, half, batch))
-        future = self.pool.submit(self._run_replica, kw2, "cond_uncond")
+        out1 = self._launch_replica(kw2, "cond_uncond")
         out0 = self.orig(**part(kwargs, 0, half))
-        out1 = future.result()
         s0, rebuild = _sample_parts(out0)
         s1, _ = _sample_parts(out1)
         self.stats["batch_splits"] += 1
@@ -1896,11 +1908,10 @@ class DualDeviceCFG:
         if pend is not None and self._same_hs(hs, pend["hs"]) and self._same_t(t, pend["t"]) and self._same_neg(ehs):
             self.pending, self.last_first = None, None
             self.stats["parallel_pairs"] += 1
-            out = pend["future"].result()
+            out = pend["out"]
             s, rebuild = _sample_parts(out)
             return rebuild(_safe_move_tensor(s, hs.device, self.torch))
         if pend is not None:
-            pend["future"].result()
             self.pending = None
         if self.last_first is not None and self._same_hs(hs, self.last_first[0]) and self._same_t(t, self.last_first[1]):
             self.neg, self.last_first = ehs, None
@@ -1913,8 +1924,8 @@ class DualDeviceCFG:
         if self.neg is not None:
             # Stage on device 2 here (main thread); the worker only ever touches device 2.
             kw2 = self._to_dev2(dict(kwargs), use_cached_neg=True)
-            future = self.pool.submit(self._run_replica, kw2, "uncond")
-            self.pending = {"hs": hs, "t": t, "future": future}
+            out2 = self._launch_replica(kw2, "uncond")
+            self.pending = {"hs": hs, "t": t, "out": out2}
         return self.orig(**kwargs)
 
 
@@ -2193,7 +2204,6 @@ def install_split_vae_decode(pipe, args, hw, torch_mod):
     _move_extra_tensors(vae2, dev2, torch_mod)
     vae2.eval()
     orig_decode = vae.decode
-    pool = ThreadPoolExecutor(max_workers=1)
     stats = {"split_decodes": 0, "device2": str(dev2)}
 
     def split_decode(latents, *a, **kw):
@@ -2209,18 +2219,13 @@ def install_split_vae_decode(pipe, args, hw, torch_mod):
         top_lat = latents[:, :, :, : mid + overlap, :]
         bot_lat_dev2 = _safe_move_tensor(latents[:, :, :, mid - overlap :, :], dev2, torch_mod)
 
-        def run_bot():
-            d_ctx = torch_mod.cuda.device(dev2) if dev2.type == "cuda" else nullcontext()
-            with torch_mod.inference_mode(), d_ctx:
-                out_b = vae2.decode(bot_lat_dev2, *a, **kw)
-                if dev2.type == "cuda":
-                    torch_mod.cuda.synchronize(dev2)
-                return out_b
-
         try:
-            fut = pool.submit(run_bot)
+            # Queue the bottom half on device 2 (async launch), then decode the top half here.
+            # No worker thread: cross-thread multi-GPU work raced into illegal-address faults.
+            d_ctx = torch_mod.cuda.device(dev2) if dev2.type == "cuda" else nullcontext()
+            with d_ctx:
+                out_bot = vae2.decode(bot_lat_dev2, *a, **kw)
             out_top = orig_decode(top_lat, *a, **kw)
-            out_bot = fut.result()
         except Exception as exc:
             log(f"Split VAE decode fallback to single GPU ({exc}).")
             return orig_decode(latents, *a, **kw)
@@ -2247,7 +2252,7 @@ def install_split_vae_decode(pipe, args, hw, torch_mod):
         return rebuild(full)
 
     vae.decode = split_decode
-    return {"pool": pool, "stats": stats}
+    return {"stats": stats}
 
 
 class SequenceSplitFFNController:
@@ -2261,7 +2266,6 @@ class SequenceSplitFFNController:
         self.torch = torch_mod
         self.denoiser = denoiser
         self.dev2 = torch_mod.device(device2_str)
-        self.pool = ThreadPoolExecutor(max_workers=1)
         self.split_calls = 0
         self.installed_blocks = 0
 
@@ -2306,17 +2310,12 @@ class SequenceSplitFFNController:
                     x0 = x[:, :mid, :]
                     x1_dev2 = _safe_move_tensor(x[:, mid:, :], ctrl.dev2, ctrl.torch)
 
-                    def run_rep():
-                        d_ctx = ctrl.torch.cuda.device(ctrl.dev2) if ctrl.dev2.type == "cuda" else nullcontext()
-                        with ctrl.torch.inference_mode(), d_ctx:
-                            out1 = replica(x1_dev2)
-                            if ctrl.dev2.type == "cuda":
-                                ctrl.torch.cuda.synchronize(ctrl.dev2)
-                            return out1
-
-                    fut = ctrl.pool.submit(run_rep)
+                    # Queue device-2 half first (async launch), then device-1 half; no worker thread.
+                    d_ctx = ctrl.torch.cuda.device(ctrl.dev2) if ctrl.dev2.type == "cuda" else nullcontext()
+                    with d_ctx:
+                        out1 = replica(x1_dev2)
                     y0 = orig(x0)
-                    y1 = _safe_move_tensor(fut.result(), y0.device, ctrl.torch)
+                    y1 = _safe_move_tensor(out1, y0.device, ctrl.torch)
                     ctrl.split_calls += 1
                     return ctrl.torch.cat([y0, y1], dim=1)
 
@@ -3008,7 +3007,6 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         ):
             seq_split_ctrl = SequenceSplitFFNController(torch_mod, denoiser, devices[1])
             if not seq_split_ctrl.install():
-                seq_split_ctrl.pool.shutdown(wait=True)
                 seq_split_ctrl = None
         if (
             model_parallel is None
@@ -3270,13 +3268,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     asym_calls = asym_wrapper.shallow_uncond_calls if asym_wrapper is not None else 0
     motion_stats = motion_ctrl.stats() if motion_ctrl is not None else None
     split_vae_stats = dict(split_vae_handle["stats"]) if split_vae_handle is not None else None
-    if split_vae_handle is not None:
-        split_vae_handle["pool"].shutdown(wait=True)
     if seq_split_ctrl is not None:
-        seq_split_ctrl.pool.shutdown(wait=True)
         del seq_split_ctrl
     if dual is not None:
-        dual.pool.shutdown(wait=True)
         del dual
     del pipe
     if device == "cuda":
