@@ -163,7 +163,9 @@ def run_round(stage_dir, model, label, extra, timeout):
         tail = f"timeout after {timeout}s\n" + tail[-1500:]
     if not ok:
         reason = tail.strip().splitlines()[-1] if tail.strip() else "failed"
-        if proc.returncode and proc.returncode < 0:
+        if timed_out:
+            reason = f"timeout after {timeout}s"
+        elif proc.returncode and proc.returncode < 0:
             reason = f"killed by signal {-proc.returncode} (likely out of system RAM) — " + reason
         out_json.write_text(json.dumps({"error": reason, "log_tail": tail}))
     log(f"{label}: {'OK' if ok else 'FAILED'} in {time.time() - t0:.0f}s")
