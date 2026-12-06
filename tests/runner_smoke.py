@@ -209,6 +209,11 @@ def main():
         checks["flow interpolation x2: 17 frames at 32 fps"] = (pp["ecto"].get("post") or {}).get("interpolator") == "flow" and pp["ecto"]["fps"] == 32
         t8 = run(wan, tmp / "wan_te8.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--prompt-cache", "off", "--text-encoder", "int8")
         checks["int8 text encoder built from cache"] = t8["ecto"].get("text_encoder") == "int8"
+        import importlib.util, torch
+        spec = importlib.util.spec_from_file_location("vr", RUNNER if "RUNNER" in globals() else Path(__file__).resolve().parents[1] / "crates/ecto/src/engine/video_runner.py")
+        vr = importlib.util.module_from_spec(spec); spec.loader.exec_module(vr)
+        q = vr._int8_linear_cls(torch)(1024, 1024)
+        checks["memory plan counts int8 buffers (1 MiB layer)"] = abs(vr.module_gb(q) * vr.GB - (1024 * 1024 + 1024 * 2)) < 1
         up = run(wan, tmp / "wan_up.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--width", "64", "--height", "64",
                  "--upscale", "2", "--upscaler", "lanczos")
         checks["upscale: generated half size, output full size"] = (

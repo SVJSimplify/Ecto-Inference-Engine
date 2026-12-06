@@ -902,7 +902,9 @@ def fast_attention_context(torch_mod, hw, attn_mode: str):
 def module_gb(mod) -> float:
     if mod is None or not hasattr(mod, "parameters"):
         return 0.0
-    return sum(p.numel() * p.element_size() for p in mod.parameters()) / GB
+    # Buffers count too: int8 layers keep their weights as buffers (missing them hid ~5.7 GB of UMT5).
+    tensors = list(mod.parameters()) + list(mod.buffers()) if hasattr(mod, "buffers") else list(mod.parameters())
+    return sum(t.numel() * t.element_size() for t in tensors) / GB
 
 
 def component_sizes(pipe):
@@ -1254,8 +1256,16 @@ class AsyncPredictiveStreamer:
 def apply_memory_plan(pipe, plan: str, torch_mod, device: str, reserve_gb: float = 3.0):
     """Returns the plan actually applied (group falls back to sequential if unsupported)."""
     if plan == "none":
-        _move_pipeline_preserving_shards(pipe, device)
-        return plan
+        try:
+            _move_pipeline_preserving_shards(pipe, device)
+            return plan
+        except torch_mod.cuda.OutOfMemoryError:
+            # Estimate was too optimistic: put everything back and keep only denoiser + VAE resident.
+            log("Full GPU placement ran out of memory; switching to resident placement.")
+            _move_pipeline_preserving_shards(pipe, "cpu")
+            torch_mod.cuda.empty_cache()
+            _install_resident_hooks(pipe, torch_mod, device)
+            return "resident"
     if plan == "resident":
         _install_resident_hooks(pipe, torch_mod, device)
         return plan
