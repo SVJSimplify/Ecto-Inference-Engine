@@ -1218,6 +1218,17 @@ class ScheduleAwareCacheWrapper:
         }
 
 
+def _compiler_opaque(fn):
+    """Keep torch.compile from tracing a Python-side cache wrapper (dict lookups, identity checks,
+    storage_offset on inference tensors break Dynamo). The wrapped module call still runs eagerly."""
+    try:
+        import torch
+
+        return torch.compiler.disable(fn)
+    except Exception:
+        return fn
+
+
 def _tensor_version(t):
     """In-place version counter; inference-mode tensors have none (accessing it raises)."""
     try:
@@ -1288,7 +1299,7 @@ class StaticCrossAttnKVCache:
                     key_order.append(k)
                     return out
 
-                return cached_proj
+                return _compiler_opaque(cached_proj)
 
             proj.forward = make_cached_proj(orig_fwd, local_cache, order)
             self._patched.append((proj, orig_fwd))
@@ -1373,7 +1384,7 @@ class StaticRoPECache:
                     korder.append(key)
                     return out
 
-                return cached_rope
+                return _compiler_opaque(cached_rope)
 
             rope_mod.forward = make_cached_rope(orig_fwd, cache_dict, order, first_param == "hidden_states")
             self.wrapped_modules += 1
@@ -2647,11 +2658,36 @@ def apply_fp16_storage(pipe, args, hw, dtype, torch_mod):
     return None
 
 
+def _bypass_incompatible_torchao():
+    """peft refuses to inject ANY LoRA when an old torchao is merely installed (e.g. Kaggle ships
+    0.10; peft wants >0.16). Ecto never applies LoRA to torchao-quantized layers, so tell peft
+    torchao is unavailable instead of failing."""
+    try:
+        import peft.import_utils as piu
+
+        piu.is_torchao_available()
+    except ImportError as exc:
+        if "torchao" not in str(exc):
+            return
+        log(f"Ignoring incompatible torchao for LoRA loading ({exc}).")
+        unavailable = lambda: False
+        piu.is_torchao_available = unavailable
+        try:
+            import peft.tuners.lora.torchao as plt
+
+            plt.is_torchao_available = unavailable
+        except Exception:
+            pass
+    except Exception:
+        return
+
+
 def apply_lora_and_scheduler(pipe, diffusers_mod, args):
     """Wave 3: Optional few-step distilled LoRA fusing + fast scheduler override."""
     lora_label = None
     sched_label = None
     if getattr(args, "lora", ""):
+        _bypass_incompatible_torchao()
         try:
             pipe.load_lora_weights(args.lora)
             if hasattr(pipe, "fuse_lora"):
@@ -3438,7 +3474,7 @@ def build_parser():
                    help="Split 3D VAE decoding spatially across 2 GPUs in max mode")
     p.add_argument("--storage-dtype", choices=["auto", "fp16", "off"], default="auto",
                    help="fp16 weight storage with fp32 compute (auto: on for GPUs that compute in fp32)")
-    p.add_argument("--dual-dispatch", choices=["async", "thread"], default="async",
+    p.add_argument("--dual-dispatch", choices=["async", "thread"], default="thread",
                    help="2-GPU guidance: queue GPU-2 work from the main thread (async) or a worker thread")
     p.add_argument("--parallel-mode", choices=["auto", "single", "data", "cfg", "sequence", "model", "pipeline", "hybrid", "async"], default="auto",
                    help="GPU parallelism: single, data/cfg, sequence-split FFN, pipeline/model sharding, hybrid, or async stagger")
