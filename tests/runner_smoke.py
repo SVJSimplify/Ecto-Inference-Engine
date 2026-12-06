@@ -157,6 +157,13 @@ def main():
         checks["cfg-steps: CFG cut after step 2"] = cs["ecto"].get("cfg_steps") == 2
         fv = run(wan, tmp / "wan_vae16.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--vae-precision", "fp16")
         checks["fp16 full-VAE decode active"] = fv["ecto"].get("vae") == "full-fp16"
+        xa = run(wan, tmp / "wan_fbc.mp4", "--frames", "9", "--steps", "16", "--guidance-scale", "3",
+                 "--cache", "fbc", "--cache-threshold", "0.1")
+        xb = run(wan, tmp / "wan_xfbc.mp4", "--frames", "9", "--steps", "16", "--guidance-scale", "3",
+                 "--cache", "fbc", "--cache-threshold", "0.1", "--cache-extrapolate", "1.0")
+        checks["extrapolated FBC predicted skipped steps"] = (xb["ecto"].get("cache_predicted_steps") or 0) > 0
+        import imageio.v3 as _iio
+        checks["extrapolated FBC changes output vs plain FBC"] = not (_iio.imread(tmp / "wan_xfbc.mp4") == _iio.imread(tmp / "wan_fbc.mp4")).all()
         sys.path.insert(0, str(RUNNER.parent))
         from video_runner import apply_preset, build_parser
 

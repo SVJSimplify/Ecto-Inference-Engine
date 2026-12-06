@@ -98,6 +98,12 @@ CONFIGS = [
     # Out-of-the-box: no tuning flags at all (defaults = FBC 0.15 + per-block compile + fp16 VAE).
     ("ecto defaults, no flags (1 GPU)", ["--mode", "balanced", "--prompt-cache", "off", "--keep-defaults"]),
     ("ecto defaults, no flags (2 GPUs)", ["--mode", "max", "--prompt-cache", "off", "--keep-defaults"]),
+    # Extrapolated FBC: predict skipped steps from the last two computed ones instead of reusing the last.
+    ("ecto fbc 0.15 + extrapolate 1.0 + compile (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.15", "--cache-extrapolate", "1.0", "--compile", "default", "--prompt-cache", "off"]),
+    ("ecto fbc 0.20 + extrapolate 0.5 + compile (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.20", "--cache-extrapolate", "0.5", "--compile", "default", "--prompt-cache", "off"]),
+    ("ecto fbc 0.20 + extrapolate 1.0 + compile (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.20", "--cache-extrapolate", "1.0", "--compile", "default", "--prompt-cache", "off"]),
+    ("ecto fbc 0.25 + extrapolate 1.0 + compile (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.25", "--cache-extrapolate", "1.0", "--compile", "default", "--prompt-cache", "off"]),
+    ("ecto fbc 0.30 + extrapolate 1.0 + compile (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.30", "--cache-extrapolate", "1.0", "--compile", "default", "--prompt-cache", "off"]),
     ("ecto max + full stack (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--split-vae", "on", "--prompt-cache", "on"]),
 ]
 

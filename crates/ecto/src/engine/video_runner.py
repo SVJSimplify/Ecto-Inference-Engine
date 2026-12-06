@@ -741,6 +741,9 @@ def detect_family(pipe):
     name = type(pipe).__name__
     for family, spec in VIDEO_FAMILIES.items():
         if name in spec["pipelines"]:
+            if family == "wan" and int(getattr(getattr(getattr(pipe, "vae", None), "config", None), "z_dim", 16) or 16) == 48:
+                # Wan2.2 TI2V-5B: 16x16 VAE + 2x2 patch -> sizes in multiples of 32, 24 fps, 720p-native.
+                return family, {**spec, "res_mult": 32, "fps": 24, "default_hw": (704, 1280), "default_frames": 49}
             return family, spec
     return None, None
 
@@ -1400,6 +1403,72 @@ def _fbc_head_hooks(denoiser):
         if hook is not None and hasattr(hook, "threshold"):
             hooks.append(hook)
     return hooks
+
+
+class ExtrapolatedFBC:
+    """First-Block Cache that *predicts* skipped steps instead of repeating the last one.
+
+    Stock FBC reuses the last computed tail residual (blocks 2..N) unchanged on a skipped step.
+    The residual drifts smoothly across denoising steps, so we extrapolate it linearly from the
+    last two computed steps: r_k = r1 + beta * (k - k1) / (k1 - k0) * (r1 - r0). beta=0 is stock FBC.
+    State is per cache context (cond / uncond), so each CFG branch keeps its own history.
+    """
+
+    def __init__(self, torch_mod, denoiser, beta: float):
+        self.torch = torch_mod
+        self.denoiser = denoiser
+        self.beta = float(beta)
+        self.predicted = 0
+
+    def _hooks(self):
+        head = tail = None
+        for mod in self.denoiser.modules():
+            get_hook = getattr(getattr(mod, "_diffusers_hook", None), "get_hook", None)
+            if get_hook is None:
+                continue
+            h = get_hook("fbc_leader_block_hook")
+            if h is not None:
+                head = h
+            b = get_hook("fbc_block_hook")
+            if b is not None and getattr(b, "is_tail", False):
+                tail = b
+        return head, tail
+
+    def install(self) -> bool:
+        head, tail = self._hooks()
+        if head is None or tail is None or self.beta <= 0:
+            return False
+        ctrl = self
+        head_fwd, tail_fwd = head.fn_ref.forward, tail.fn_ref.forward
+
+        def head_forward(*a, **kw):
+            st = head.state_manager.get_state()
+            if st.tail_block_residuals is None:  # fresh run / reset: forget history
+                st._ecto_hist, st._ecto_k = [], -1
+            st._ecto_k = getattr(st, "_ecto_k", -1) + 1
+            hist = getattr(st, "_ecto_hist", [])
+            if len(hist) == 2 and st.tail_block_residuals is not None and st.tail_block_residuals[0] is not None:
+                (k0, r0), (k1, r1) = hist
+                d = min(2.0, (st._ecto_k - k1) / max(1, k1 - k0))
+                pred = r1 + (r1 - r0) * (ctrl.beta * d)
+                st.tail_block_residuals = (pred, *st.tail_block_residuals[1:])
+            out = head_fwd(*a, **kw)
+            if not st.should_compute and len(hist) == 2:
+                ctrl.predicted += 1
+            return out
+
+        def tail_forward(*a, **kw):
+            out = tail_fwd(*a, **kw)
+            st = tail.state_manager.get_state()
+            if st.should_compute and st.tail_block_residuals is not None and st.tail_block_residuals[0] is not None:
+                hist = getattr(st, "_ecto_hist", [])
+                hist.append((getattr(st, "_ecto_k", 0), st.tail_block_residuals[0]))
+                st._ecto_hist = hist[-2:]
+            return out
+
+        head.fn_ref.forward = head_forward
+        tail.fn_ref.forward = tail_forward
+        return True
 
 
 class ScheduleAwareCacheWrapper:
@@ -3330,6 +3399,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     rope_cache_ctrl = None
     dual = None
     split_vae_handle = None
+    extrap_ctrls = []
     compile_label = None
     run_steps = args.steps
     throttle = MotionThrottleController(enabled=(mode == "ecto" and args.auto_throttle))
@@ -3428,6 +3498,11 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             schedule_aware=schedule_aware_enabled,
             total_steps=run_steps,
         )
+        if args.cache == "fbc" and getattr(args, "cache_extrapolate", 0.0) > 0 and tr_denoiser is not None:
+            xc = ExtrapolatedFBC(torch_mod, tr_denoiser, args.cache_extrapolate)
+            if xc.install():
+                extrap_ctrls.append(xc)
+                cache_label = f"{cache_label}+extrapolate({args.cache_extrapolate})"
 
         # Install motion-gated FFN skipping before compiling/wrapping outer forward loops.
         if denoiser is not None and args.motion_merge != "off":
@@ -3472,6 +3547,10 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                     schedule_aware=schedule_aware_enabled,
                     total_steps=run_steps,
                 )
+                if extrap_ctrls:
+                    xr = ExtrapolatedFBC(torch_mod, dual.replica, args.cache_extrapolate)
+                    if xr.install():
+                        extrap_ctrls.append(xr)
             else:
                 dual.use_cache_context = False
             if motion_ctrl is not None:
@@ -3686,6 +3765,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "cfg_cache": args.cfg_cache if cfg_wrapper else "off",
         "cfg_skipped": cfg_skipped,
         "cfg_steps": state.get("cfg_cut_at"),
+        "cache_predicted_steps": sum(x.predicted for x in extrap_ctrls) if extrap_ctrls else None,
         "asymmetric_cfg": args.asymmetric_cfg if asym_wrapper else "off",
         "asymmetric_uncond_calls": asym_calls,
         "motion_merge": motion_stats,
@@ -3748,6 +3828,8 @@ def build_parser():
     p.add_argument("--cache", choices=["fbc", "taylorseer", "pab", "off"], default="fbc")
     p.add_argument("--cache-threshold", type=float, default=0.15,
                    help="FBC skip threshold; 0.15 measured 99.2%% SSIM at 2.27x on T4 (0.20: 97.7%%, 2.76x)")
+    p.add_argument("--cache-extrapolate", type=float, default=0.0,
+                   help="FBC: predict skipped steps from the last two computed ones (0 = reuse last, 1 = full linear)")
     p.add_argument("--cfg-cache", choices=["off", "auto", "aggressive"], default="off",
                    help="Reuse unconditional CFG predictions on late steps for extra speedup")
     p.add_argument("--asymmetric-cfg", choices=["off", "auto", "aggressive"], default="off",

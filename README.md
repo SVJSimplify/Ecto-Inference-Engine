@@ -116,7 +116,8 @@ Each job prints `ECTO_JOB_DONE {...}` or `ECTO_JOB_ERROR {...}`; a failed job do
 | Option | Effect |
 |---|---|
 | `--preset fast\|balanced\|quality` | Measured settings bundles (above) |
-| `--cache fbc --cache-threshold 0.10` | First-Block Cache step skipping |
+| `--cache fbc --cache-threshold 0.15` | First-Block Cache step skipping (default) |
+| `--cache-extrapolate 0..1` | Predict skipped steps from the last two computed ones instead of reusing the last (experimental, benchmark pending) |
 | `--lora owner/repo::file.safetensors --lora-scale` | Fuse a LoRA (e.g. CausVid) |
 | `--cfg-steps N` | Classifier-free guidance only for the first N steps, one pass per step after |
 | `--vae tiny` | Light VAE decoder (TAEW2.1): ~0.8 s decode, softer fine detail |
@@ -166,6 +167,8 @@ python tests/runner_smoke.py   # CPU: tiny random Wan + LTX pipelines -> real MP
 - SageAttention 1 on T4 (benchmark round ready)
 - Compressed (int8) text encoder so text encoding fits beside the model on 16 GB cards
 - `--preset` and `--serve` in the Rust CLI; Python API / HTTP server
+- Benchmark extrapolated step skipping and other models (Wan2.2 TI2V-5B: 720p-native, sizes in multiples of 32;
+  LTX-Video) with the same notebook
 - Low-end GPUs (e.g. GeForce 920MX, 2 GB) and a native Windows installer
 - Small-size generation + upscale + frame interpolation
 
