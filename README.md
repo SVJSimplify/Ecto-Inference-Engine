@@ -8,37 +8,48 @@ runtime is an embedded Python/PyTorch runner.
 **Status:** experimental. Measured on Kaggle 2× Tesla T4 with Wan2.1 T2V 1.3B. Other GPUs and models
 are supported by the code but not yet benchmarked.
 
-## Results (Kaggle T4, Wan2.1 T2V 1.3B, 832×480, 33 frames, seed 42)
+## Results (Kaggle T4, Wan2.1 T2V 1.3B, 832×480, 33 frames, 30 steps, seed 42)
 
-Times exclude model loading (~85 s, paid once per process; `--serve` pays it once per session).
-Similarity is SSIM against plain Diffusers at 30 steps.
+Times exclude model loading (~75–95 s, paid once per process; `--serve` pays it once per session)
+and include text encoding (~21 s on a T4 for a new prompt, ~0 s with the prompt cache).
+Similarity is SSIM against plain Diffusers at 30 steps. All rows use the full VAE in fp16.
 
-| Setting | GPUs | Time | Speedup | Similarity |
-|---|---|---|---|---|
-| Diffusers, plain 30 steps | 1 | 468 s | 1.0× | reference |
-| Ecto step skip (FBC 0.10) | 1 | 294 s | 1.6× | 99.6% |
-| Ecto step skip + per-block compile | 1 | 278 s | 1.7× | 99.6% |
-| Ecto step skip, two-GPU guidance | 2 | 195 s | 2.4× | 99.6% |
-| Ecto step skip + light VAE, two GPUs | 2 | **139 s** | **3.4×** | 99.4% |
-| Ecto CausVid LoRA, 8 steps | 1 | 140 s | 3.3× | different video by design |
-| **Ecto `--preset fast`** (CausVid + light VAE) | 1 | **78 s** | **6.0×** | different video by design |
-| **Ecto `--preset balanced`** | 1 | **~70 s** + text | **~6.5×** | different video by design |
+| Setting (1 GPU) | Time | Speedup | Similarity |
+|---|---|---|---|
+| Diffusers, plain | 383 s | 1.0× | reference |
+| Ecto plain + compile | 356 s | 1.07× | 99.96% |
+| Ecto step skip 0.10 + compile | 208 s | 1.84× | 99.6% |
+| **Ecto step skip 0.15 + compile** (`quality` preset) | **169 s** | **2.27×** | **99.2%** |
+| Ecto step skip 0.20 + compile | 139 s | 2.76× | 97.7% |
+| Ecto step skip 0.25 + compile | 130 s | 2.94× | 97.6% |
+| Ecto CausVid LoRA, 8 steps | 80 s | 4.8× | different video by design |
 
-`balanced` timing used a cached prompt (text encoding 0 s); a new prompt adds ~25 s on a T4.
+With the light VAE (`--vae tiny`, ~0.8 s decode instead of ~11 s, softer fine detail):
+
+| Setting | GPUs | Time |
+|---|---|---|
+| `--preset fast` (CausVid + light VAE) | 1 | 78 s |
+| `--preset balanced` | 1 | ~70 s + text |
+| Step skip 0.10 + light VAE, two-GPU guidance | 2 | 139 s |
+
 CausVid output is sharper and more saturated than plain Wan; `balanced` keeps a more natural look
 (checked by eye on dog, skateboard and piano prompts).
 
-### Compared with WanGP (same T4, 1 GPU, same prompt/size/seed)
+### Compared with WanGP (same T4, 1 GPU, same prompt/size/seed/steps, full VAE)
 
-| Mode | WanGP | Ecto | Notes |
+WanGP ran with SDPA attention and memory profile 3 (model fully on GPU). WanGP reused its prompt
+encoding between runs (text 0 s); Ecto's times below include ~21 s of text encoding unless noted.
+
+| Mode | WanGP | Ecto | Result |
 |---|---|---|---|
-| Plain 30 steps | **352 s** | 464 s | WanGP's VAE decode (fp16) and per-step speed were faster |
-| Step skipping | 183 s (TeaCache ×2, 86% SSIM to its own plain; MagCache ×2 changed the scene, 47%) | 278 s (99.6% SSIM) | Not equal quality; higher-threshold Ecto runs are being measured |
-| CausVid 8 steps (cached prompt) | 71 s | **~54 s** (light VAE) | Ecto faster |
-| Two GPUs | not supported | 139 s | |
+| Plain 30 steps | 352 s | 356 s (336 s without text) | tie |
+| Step skipping | 183 s, TeaCache ×2, 86% SSIM to its own plain (MagCache ×2: 183 s, 47%, different scene) | **139 s at 97.7%** (step skip 0.20) | **Ecto: faster and closer to the original** |
+| CausVid 8 steps | 71 s | 80 s (**59 s** without text) | Ecto faster with a cached prompt |
+| Two GPUs | not supported | supported | Ecto |
 
-Fixes for the gaps are in `main` and awaiting re-benchmark: fp16 full-VAE decode on sm_70+ (WanGP's
-approach; 64 s → ~11 s expected), automatic per-block `torch.compile`, and a SageAttention 1 test on T4.
+Per denoising step Ecto (compile) takes ~10.2 s vs WanGP ~11.4 s; VAE decode is equal (~11 s, both fp16).
+Ecto's remaining gap is first-run text encoding: the 12.5 GB text encoder and the model do not fit on a
+16 GB T4 together, so Ecto swaps them; WanGP uses a smaller int8 text encoder.
 
 ## Install
 
@@ -76,7 +87,7 @@ python ~/.ecto/repo/crates/ecto/src/engine/video_runner.py \
 |---|---|---|
 | `fast` | CausVid LoRA 0.95, 8 steps, no CFG, light VAE | sharpest, glossy/CG on natural scenes |
 | `balanced` | CausVid LoRA 0.6, 8 steps, CFG 1.5 on the first 3 steps only, light VAE | natural, recommended |
-| `quality` | Step skip (FBC 0.10), light VAE, auto compile | closest to plain Wan |
+| `quality` | Step skip (FBC 0.15), light VAE, auto compile | closest to plain Wan (99.2% SSIM with the full VAE) |
 
 Flags you pass yourself override the preset. `fast` and `balanced` need Wan2.1 T2V 1.3B; `quality`
 works with any supported model.
@@ -140,7 +151,7 @@ python tests/runner_smoke.py   # CPU: tiny random Wan + LTX pipelines -> real MP
 
 ## Roadmap
 
-- Re-benchmark the fp16 VAE, compile and SageAttention fixes against WanGP
+- SageAttention 1 on T4 (benchmark round ready)
 - Compressed (int8) text encoder so text encoding fits beside the model on 16 GB cards
 - `--preset` and `--serve` in the Rust CLI; Python API / HTTP server
 - Low-end GPUs (e.g. GeForce 920MX, 2 GB) and a native Windows installer

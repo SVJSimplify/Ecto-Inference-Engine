@@ -3758,7 +3758,7 @@ def build_parser():
     p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
     p.add_argument("--preset", choices=["off", "fast", "balanced", "quality"], default="off",
-                   help="fast = CausVid 8 steps; balanced = CausVid 0.6 + CFG on 3 steps; quality = step skip. All use the light VAE")
+                   help="fast = CausVid 8 steps; balanced = CausVid 0.6 + CFG on 3 steps; quality = step skip 0.15. All use the light VAE")
     p.add_argument("--cfg-steps", type=int, default=0,
                    help="Use CFG only for the first N steps, then one pass per step (0 = every step)")
     p.add_argument("--serve", action="store_true",
@@ -3820,8 +3820,8 @@ PRESETS = {
         "lora": CAUSVID_LORA, "lora_scale": 0.6, "steps": 8, "guidance_scale": 1.5, "cfg_steps": 3,
         "cache": "off", "vae": "tiny",
     },
-    "quality": {  # ~115 s on 2 GPUs, ~190 s on 1: original Wan look (99.4% SSIM vs plain)
-        "cache": "fbc", "cache_threshold": 0.10, "vae": "tiny", "compile": "auto",
+    "quality": {  # T4, 1 GPU: FBC 0.15 + compile = 169 s at 99.2% SSIM vs plain (full fp16 VAE)
+        "cache": "fbc", "cache_threshold": 0.15, "vae": "tiny", "compile": "auto",
     },
 }
 
