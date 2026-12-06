@@ -155,6 +155,8 @@ def main():
         cs = run(wan, tmp / "wan_cfgsteps.mp4", "--frames", "9", "--steps", "6", "--cache", "off",
                  "--guidance-scale", "3", "--cfg-steps", "2")
         checks["cfg-steps: CFG cut after step 2"] = cs["ecto"].get("cfg_steps") == 2
+        fv = run(wan, tmp / "wan_vae16.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--vae-precision", "fp16")
+        checks["fp16 full-VAE decode active"] = fv["ecto"].get("vae") == "full-fp16"
         sys.path.insert(0, str(RUNNER.parent))
         from video_runner import apply_preset, build_parser
 

@@ -86,6 +86,9 @@ CONFIGS = [
     ("causvid + tiny vae (1 GPU)", ["--mode", "balanced", "--cache", "off", *CAUSVID_ARGS, "--vae", "tiny"]),
     ("preset balanced (1 GPU)", ["--mode", "balanced", "--preset", "balanced", "--prompt-cache", "off"]),
     ("preset balanced (2 GPUs)", ["--mode", "max", "--preset", "balanced", "--prompt-cache", "off"]),
+    ("ecto plain + compile + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "off", "--compile", "default", "--prompt-cache", "off"]),
+    ("ecto fbc 0.10 + compile + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.10", "--compile", "default", "--prompt-cache", "off"]),
+    ("ecto causvid + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "off", *CAUSVID_ARGS]),
     ("ecto max + full stack (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--split-vae", "on", "--prompt-cache", "on"]),
 ]
 

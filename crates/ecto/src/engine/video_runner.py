@@ -265,6 +265,42 @@ def build_taew21_decoder(torch_mod, weights_path):
     return dec, decode_ntchw
 
 
+def install_fp16_vae(pipe, args, hw, torch_mod) -> str | None:
+    """Decode the full VAE in fp16 on tensor-core GPUs (sm_70+); retry in fp32 if fp16 overflows.
+
+    Kaggle T4: the fp32 Wan VAE took 64 s per 33-frame decode; WanGP decodes the same VAE in fp16 in 11 s.
+    """
+    vae = getattr(pipe, "vae", None)
+    want = getattr(args, "vae_precision", "auto")
+    if vae is None or want == "fp32" or getattr(args, "vae", "full") == "tiny":
+        return None
+    if want == "auto" and not (hw["device"] == "cuda" and hw["cc"] and hw["cc"][0] >= 7):
+        return None
+    if getattr(vae, "dtype", None) != torch_mod.float32:
+        return None
+    vae.to(dtype=torch_mod.float16)
+    orig_decode = vae.decode
+    state = {"fallback": False}
+
+    def decode(z, *a, **kw):
+        if not state["fallback"]:
+            try:
+                out = orig_decode(z.to(torch_mod.float16), *a, **kw)
+                px, _ = _sample_parts(out)
+                if bool(torch_mod.isfinite(px).all()):
+                    return out
+                reason = "non-finite pixels"
+            except RuntimeError as exc:
+                reason = str(exc).splitlines()[0][:120]
+            log(f"fp16 VAE decode failed ({reason}); decoding in fp32 from now on.")
+            state["fallback"] = True
+            vae.to(dtype=torch_mod.float32)
+        return orig_decode(z.to(torch_mod.float32), *a, **kw)
+
+    vae.decode = decode
+    return "full-fp16"
+
+
 def install_tiny_vae(pipe, args, family, torch_mod) -> str | None:
     """--vae tiny: replace Wan 2.1's VAE decode with TAEW2.1 (~50x faster, lower fine detail)."""
     if getattr(args, "vae", "full") != "tiny":
@@ -3172,7 +3208,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     vae_label = None
     if mode == "ecto":
         lora_label, sched_label = apply_lora_and_scheduler(pipe, diffusers_mod, args)
-        vae_label = install_tiny_vae(pipe, args, family, torch_mod)
+        vae_label = install_tiny_vae(pipe, args, family, torch_mod) or install_fp16_vae(pipe, args, hw, torch_mod)
 
     storage_label = None
     if mode == "ecto":
@@ -3348,8 +3384,19 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         # of the whole forward: whole-forward compile traced FBC's Python skip logic and stopped it
         # skipping after ~5 steps on Kaggle (382 s vs 294 s uncompiled).
         regional_compiled = 0
-        if denoiser is not None and args.compile not in ("off", "auto") and args.cache != "off":
-            regional_compiled = compile_blocks_regional(torch_mod, denoiser, args.compile)
+        regional_mode = args.compile
+        if regional_mode == "auto":
+            # Measured on T4: per-block compile + FBC 278 s vs 294 s uncompiled. Needs Triton (sm_70+).
+            try:
+                import triton  # noqa: F401
+
+                has_triton = True
+            except Exception:
+                has_triton = False
+            # Skipped with 2-GPU guidance: the GPU-2 replica stays eager, so the pair would wait on it.
+            regional_mode = "default" if (device == "cuda" and hw["cc"] and hw["cc"][0] >= 7 and has_triton and dual is None) else "off"
+        if denoiser is not None and regional_mode != "off" and args.cache != "off":
+            regional_compiled = compile_blocks_regional(torch_mod, denoiser, regional_mode)
 
         schedule_aware_enabled = getattr(args, "schedule_cache", "auto") != "off"
         cache_label, sched_cache_ctrl = enable_step_cache(
@@ -3379,7 +3426,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 else "off"
             )
         if regional_compiled:
-            compile_label = f"{args.compile}/per-block({regional_compiled})"
+            compile_label = f"{regional_mode}/per-block({regional_compiled})"
         elif denoiser is not None and compile_target != "off":
             try:
                 denoiser.forward = torch_mod.compile(denoiser.forward, mode=compile_target)
@@ -3697,6 +3744,8 @@ def build_parser():
                    help="Use CFG only for the first N steps, then one pass per step (0 = every step)")
     p.add_argument("--serve", action="store_true",
                    help="Stay running: read one JSON object of argument overrides per stdin line, keep the text encoder loaded")
+    p.add_argument("--vae-precision", choices=["auto", "fp16", "fp32"], default="auto",
+                   help="Full-VAE decode precision; auto = fp16 on sm_70+ GPUs with fp32 retry on overflow")
     p.add_argument("--vae", choices=["full", "tiny"], default="full",
                    help="tiny: TAEW2.1 decoder for Wan 2.1 latents (~50x faster decode, softer detail)")
     p.add_argument("--tiny-vae-path", default="", help="Local taew2_1.safetensors (else ~/.ecto/models/taehv, downloaded once)")
@@ -3753,7 +3802,7 @@ PRESETS = {
         "cache": "off", "vae": "tiny",
     },
     "quality": {  # ~115 s on 2 GPUs, ~190 s on 1: original Wan look (99.4% SSIM vs plain)
-        "cache": "fbc", "cache_threshold": 0.10, "vae": "tiny",
+        "cache": "fbc", "cache_threshold": 0.10, "vae": "tiny", "compile": "auto",
     },
 }
 
