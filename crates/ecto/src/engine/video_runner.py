@@ -1825,45 +1825,6 @@ class DualDeviceCFG:
 
         return {k: move_val(k, v) for k, v in kwargs.items()}
 
-    def _move_ready_tensor(self, ten):
-        if not hasattr(ten, "device") or ten.device == self.device2:
-            return ten
-        src_dev = ten.device
-        if src_dev.type == "cuda" and self.device2.type == "cuda":
-            use_p2p = os.environ.get("ECTO_CUDA_P2P", "0") == "1"
-            if not use_p2p:
-                return ten.detach().cpu().to(self.device2)
-        return ten.to(self.device2)
-
-    def _to_dev2_ready(self, kwargs, use_cached_neg: bool = False):
-        def move_val(k, v):
-            if use_cached_neg and k == "encoder_hidden_states" and self.neg_dev2 is not None:
-                return self.neg_dev2
-            return _map_tensors(v, self._move_ready_tensor)
-
-        return {k: move_val(k, v) for k, v in kwargs.items()}
-
-    def _record_src_event(self, ten):
-        if hasattr(ten, "device") and ten.device.type == "cuda":
-            evt = self.torch.cuda.Event()
-            evt.record(self.torch.cuda.current_stream(ten.device))
-            return evt
-        return None
-
-    def _prepare_and_run(self, kwargs, ready_evt, use_cached_neg: bool, context_name: str):
-        torch = self.torch
-        if ready_evt is not None:
-            ready_evt.synchronize()
-        kw = self._to_dev2_ready(kwargs, use_cached_neg=use_cached_neg)
-        device_ctx = torch.cuda.device(self.device2) if self.device2.type == "cuda" else nullcontext()
-        with torch.inference_mode(), device_ctx:
-            ctx = self.replica.cache_context(context_name) if self.use_cache_context else nullcontext()
-            with ctx:
-                out = self.replica(**kw)
-            if self.device2.type == "cuda":
-                torch.cuda.synchronize(self.device2)
-            return out
-
     def _run_replica(self, kwargs, context_name):
         torch = self.torch
         device_ctx = torch.cuda.device(self.device2) if self.device2.type == "cuda" else nullcontext()
@@ -1918,9 +1879,10 @@ class DualDeviceCFG:
         def part(obj, lo, hi):
             return _map_tensors(obj, lambda t: t[lo:hi] if t.ndim > 0 and t.shape[0] == batch else t)
 
-        hs = kwargs["hidden_states"]
-        ready_evt = self._record_src_event(hs)
-        future = self.pool.submit(self._prepare_and_run, part(kwargs, half, batch), ready_evt, False, "cond_uncond")
+        # Stage inputs on device 2 from THIS thread: the worker must never touch device 1 while
+        # the main thread is computing on it (cross-thread access raced into illegal-address faults).
+        kw2 = self._to_dev2(part(kwargs, half, batch))
+        future = self.pool.submit(self._run_replica, kw2, "cond_uncond")
         out0 = self.orig(**part(kwargs, 0, half))
         out1 = future.result()
         s0, rebuild = _sample_parts(out0)
@@ -1949,8 +1911,9 @@ class DualDeviceCFG:
             return rebuild(_safe_move_tensor(s, hs.device, self.torch))
         self.last_first = (hs, t)
         if self.neg is not None:
-            ready_evt = self._record_src_event(hs)
-            future = self.pool.submit(self._prepare_and_run, dict(kwargs), ready_evt, True, "uncond")
+            # Stage on device 2 here (main thread); the worker only ever touches device 2.
+            kw2 = self._to_dev2(dict(kwargs), use_cached_neg=True)
+            future = self.pool.submit(self._run_replica, kw2, "uncond")
             self.pending = {"hs": hs, "t": t, "future": future}
         return self.orig(**kwargs)
 
