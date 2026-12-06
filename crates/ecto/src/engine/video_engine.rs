@@ -56,8 +56,8 @@ impl Default for RunnerTuning {
             attn: "auto".to_string(),
             cache: "fbc".to_string(),
             cfg_cache: "auto".to_string(),
-            asymmetric_cfg: "auto".to_string(),
-            motion_merge: "auto".to_string(),
+            asymmetric_cfg: "off".to_string(),
+            motion_merge: "off".to_string(),
             auto_throttle: true,
             adaptive_precision: "auto".to_string(),
             split_vae: "auto".to_string(),
@@ -636,7 +636,7 @@ mod tests {
             width: 832,
             height: 480,
             seed: 1,
-            cache_threshold: 0.05,
+            cache_threshold: 0.10,
             fast_steps: false,
             gpu_target: "auto",
             output: &out,
@@ -672,8 +672,9 @@ mod tests {
         assert_eq!(t.attn, "auto");
         assert_eq!(t.cache, "fbc");
         assert_eq!(t.cfg_cache, "auto");
-        assert_eq!(t.asymmetric_cfg, "auto");
-        assert_eq!(t.motion_merge, "auto");
+        // Quality-unsafe on Wan T4 bench (SSIM 57.6%); opt-in only.
+        assert_eq!(t.asymmetric_cfg, "off");
+        assert_eq!(t.motion_merge, "off");
         assert!(t.auto_throttle);
         assert_eq!(t.adaptive_precision, "auto");
         assert_eq!(t.split_vae, "auto");

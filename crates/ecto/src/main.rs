@@ -84,16 +84,16 @@ enum Commands {
         /// Step cache: fbc | taylorseer | pab | off
         #[arg(long, default_value = "fbc")]
         cache: String,
-        #[arg(long, default_value_t = 0.05)]
+        #[arg(long, default_value_t = 0.10)]
         cache_threshold: f32,
         /// Late-step unconditional CFG reuse: off | auto | aggressive
         #[arg(long, default_value = "auto")]
         cfg_cache: String,
         /// Shallow middle-block skip for unconditional CFG pass: off | auto | aggressive
-        #[arg(long, default_value = "auto")]
+        #[arg(long, default_value = "off")]
         asymmetric_cfg: String,
         /// Motion-gated FFN token skip: off | auto | aggressive
-        #[arg(long, default_value = "auto")]
+        #[arg(long, default_value = "off")]
         motion_merge: String,
         /// Dynamically adjust skipping from live latent velocity (enabled by default)
         #[arg(long, default_value_t = false)]

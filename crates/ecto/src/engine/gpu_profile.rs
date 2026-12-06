@@ -387,7 +387,7 @@ impl EctoRuntime {
                 width: 0,
                 height: 0,
                 seed: 42,
-                cache_threshold: 0.05,
+                cache_threshold: 0.10,
                 fast_steps: false,
                 gpu_target: gpu_target.as_str(),
                 output: out_path,

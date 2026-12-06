@@ -3396,7 +3396,7 @@ def build_parser():
     p.add_argument("--attn", choices=["auto", "sdpa", "sage", "radial"], default="auto",
                    help="Attention backend (auto tries SageAttention INT8 on CUDA then PyTorch SDPA)")
     p.add_argument("--cache", choices=["fbc", "taylorseer", "pab", "off"], default="fbc")
-    p.add_argument("--cache-threshold", type=float, default=0.05)
+    p.add_argument("--cache-threshold", type=float, default=0.10)
     p.add_argument("--cfg-cache", choices=["off", "auto", "aggressive"], default="off",
                    help="Reuse unconditional CFG predictions on late steps for extra speedup")
     p.add_argument("--asymmetric-cfg", choices=["off", "auto", "aggressive"], default="off",
