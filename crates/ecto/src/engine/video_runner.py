@@ -667,8 +667,50 @@ def _analyze_and_prefetch_model_shards(model_dir: str, skip_attrs=None, fast_sha
 SERVE_STATE = {"active": False, "te_cache": {}, "job": None}
 
 
+DEBUG_STATE = {"stage": "startup", "plan": None, "sizes": None, "torch": None}
+
+
+def gpu_mem_line(torch_mod=None) -> str:
+    """One line of per-GPU memory: allocated / reserved / peak / free (respects --vram-limit)."""
+    torch_mod = torch_mod or DEBUG_STATE.get("torch")
+    if torch_mod is None or not torch_mod.cuda.is_available():
+        return f"ram_avail={_available_system_ram_gb():.1f}GB"
+    parts = []
+    for i in range(torch_mod.cuda.device_count()):
+        try:
+            free_b = torch_mod.cuda.mem_get_info(i)[0]
+            parts.append(f"gpu{i} alloc={torch_mod.cuda.memory_allocated(i) / GB:.2f} reserved={torch_mod.cuda.memory_reserved(i) / GB:.2f} "
+                         f"peak={torch_mod.cuda.max_memory_allocated(i) / GB:.2f} free={free_b / GB:.2f}GB")
+        except Exception:
+            pass
+    parts.append(f"ram_avail={_available_system_ram_gb():.1f}GB")
+    return " | ".join(parts)
+
+
+def debug_stage(stage: str):
+    DEBUG_STATE["stage"] = stage
+    log(f"[debug] stage={stage} :: {gpu_mem_line()}")
+
+
+def dump_debug(exc):
+    """Printed on failure: what Ecto was doing and where memory was."""
+    log("=" * 20 + " ECTO DEBUG " + "=" * 20)
+    log(f"[debug] failed during stage: {DEBUG_STATE['stage']}")
+    log(f"[debug] error: {type(exc).__name__}: {str(exc).splitlines()[0][:300] if str(exc) else ''}")
+    log(f"[debug] memory plan: {DEBUG_STATE['plan']}  component sizes GB: {DEBUG_STATE['sizes']}")
+    log(f"[debug] memory now: {gpu_mem_line()}")
+    t = DEBUG_STATE.get("torch")
+    if t is not None and t.cuda.is_available():
+        for i in range(t.cuda.device_count()):
+            # Which modules hold GPU memory: helps tell 'text encoder still on GPU' from 'activations too big'.
+            log(f"[debug] gpu{i} summary:\n" + t.cuda.memory_summary(i, abbreviated=True))
+    log("=" * 52)
+
+
 def serve_event(kind: str, **data):
     """In --serve mode, emit a machine-readable progress line for the current job (read by `ecto serve`)."""
+    if kind == "stage" and "stage" in data:
+        debug_stage(str(data["stage"]))
     job = SERVE_STATE.get("job")
     if SERVE_STATE["active"] and job is not None:
         print("ECTO_PROGRESS " + json.dumps({"job": job["id"], "kind": kind, **data}), flush=True)
@@ -1031,8 +1073,11 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
                     torch_mod.cuda.empty_cache()
                 mark("park")
                 free_after = torch_mod.cuda.mem_get_info(0)[0] / GB
-                if te_gb + 0.5 < free_after:
+                te_on_gpu = te_gb + 0.5 < free_after
+                if te_on_gpu:
                     _move_attrs(pipe, TEXT_ENCODER_ATTRS, device)
+                log(f"[debug] text encode: te={te_gb:.2f}GB free={free_after:.2f}GB parked={parked_attrs or 'none'} "
+                    f"te_on={'gpu' if te_on_gpu else 'cpu'}")
                 mark("to_gpu")
             try:
                 out = orig_encode(*a, **kw)
@@ -3846,7 +3891,11 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if cand_mp.shard_stage1():
             model_parallel = cand_mp
 
+    log(f"[debug] memory plan choice: {plan} (sizes GB {sizes}, free {hw['free_vram_gb']} GB, reserve {reserve} GB)")
+    DEBUG_STATE["stage"] = f"placing model ({plan})"
     plan = apply_memory_plan(pipe, plan, torch_mod, device, reserve_gb=reserve)
+    DEBUG_STATE["plan"], DEBUG_STATE["sizes"] = plan, sizes
+    debug_stage(f"model placed ({plan})")
     if mode == "ecto" and fast_shards_enabled and device == "cuda" and plan in ("resident", "prefetch"):
         # Pin compact CPU-resident text encoder tensors (<=4GB with ample RAM headroom) for clean DMA offload.
         avail_ram_gb = _available_system_ram_gb()
@@ -4535,10 +4584,16 @@ def main():
     cc = f"sm_{hw['cc'][0]}{hw['cc'][1]}" if hw["cc"] else hw["device"]
     log(f"Device: {hw['name']} ({cc}, {hw['gpu_count']} GPU, {hw['free_vram_gb']}/{hw['total_vram_gb']} GB free)")
 
+    DEBUG_STATE["torch"] = torch
     if args.serve:
         serve_loop(args, hw, torch, diffusers, np, Image)
         return
-    run_job(args, hw, torch, diffusers, np, Image)
+    DEBUG_STATE["torch"] = torch
+    try:
+        run_job(args, hw, torch, diffusers, np, Image)
+    except Exception as exc:
+        dump_debug(exc)
+        raise
 
 
 class _JobCancelled(Exception):
@@ -4592,6 +4647,8 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
         except KeyboardInterrupt:
             raise
         except BaseException as exc:  # SystemExit from validation must not kill the server
+            if isinstance(exc, Exception):
+                dump_debug(exc)
             print("ECTO_JOB_ERROR " + json.dumps({"job": job["id"], "error": f"{type(exc).__name__}: {exc}"}), flush=True)
         finally:
             SERVE_STATE["job"] = None

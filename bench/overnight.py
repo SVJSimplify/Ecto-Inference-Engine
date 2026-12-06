@@ -157,7 +157,7 @@ def run_round(stage_dir, model, label, extra, timeout):
                 next_beat += 300
                 last = [l for l in log_path.read_text(errors="replace").splitlines() if l.strip()][-1:] or ["(no output yet)"]
                 log(f"{label}: still running, {(time.time() - t0) / 60:.0f} min — {last[0][-140:]}")
-    tail = log_path.read_text(errors="replace")[-3000:]
+    tail = log_path.read_text(errors="replace")[-12000:]
     ok = not timed_out and proc.returncode == 0 and out_json.is_file()
     if timed_out:
         tail = f"timeout after {timeout}s\n" + tail[-1500:]
@@ -168,6 +168,12 @@ def run_round(stage_dir, model, label, extra, timeout):
         elif proc.returncode and proc.returncode < 0:
             reason = f"killed by signal {-proc.returncode} (likely out of system RAM) — " + reason
         out_json.write_text(json.dumps({"error": reason, "log_tail": tail}))
+        # Show the cause right here so nobody has to dig for the log file.
+        lines = tail.splitlines()
+        dbg = [l for l in lines if "[debug]" in l and "summary" not in l][-12:]
+        log(f"{label}: --- last log lines ---\n" + "\n".join(lines[-15:]))
+        if dbg:
+            log(f"{label}: --- debug lines ---\n" + "\n".join(dbg))
     log(f"{label}: {'OK' if ok else 'FAILED'} in {time.time() - t0:.0f}s")
 
 
