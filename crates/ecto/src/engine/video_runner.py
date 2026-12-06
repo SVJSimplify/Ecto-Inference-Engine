@@ -167,8 +167,9 @@ def pick_dtype(torch_mod, hw, requested: str):
     if native_bf16:
         return torch_mod.bfloat16, "native bf16 (sm_80+)"
     major, minor = hw["cc"]
-    if major == 6 and minor != 0:
-        # GTX 10-series run fp16 math at a small fraction of fp32 speed.
+    if major < 6 or (major == 6 and minor != 0):
+        # Maxwell (sm_5x) and consumer Pascal (sm_61/62, GTX 10-series) run fp16 math at a small
+        # fraction of fp32 speed. P100 (sm_60) has fast fp16 and keeps it.
         return torch_mod.float32, f"sm_{major}{minor}: fp16 math is slow, using fp32"
     return torch_mod.float16, f"sm_{major}{minor}: no native bf16, using fp16"
 
@@ -2613,6 +2614,39 @@ class PromptEmbeddingCache:
         }
 
 
+def apply_fp16_storage(pipe, args, hw, dtype, torch_mod):
+    """Keep denoiser weights in fp16 but compute each layer in fp32 (diffusers layerwise casting).
+
+    For GPUs whose fp16 math is slow (Maxwell, consumer Pascal) Ecto computes in fp32, which
+    doubles weight memory. fp16 storage halves it again, so a 4-8 GB card can hold the denoiser.
+    auto = on for CUDA runs that compute in fp32; fp16 = force on; off = disable.
+    """
+    mode = getattr(args, "storage_dtype", "auto")
+    if mode == "off" or dtype != torch_mod.float32:
+        return None
+    if mode == "auto" and hw.get("device") != "cuda":
+        return None
+    applied = []
+    for attr in DENOISER_ATTRS:
+        mod = getattr(pipe, attr, None)
+        if mod is None or not hasattr(mod, "enable_layerwise_casting"):
+            continue
+        mod.enable_layerwise_casting(storage_dtype=torch_mod.float16, compute_dtype=torch_mod.float32)
+        # Pipelines take their latent dtype from module.dtype (now fp16); feed fp32 into fp32 compute.
+        orig_forward = mod.forward
+
+        def fp32_inputs(*a, _orig=orig_forward, **kw):
+            cast = lambda t: t.float() if hasattr(t, "is_floating_point") and t.is_floating_point() else t
+            return _orig(*[_map_tensors(x, cast) for x in a], **{k: _map_tensors(v, cast) for k, v in kw.items()})
+
+        mod.forward = fp32_inputs
+        applied.append(attr)
+    if applied:
+        log(f"fp16 weight storage + fp32 compute on {', '.join(applied)} (halves weight VRAM on fp32 GPUs).")
+        return "fp16-storage/fp32-compute"
+    return None
+
+
 def apply_lora_and_scheduler(pipe, diffusers_mod, args):
     """Wave 3: Optional few-step distilled LoRA fusing + fast scheduler override."""
     lora_label = None
@@ -2896,6 +2930,10 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     sched_label = None
     if mode == "ecto":
         lora_label, sched_label = apply_lora_and_scheduler(pipe, diffusers_mod, args)
+
+    storage_label = None
+    if mode == "ecto":
+        storage_label = apply_fp16_storage(pipe, args, hw, dtype, torch_mod)
 
     quant_label = None
     denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
@@ -3335,6 +3373,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "sequence_parallel": seq_split_stats,
         "split_vae": split_vae_stats,
         "quantize": quant_label,
+            "storage": storage_label,
         "compile": compile_label,
         "components_gb": sizes,
         "is_video": is_video,
@@ -3397,6 +3436,8 @@ def build_parser():
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
     p.add_argument("--split-vae", choices=["auto", "on", "off"], default="auto",
                    help="Split 3D VAE decoding spatially across 2 GPUs in max mode")
+    p.add_argument("--storage-dtype", choices=["auto", "fp16", "off"], default="auto",
+                   help="fp16 weight storage with fp32 compute (auto: on for GPUs that compute in fp32)")
     p.add_argument("--dual-dispatch", choices=["async", "thread"], default="async",
                    help="2-GPU guidance: queue GPU-2 work from the main thread (async) or a worker thread")
     p.add_argument("--parallel-mode", choices=["auto", "single", "data", "cfg", "sequence", "model", "pipeline", "hybrid", "async"], default="auto",

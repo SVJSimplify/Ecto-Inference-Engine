@@ -54,6 +54,22 @@ pip_install() {
 }
 
 if [ -n "$PY_BIN" ]; then
+  # Pre-Turing NVIDIA GPUs (Maxwell sm_5x, Pascal sm_6x, Volta sm_70) are not in current PyTorch
+  # CUDA 12.8+/13 wheels. The CUDA 12.6 wheels (PyTorch <= 2.14) are the last that include them.
+  LEGACY_CC=""
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    LEGACY_CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+  fi
+  case "$LEGACY_CC" in
+    5.*|6.*|7.0)
+      SM_TAG="sm_$(printf '%s' "$LEGACY_CC" | tr -d '.')"
+      if ! "$PY_BIN" -c "import torch,sys; sys.exit(0 if '$SM_TAG' in torch.cuda.get_arch_list() else 1)" >/dev/null 2>&1; then
+        echo "      Older GPU detected (compute $LEGACY_CC); installing PyTorch CUDA 12.6 build that still supports it..."
+        pip_install --index-url https://download.pytorch.org/whl/cu126 "torch<2.15" || \
+          echo "      Warning: could not install a PyTorch build for compute $LEGACY_CC; GPU may be unusable."
+      fi
+      ;;
+  esac
   if [ "${ECTO_FORCE_PIP:-0}" = "1" ] || ! "$PY_BIN" -c "import torch, diffusers, transformers, accelerate, peft, imageio_ffmpeg" >/dev/null 2>&1; then
     if ! "$PY_BIN" -c "import torch" >/dev/null 2>&1; then
       pip_install torch || true

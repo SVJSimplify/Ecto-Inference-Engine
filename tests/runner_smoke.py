@@ -124,6 +124,10 @@ def main():
                  "--parallel-devices", "cpu,cpu", "--compare")
         checks["max mode: guidance passes ran in parallel"] = mx["ecto"]["dual_device"]["parallel_pairs"] == 7
         checks["max mode: output identical to single device"] = mx["psnr_db"] == 50.0
+        st = run(wan, tmp / "wan_storage.mp4", "--frames", "9", "--steps", "6", "--cache", "off",
+                 "--precision", "fp32", "--storage-dtype", "fp16", "--compare")
+        checks["old-GPU fp16 storage + fp32 compute active"] = st["ecto"].get("storage") == "fp16-storage/fp32-compute"
+        checks["old-GPU fp16 storage matches fp32 output (SSIM >= 99%)"] = (st.get("ssim_pct") or 0) >= 99.0
         mxt = run(wan, tmp / "wan_max_thread.mp4", "--frames", "9", "--cache", "off", "--mode", "max",
                   "--parallel-devices", "cpu,cpu", "--dual-dispatch", "thread", "--compare")
         checks["max mode (threaded dispatch): guidance passes ran in parallel"] = mxt["ecto"]["dual_device"]["parallel_pairs"] == 7
