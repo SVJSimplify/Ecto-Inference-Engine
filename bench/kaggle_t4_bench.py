@@ -89,6 +89,7 @@ CONFIGS = [
     ("ecto plain + compile + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "off", "--compile", "default", "--prompt-cache", "off"]),
     ("ecto fbc 0.10 + compile + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.10", "--compile", "default", "--prompt-cache", "off"]),
     ("ecto causvid + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "off", *CAUSVID_ARGS]),
+    ("ecto fbc 0.10 + compile + fp16 vae + sage1 (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.10", "--compile", "default", "--attn", "sage", "--prompt-cache", "off"]),
     ("ecto fbc 0.15 + compile + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.15", "--compile", "default", "--prompt-cache", "off"]),
     ("ecto fbc 0.20 + compile + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.20", "--compile", "default", "--prompt-cache", "off"]),
     ("ecto fbc 0.25 + compile + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.25", "--compile", "default", "--prompt-cache", "off"]),

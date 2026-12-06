@@ -991,7 +991,15 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
         def resident_encode(*a, **kw):
             te_gb = sum(module_gb(getattr(pipe, attr, None)) for attr in TEXT_ENCODER_ATTRS)
             parked_attrs = []
-            if torch_mod.device(device).type == "cuda":
+            is_cuda = torch_mod.device(device).type == "cuda"
+            tm = {"t0": time.perf_counter()}
+
+            def mark(name):
+                if is_cuda:
+                    torch_mod.cuda.synchronize()
+                tm[name] = time.perf_counter()
+
+            if is_cuda:
                 free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
                 if te_gb + 1.5 >= free_gb:
                     for attr in (*DENOISER_ATTRS, "vae"):
@@ -999,11 +1007,15 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
                             _move_attrs(pipe, (attr,), "cpu")
                             parked_attrs.append(attr)
                     torch_mod.cuda.empty_cache()
+                mark("park")
                 free_after = torch_mod.cuda.mem_get_info(0)[0] / GB
                 if te_gb + 0.5 < free_after:
                     _move_attrs(pipe, TEXT_ENCODER_ATTRS, device)
+                mark("to_gpu")
             try:
-                return orig_encode(*a, **kw)
+                out = orig_encode(*a, **kw)
+                mark("encode")
+                return out
             finally:
                 avail_ram = _available_system_ram_gb()
                 if SERVE_STATE["active"] and any(getattr(pipe, attr, None) is not None for attr in TEXT_ENCODER_ATTRS):
@@ -1038,6 +1050,13 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
                         torch_mod.cuda.empty_cache()
                 if parked_attrs:
                     _move_attrs(pipe, tuple(parked_attrs), device)
+                mark("restore")
+                steps, prev = [], tm["t0"]
+                for k in ("park", "to_gpu", "encode", "restore"):
+                    if k in tm:
+                        steps.append(f"{k} {tm[k] - prev:.1f}s")
+                        prev = tm[k]
+                log(f"Text-encode breakdown ({te_gb:.1f} GB encoder): {', '.join(steps)}")
 
         resident_encode.__wrapped__ = getattr(orig_encode, "__wrapped__", orig_encode)
         pipe.encode_prompt = resident_encode
