@@ -124,6 +124,10 @@ def main():
                  "--parallel-devices", "cpu,cpu", "--compare")
         checks["max mode: guidance passes ran in parallel"] = mx["ecto"]["dual_device"]["parallel_pairs"] == 7
         checks["max mode: output identical to single device"] = mx["psnr_db"] == 50.0
+        mxt = run(wan, tmp / "wan_max_thread.mp4", "--frames", "9", "--cache", "off", "--mode", "max",
+                  "--parallel-devices", "cpu,cpu", "--dual-dispatch", "thread", "--compare")
+        checks["max mode (threaded dispatch): guidance passes ran in parallel"] = mxt["ecto"]["dual_device"]["parallel_pairs"] == 7
+        checks["max mode (threaded dispatch): output identical to single device"] = mxt["psnr_db"] == 50.0
 
         sys.path.insert(0, str(RUNNER.parent))
         import torch

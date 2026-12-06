@@ -1805,11 +1805,15 @@ class DualDeviceCFG:
     A worker thread driving device 2 raced into illegal-address faults on Kaggle 2xT4.
     """
 
-    def __init__(self, torch_mod, replica, device2, use_cache_context: bool):
+    def __init__(self, torch_mod, replica, device2, use_cache_context: bool, threaded: bool = False):
         self.torch = torch_mod
         self.replica = replica
         self.device2 = torch_mod.device(device2)
         self.use_cache_context = use_cache_context
+        # threaded=True: a worker thread launches the device-2 pass so neither GPU waits on the
+        # other's kernel-launch queue or host syncs (e.g. first-block-cache decisions). Inputs are
+        # still staged on the main thread; the worker only touches device 2.
+        self.pool = ThreadPoolExecutor(max_workers=1) if threaded else None
         self.orig = None
         self.neg = None
         self.neg_dev2 = None
@@ -1837,6 +1841,20 @@ class DualDeviceCFG:
             ctx = self.replica.cache_context(context_name) if self.use_cache_context else nullcontext()
             with ctx:
                 return self.replica(**kwargs)
+
+    def _start_replica(self, kwargs, context_name):
+        if self.pool is not None:
+            return self.pool.submit(self._run_replica, kwargs, context_name)
+        return self._launch_replica(kwargs, context_name)
+
+    @staticmethod
+    def _finish(handle):
+        return handle.result() if hasattr(handle, "result") and callable(handle.result) else handle
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+            self.pool = None
 
     def _run_replica(self, kwargs, context_name):
         torch = self.torch
@@ -1895,8 +1913,9 @@ class DualDeviceCFG:
         # Stage inputs on device 2 from THIS thread: the worker must never touch device 1 while
         # the main thread is computing on it (cross-thread access raced into illegal-address faults).
         kw2 = self._to_dev2(part(kwargs, half, batch))
-        out1 = self._launch_replica(kw2, "cond_uncond")
+        out1 = self._start_replica(kw2, "cond_uncond")
         out0 = self.orig(**part(kwargs, 0, half))
+        out1 = self._finish(out1)
         s0, rebuild = _sample_parts(out0)
         s1, _ = _sample_parts(out1)
         self.stats["batch_splits"] += 1
@@ -1908,7 +1927,7 @@ class DualDeviceCFG:
         if pend is not None and self._same_hs(hs, pend["hs"]) and self._same_t(t, pend["t"]) and self._same_neg(ehs):
             self.pending, self.last_first = None, None
             self.stats["parallel_pairs"] += 1
-            out = pend["out"]
+            out = self._finish(pend["out"])
             s, rebuild = _sample_parts(out)
             return rebuild(_safe_move_tensor(s, hs.device, self.torch))
         if pend is not None:
@@ -1924,7 +1943,7 @@ class DualDeviceCFG:
         if self.neg is not None:
             # Stage on device 2 here (main thread); the worker only ever touches device 2.
             kw2 = self._to_dev2(dict(kwargs), use_cached_neg=True)
-            out2 = self._launch_replica(kw2, "uncond")
+            out2 = self._start_replica(kw2, "uncond")
             self.pending = {"hs": hs, "t": t, "out": out2}
         return self.orig(**kwargs)
 
@@ -2174,7 +2193,13 @@ def prepare_dual_device(pipe, plan: str, args, hw, torch_mod):
     replica.eval()
     if torch_mod.cuda.is_available():
         torch_mod.cuda.empty_cache()
-    return DualDeviceCFG(torch_mod, replica, devices[1], use_cache_context=hasattr(replica, "cache_context"))
+    return DualDeviceCFG(
+        torch_mod,
+        replica,
+        devices[1],
+        use_cache_context=hasattr(replica, "cache_context"),
+        threaded=getattr(args, "dual_dispatch", "async") == "thread",
+    )
 
 
 def install_split_vae_decode(pipe, args, hw, torch_mod):
@@ -3274,6 +3299,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     if seq_split_ctrl is not None:
         del seq_split_ctrl
     if dual is not None:
+        dual.close()
         del dual
     del pipe
     if device == "cuda":
@@ -3369,6 +3395,8 @@ def build_parser():
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
     p.add_argument("--split-vae", choices=["auto", "on", "off"], default="auto",
                    help="Split 3D VAE decoding spatially across 2 GPUs in max mode")
+    p.add_argument("--dual-dispatch", choices=["async", "thread"], default="async",
+                   help="2-GPU guidance: queue GPU-2 work from the main thread (async) or a worker thread")
     p.add_argument("--parallel-mode", choices=["auto", "single", "data", "cfg", "sequence", "model", "pipeline", "hybrid", "async"], default="auto",
                    help="GPU parallelism: single, data/cfg, sequence-split FFN, pipeline/model sharding, hybrid, or async stagger")
     p.add_argument("--init-multi-cuda", choices=["auto", "on", "off"], default="auto",

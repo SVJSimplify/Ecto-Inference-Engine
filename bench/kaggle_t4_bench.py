@@ -71,6 +71,8 @@ CONFIGS = [
     ("ecto + prefetch + prompt-cache (1 GPU)", ["--mode", "balanced", "--offload", "prefetch", "--prompt-cache", "on", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle"]),
     ("ecto taylorseer (1 GPU)", ["--mode", "balanced", "--cache", "taylorseer"]),
     ("ecto max, no cache (2 GPUs)", ["--mode", "max", "--cache", "off", "--prompt-cache", "off"]),
+    ("ecto max + fbc 0.10 (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off"]),
+    ("ecto max + fbc 0.10, threaded (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off", "--dual-dispatch", "thread"]),
     ("ecto max + full stack (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--split-vae", "on", "--prompt-cache", "on"]),
 ]
 
