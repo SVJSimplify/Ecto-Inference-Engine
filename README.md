@@ -112,6 +112,26 @@ quit
 
 Each job prints `ECTO_JOB_DONE {...}` or `ECTO_JOB_ERROR {...}`; a failed job does not stop the server.
 
+### Ecto service (job API)
+
+`ecto serve` runs a local service (default `127.0.0.1:7432`) with one persistent worker that keeps
+models loaded between jobs. Jobs run in order; each job is a JSON object of the same options as the CLI.
+
+```bash
+ecto serve                                    # --model wan-1.3b --port 7432 --host 127.0.0.1
+curl -s localhost:7432/v1/video/jobs -d '{"prompt": "a red fox in snow", "preset": "balanced", "seed": 7}' \
+     -H 'Content-Type: application/json'      # -> {"id": "job-...", "status": "queued", ...}
+curl -N localhost:7432/v1/video/events        # live progress (server-sent events)
+```
+
+| Endpoint | |
+|---|---|
+| `POST /v1/video/jobs` | queue a job (`prompt` required; any runner option, e.g. `preset`, `model`, `seed`, `width`) |
+| `GET /v1/video/jobs`, `GET /v1/video/jobs/{id}` | status, stage, step/total, metrics, error, log tail |
+| `POST /v1/video/jobs/{id}/cancel` | queued: removed; running: stops at the next step |
+| `GET /v1/video/events[?job=id]` | server-sent events for every job change |
+| `GET /v1/video/outputs/{file}` | the finished MP4 |
+
 ### Main options
 
 | Option | Effect |

@@ -117,7 +117,7 @@ fn patched_runner_script_path() -> PathBuf {
 
 /// Resolves the video runner script: explicit ECTO_VIDEO_RUNNER override,
 /// local fast-patch (~/.ecto/runtime/patch_video_runner.py), or embedded runner.
-fn ensure_runner_script() -> Result<PathBuf, String> {
+pub fn ensure_runner_script() -> Result<PathBuf, String> {
     if let Some(custom) = std::env::var_os("ECTO_VIDEO_RUNNER") {
         let p = PathBuf::from(custom);
         if p.is_file() {
@@ -361,7 +361,7 @@ pub fn run_full_rust_self_update(force_full: bool, patch_only: bool) -> Result<(
     Ok(())
 }
 
-fn pick_python_bin() -> &'static str {
+pub fn pick_python_bin() -> &'static str {
     if Command::new("python3")
         .arg("--version")
         .stdout(Stdio::null())

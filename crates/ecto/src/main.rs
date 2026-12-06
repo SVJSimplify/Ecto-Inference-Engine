@@ -23,6 +23,12 @@ enum Commands {
     Serve {
         #[arg(long, default_value_t = 7432)]
         port: u16,
+        /// Address to bind. 127.0.0.1 keeps the job API private to this machine.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Model the video worker starts with (jobs may pass their own "model")
+        #[arg(long, default_value = "wan-1.3b")]
+        model: String,
         #[arg(long, default_value_t = true)]
         headless: bool,
         #[arg(long, default_value = "auto")]
@@ -220,13 +226,15 @@ async fn main() {
     match cli.command {
         Commands::Serve {
             port,
+            host,
+            model,
             headless,
             gpu,
         } => {
             let runtime = Arc::new(
                 EctoRuntime::init(headless, gpu, TierBudget::new(16.0, 32.0, 5.5)).await,
             );
-            server::serve_http(runtime, port).await;
+            server::serve_http_on(runtime, &host, port, &model).await;
         }
         Commands::Pull { source, token, all } => {
             let resolved_token = token.or_else(|| std::env::var("HF_TOKEN").ok());

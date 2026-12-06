@@ -3,14 +3,17 @@ use crate::engine::format_loader::{
 };
 use crate::engine::gpu_profile::EctoRuntime;
 use crate::engine::model_puller::pull_model;
+use crate::jobs::JobManager;
 use axum::{
     body::Body,
-    extract::State,
+    extract::{Path as UrlPath, Query, State},
     http::{header, StatusCode},
-    response::Response,
+    response::sse::{Event, KeepAlive, Sse},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+use std::convert::Infallible;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,7 +73,24 @@ struct HealthResponse<'a> {
     adapter: String,
 }
 
+/// Video job API (used by the desktop app and scripts). Jobs run one at a time on a persistent worker.
+pub fn video_router(jobs: Arc<JobManager>) -> Router {
+    Router::new()
+        .route("/v1/video/jobs", post(submit_job).get(list_jobs))
+        .route("/v1/video/jobs/:id", get(get_job))
+        .route("/v1/video/jobs/:id/cancel", post(cancel_job))
+        .route("/v1/video/events", get(job_events))
+        .route("/v1/video/outputs/:file", get(get_output))
+        .with_state(jobs)
+}
+
 pub async fn serve_http(runtime: Arc<EctoRuntime>, port: u16) {
+    serve_http_on(runtime, "0.0.0.0", port, "Wan-AI/Wan2.1-T2V-1.3B-Diffusers").await
+}
+
+pub async fn serve_http_on(runtime: Arc<EctoRuntime>, host: &str, port: u16, default_model: &str) {
+    let jobs = JobManager::new(default_model);
+    tokio::spawn(jobs.clone().run());
     let app = Router::new()
         .route("/v1/ecto/health", get(health))
         .route("/v1/ecto/models", get(list_models))
@@ -78,9 +98,10 @@ pub async fn serve_http(runtime: Arc<EctoRuntime>, port: u16) {
         .route("/v1/ecto/models/scan", post(scan_models_route))
         .route("/v1/ecto/models/import", post(import_model_route))
         .route("/v1/ecto/infer", post(infer_ndjson))
-        .with_state(runtime);
+        .with_state(runtime)
+        .merge(video_router(jobs));
 
-    let addr = format!("0.0.0.0:{}", port);
+    let addr = format!("{}:{}", host, port);
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
     println!("Ecto daemon listening on http://{}", addr);
     axum::serve(listener, app).await.unwrap();
@@ -167,4 +188,72 @@ async fn infer_ndjson(
         .header(header::CONTENT_TYPE, "application/x-ndjson")
         .body(Body::from(payload))
         .unwrap()
+}
+
+async fn submit_job(State(jobs): State<Arc<JobManager>>, Json(req): Json<serde_json::Value>) -> Response {
+    match jobs.submit(req).await {
+        Ok(job) => (StatusCode::CREATED, Json(serde_json::json!(job))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn list_jobs(State(jobs): State<Arc<JobManager>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "jobs": jobs.list().await }))
+}
+
+async fn get_job(State(jobs): State<Arc<JobManager>>, UrlPath(id): UrlPath<String>) -> Response {
+    match jobs.get(&id).await {
+        Some(job) => Json(serde_json::json!(job)).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "no such job" }))).into_response(),
+    }
+}
+
+async fn cancel_job(State(jobs): State<Arc<JobManager>>, UrlPath(id): UrlPath<String>) -> Response {
+    match jobs.cancel(&id).await {
+        Ok(job) => Json(serde_json::json!(job)).into_response(),
+        Err(e) => (StatusCode::CONFLICT, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    job: Option<String>,
+}
+
+/// Server-sent events: one JSON message per job change (`kind` + full `job`). `?job=<id>` filters.
+async fn job_events(
+    State(jobs): State<Arc<JobManager>>,
+    Query(q): Query<EventsQuery>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let rx = jobs.subscribe();
+    let stream = futures_util::stream::unfold((rx, q.job), |(mut rx, filter)| async move {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    if let Some(f) = &filter {
+                        if !msg.contains(&format!("\"id\":\"{}\"", f)) {
+                            continue;
+                        }
+                    }
+                    return Some((Ok(Event::default().data(msg)), (rx, filter)));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn get_output(State(jobs): State<Arc<JobManager>>, UrlPath(file): UrlPath<String>) -> Response {
+    let safe = !file.is_empty() && file.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !file.starts_with('.');
+    let path = jobs.outputs_dir.join(&file);
+    match (safe, tokio::fs::read(&path).await) {
+        (true, Ok(bytes)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "video/mp4")
+            .body(Body::from(bytes))
+            .unwrap(),
+        _ => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "no such output" }))).into_response(),
+    }
 }

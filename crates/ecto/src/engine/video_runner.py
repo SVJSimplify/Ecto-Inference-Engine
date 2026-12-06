@@ -663,7 +663,23 @@ def _analyze_and_prefetch_model_shards(model_dir: str, skip_attrs=None, fast_sha
 # --serve keeps the process (and the text encoder, ~75 s of each cold load on Wan) alive between jobs.
 # Only text encoders are reused: they are never wrapped by Ecto's speed hooks, so reusing them cannot
 # leak per-job state. Denoiser and VAE reload per job (a few seconds from the page cache).
-SERVE_STATE = {"active": False, "te_cache": {}}
+SERVE_STATE = {"active": False, "te_cache": {}, "job": None}
+
+
+def serve_event(kind: str, **data):
+    """In --serve mode, emit a machine-readable progress line for the current job (read by `ecto serve`)."""
+    job = SERVE_STATE.get("job")
+    if SERVE_STATE["active"] and job is not None:
+        print("ECTO_PROGRESS " + json.dumps({"job": job["id"], "kind": kind, **data}), flush=True)
+
+
+def serve_cancel_requested() -> bool:
+    job = SERVE_STATE.get("job")
+    path = job.get("cancel_file") if job else None
+    if path and os.path.exists(path):
+        job["cancelled"] = True
+        return True
+    return False
 
 
 def _serve_te_key(args, dtype):
@@ -3073,6 +3089,10 @@ class StageTimer:
             self.torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = True
 
         def cb(pipe, step_index, timestep, callback_kwargs):
+            if SERVE_STATE["active"]:
+                serve_event("step", step=step_index + 1, total=getattr(pipe, "_num_timesteps", None))
+                if serve_cancel_requested():
+                    pipe._interrupt = True  # diffusers skips the remaining steps
             if self.sync_steps:
                 self.sync()
             self.step_marks.append(time.perf_counter())
@@ -3332,6 +3352,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     if skip_te:
         log("Prompt cache hit detected; skipping text encoder weights during load.")
     log(f"Stage 1/3: Loading pipeline ({_mem_debug_str(torch_mod)})")
+    serve_event("stage", stage="loading")
     te_key = _serve_te_key(args, dtype)
     reuse_te = SERVE_STATE["te_cache"].get(te_key) if (SERVE_STATE["active"] and not skip_te) else None
     if reuse_te:
@@ -3711,6 +3732,14 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     timer.wrap(pipe, "encode_prompt", "text_encode_s")
     if getattr(pipe, "vae", None) is not None:
         timer.wrap(pipe.vae, "decode", "vae_decode_s")
+        if SERVE_STATE["active"]:
+            _timed_decode = pipe.vae.decode
+
+            def _decode_with_event(*a, **kw):
+                serve_event("stage", stage="decoding")
+                return _timed_decode(*a, **kw)
+
+            pipe.vae.decode = _decode_with_event
     timer.cfg_steps = max(0, int(getattr(args, "cfg_steps", 0) or 0))
     if timer.cfg_steps and not (args.guidance_scale > 1.0 and "callback_on_step_end" in params):
         timer.cfg_steps = 0
@@ -3749,6 +3778,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             log(f"Adjusted to valid sizes: {shape_note}")
 
     log(f"Stage 3/3: Running inference ({_mem_debug_str(torch_mod)})")
+    serve_event("stage", stage="generating")
     if device == "cuda":
         for dev_idx in range(max(1, torch_mod.cuda.device_count())):
             torch_mod.cuda.reset_peak_memory_stats(dev_idx)
@@ -3803,6 +3833,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     base_out = Path(args.output)
     out_file = str(base_out.with_name(f"baseline_{base_out.name}")) if mode == "baseline" else str(base_out)
     t_exp0 = time.perf_counter()
+    serve_event("stage", stage="saving")
     saved_path = write_video(frames_u8, out_file, fps, pil_image_mod, prefer_nvenc=(device == "cuda"))
     export_s = time.perf_counter() - t_exp0
 
@@ -4050,6 +4081,10 @@ def main():
     run_job(args, hw, torch, diffusers, np, Image)
 
 
+class _JobCancelled(Exception):
+    pass
+
+
 def serve_loop(args, hw, torch, diffusers, np, Image):
     """Read one JSON object per stdin line with argument overrides, e.g.
     {"prompt": "a red fox", "seed": 7, "output": "fox.mp4"}; run each as a job in this process.
@@ -4064,10 +4099,14 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
         if line in ("quit", "exit"):
             break
         job_args = copy.copy(args)
+        job = {"id": n, "cancel_file": None, "cancelled": False}
         try:
             req = json.loads(line)
             if not isinstance(req, dict):
                 raise ValueError("each line must be a JSON object of argument overrides")
+            job["id"] = req.pop("job_id", n)
+            job["cancel_file"] = req.pop("cancel_file", None)
+            SERVE_STATE["job"] = job
             unknown = sorted(k for k in req if k.replace("-", "_") not in valid)
             if unknown:
                 raise ValueError(f"unknown argument(s): {', '.join(unknown)}")
@@ -4077,11 +4116,25 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 apply_preset(job_args, sys.argv[1:] + [f"--{k.replace('_', '-')}" for k in req if k != "preset"])
             job_args.serve = False
             t0 = time.perf_counter()
+            serve_event("start")
+            if serve_cancel_requested():
+                raise _JobCancelled()
             run_job(job_args, hw, torch, diffusers, np, Image)
-            print("ECTO_JOB_DONE " + json.dumps({"job": n, "output": job_args.output, "wall_s": round(time.perf_counter() - t0, 2)}), flush=True)
-        except Exception as exc:
-            print("ECTO_JOB_ERROR " + json.dumps({"job": n, "error": f"{type(exc).__name__}: {exc}"}), flush=True)
+            if job["cancelled"]:
+                raise _JobCancelled()
+            print("ECTO_JOB_DONE " + json.dumps({"job": job["id"], "output": job_args.output, "wall_s": round(time.perf_counter() - t0, 2)}), flush=True)
+        except _JobCancelled:
+            try:
+                Path(job_args.output).unlink()
+            except Exception:
+                pass
+            print("ECTO_JOB_CANCELLED " + json.dumps({"job": job["id"]}), flush=True)
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:  # SystemExit from validation must not kill the server
+            print("ECTO_JOB_ERROR " + json.dumps({"job": job["id"], "error": f"{type(exc).__name__}: {exc}"}), flush=True)
         finally:
+            SERVE_STATE["job"] = None
             park_serve_components(torch)
 
 
