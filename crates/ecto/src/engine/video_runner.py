@@ -1225,6 +1225,29 @@ def apply_memory_plan(pipe, plan: str, torch_mod, device: str, reserve_gb: float
 # ---------------------------------------------------------------- step caching & Ecto speed innovations
 
 
+def compile_blocks_regional(torch_mod, denoiser, mode: str) -> int:
+    """torch.compile each repeated transformer block's own forward. Returns blocks compiled (0 = none)."""
+    blocks = None
+    for name in ("blocks", "transformer_blocks", "single_transformer_blocks"):
+        cand = getattr(denoiser, name, None)
+        if isinstance(cand, torch_mod.nn.ModuleList) and len(cand):
+            blocks = cand
+            break
+    if blocks is None:
+        return 0
+    try:
+        import torch._dynamo as dynamo
+
+        # 30 identical blocks share one graph; leave headroom so none fall back to eager.
+        dynamo.config.cache_size_limit = max(dynamo.config.cache_size_limit, len(blocks) + 8)
+        for blk in blocks:
+            blk.forward = torch_mod.compile(blk.forward, mode=mode, dynamic=False)
+    except Exception as exc:
+        log(f"Per-block torch.compile('{mode}') skipped: {exc}")
+        return 0
+    return len(blocks)
+
+
 def enable_step_cache(pipe, denoiser, method: str, threshold: float, diffusers_mod, torch_mod, schedule_aware: bool = True, total_steps: int = 30):
     """Attach a Diffusers cache hook to a denoiser. Returns (label, schedule_controller)."""
     if method == "off":
@@ -3312,6 +3335,13 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             if cand_rope.install():
                 rope_cache_ctrl = cand_rope
 
+        # With a step cache, compile each transformer block (before the cache hooks wrap them) instead
+        # of the whole forward: whole-forward compile traced FBC's Python skip logic and stopped it
+        # skipping after ~5 steps on Kaggle (382 s vs 294 s uncompiled).
+        regional_compiled = 0
+        if denoiser is not None and args.compile not in ("off", "auto") and args.cache != "off":
+            regional_compiled = compile_blocks_regional(torch_mod, denoiser, args.compile)
+
         schedule_aware_enabled = getattr(args, "schedule_cache", "auto") != "off"
         cache_label, sched_cache_ctrl = enable_step_cache(
             pipe,
@@ -3339,7 +3369,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 if (device == "cuda" and hw["cc"][0] >= 8 and plan in ("none", "resident") and motion_ctrl is None and seq_split_ctrl is None and model_parallel is None)
                 else "off"
             )
-        if denoiser is not None and compile_target != "off":
+        if regional_compiled:
+            compile_label = f"{args.compile}/per-block({regional_compiled})"
+        elif denoiser is not None and compile_target != "off":
             try:
                 denoiser.forward = torch_mod.compile(denoiser.forward, mode=compile_target)
                 compile_label = compile_target

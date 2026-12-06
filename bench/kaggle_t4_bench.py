@@ -79,10 +79,11 @@ CONFIGS = [
     ("ecto max, no cache (2 GPUs)", ["--mode", "max", "--cache", "off", "--prompt-cache", "off"]),
     ("ecto max + fbc 0.10 (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off"]),
     ("ecto max + fbc 0.10, threaded (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off", "--dual-dispatch", "thread"]),
-    ("ecto resident + fbc 0.10 + torch.compile (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.10", "--compile", "default", "--prompt-cache", "off"]),
+    ("ecto resident + fbc 0.10 + per-block compile (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.10", "--compile", "default", "--prompt-cache", "off"]),
     ("ecto max + fbc 0.10 + tiny vae (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off", "--vae", "tiny"]),
     ("causvid lora 8 steps, no cfg (1 GPU)", ["--mode", "balanced", "--cache", "off", *CAUSVID_ARGS]),
     ("causvid lora 8 steps, no cfg (2 GPUs)", ["--mode", "max", "--cache", "off", *CAUSVID_ARGS]),
+    ("causvid + tiny vae (1 GPU)", ["--mode", "balanced", "--cache", "off", *CAUSVID_ARGS, "--vae", "tiny"]),
     ("ecto max + full stack (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--split-vae", "on", "--prompt-cache", "on"]),
 ]
 
