@@ -104,6 +104,11 @@ CONFIGS = [
     ("ecto fbc 0.20 + extrapolate 1.0 + compile (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.20", "--cache-extrapolate", "1.0", "--compile", "default", "--prompt-cache", "off"]),
     ("ecto fbc 0.25 + extrapolate 1.0 + compile (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.25", "--cache-extrapolate", "1.0", "--compile", "default", "--prompt-cache", "off"]),
     ("ecto fbc 0.30 + extrapolate 1.0 + compile (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.30", "--cache-extrapolate", "1.0", "--compile", "default", "--prompt-cache", "off"]),
+    # Small + upscale: generate at half width/height, upscale x2 (Real-ESRGAN compact) to 832x480.
+    ("upscale: preset turbo (1 GPU)", ["--mode", "balanced", "--preset", "turbo", "--prompt-cache", "off"]),
+    ("upscale: causvid half-size + esrgan, full vae (1 GPU)", ["--mode", "balanced", "--cache", "off", *CAUSVID_ARGS, "--upscale", "2"]),
+    ("upscale: defaults half-size + esrgan (1 GPU)", ["--mode", "balanced", "--prompt-cache", "off", "--upscale", "2", "--keep-defaults"]),
+    ("upscale: defaults half-size + lanczos (1 GPU)", ["--mode", "balanced", "--prompt-cache", "off", "--upscale", "2", "--upscaler", "lanczos", "--keep-defaults"]),
     ("ecto max + full stack (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--split-vae", "on", "--prompt-cache", "on"]),
 ]
 

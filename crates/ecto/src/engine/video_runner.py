@@ -3101,6 +3101,80 @@ class StageTimer:
 # ---------------------------------------------------------------- frames & export
 
 
+REALESRGAN_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth"
+_UPSCALER_CACHE = {}
+
+
+def _build_srvgg_compact(torch_mod, num_feat=64, num_conv=32, scale=4):
+    """Real-ESRGAN 'realesr-general-x4v3' (SRVGGNetCompact, BSD-3): conv+PReLU stack, pixel shuffle,
+    plus a nearest-upsampled skip. Key layout matches the released checkpoint (body.0 .. body.66)."""
+    nn, F = torch_mod.nn, torch_mod.nn.functional
+
+    class SRVGGNetCompact(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = scale
+            body = [nn.Conv2d(3, num_feat, 3, 1, 1), nn.PReLU(num_parameters=num_feat)]
+            for _ in range(num_conv):
+                body += [nn.Conv2d(num_feat, num_feat, 3, 1, 1), nn.PReLU(num_parameters=num_feat)]
+            body.append(nn.Conv2d(num_feat, 3 * scale * scale, 3, 1, 1))
+            self.body = nn.ModuleList(body)
+            self.upsampler = nn.PixelShuffle(scale)
+
+        def forward(self, x):
+            out = x
+            for layer in self.body:
+                out = layer(out)
+            return self.upsampler(out) + F.interpolate(x, scale_factor=self.scale, mode="nearest")
+
+    return SRVGGNetCompact()
+
+
+def _load_realesrgan(torch_mod, device):
+    key = ("esrgan", str(device))
+    if key in _UPSCALER_CACHE:
+        return _UPSCALER_CACHE[key]
+    path = Path(os.environ.get("ECTO_REALESRGAN") or Path.home() / ".ecto" / "models" / "realesrgan" / "realesr-general-x4v3.pth")
+    if not path.is_file():
+        import urllib.request
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        log(f"Downloading Real-ESRGAN compact upscaler (~5 MB) -> {path}")
+        tmp = path.with_suffix(".part")
+        urllib.request.urlretrieve(REALESRGAN_URL, tmp)
+        tmp.replace(path)
+    ckpt = torch_mod.load(str(path), map_location="cpu", weights_only=True)  # tensors only, no code
+    sd = ckpt.get("params_ema") or ckpt.get("params") or ckpt
+    net = _build_srvgg_compact(torch_mod)
+    net.load_state_dict(sd, strict=True)
+    dtype = torch_mod.float16 if str(device).startswith("cuda") else torch_mod.float32
+    net = net.eval().to(device=device, dtype=dtype)
+    _UPSCALER_CACHE[key] = (net, dtype)
+    return net, dtype
+
+
+def upscale_frames(frames_u8, out_h: int, out_w: int, method: str, torch_mod, np_mod, pil_image_mod, device: str):
+    """Upscale generated frames to the requested size. Returns (frames, method_used)."""
+    if method == "esrgan":
+        try:
+            net, dtype = _load_realesrgan(torch_mod, device)
+            F = torch_mod.nn.functional
+            out = []
+            with torch_mod.inference_mode():
+                for i in range(0, len(frames_u8), 8):
+                    x = torch_mod.from_numpy(np_mod.stack(frames_u8[i : i + 8])).to(device)
+                    x = x.permute(0, 3, 1, 2).to(dtype) / 255.0
+                    y = net(x).float().clamp_(0, 1)
+                    y = F.interpolate(y, size=(out_h, out_w), mode="area")  # x4 -> target, antialiased
+                    y = (y * 255.0 + 0.5).clamp_(0, 255).to(torch_mod.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                    out.extend(y[j] for j in range(y.shape[0]))
+            return out, "esrgan-x4v3"
+        except Exception as exc:
+            log(f"Real-ESRGAN upscale unavailable ({str(exc).splitlines()[0][:120]}); using Lanczos.")
+    resample = getattr(getattr(pil_image_mod, "Resampling", pil_image_mod), "LANCZOS")
+    return [np_mod.asarray(pil_image_mod.fromarray(f).resize((out_w, out_h), resample)) for f in frames_u8], "lanczos"
+
+
 def frames_to_uint8_list(frames_obj, np_mod, pil_image_mod):
     if isinstance(frames_obj, list):
         if len(frames_obj) > 0 and isinstance(frames_obj[0], list):
@@ -3319,6 +3393,12 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
 
     sizes = component_sizes(pipe)
     frames, height, width, shape_note = resolve_shape(args, spec)
+    up_factor = int(getattr(args, "upscale", 1) or 1) if mode == "ecto" else 1
+    out_h, out_w = height, width
+    if up_factor > 1:
+        mult = spec["res_mult"] if spec else 16
+        height, width = snap_dim(height // up_factor, mult), snap_dim(width // up_factor, mult)
+        log(f"Generating at {width}x{height}, upscaling x{up_factor} to {out_w}x{out_h} ({args.upscaler}).")
     raw_parallel_mode = getattr(args, "parallel_mode", "auto") if mode == "ecto" else "single"
     parallel_mode = "cfg" if raw_parallel_mode == "data" else raw_parallel_mode
     max_mode = mode == "ecto" and (args.mode == "max" or parallel_mode in ("pipeline", "model", "async", "data", "cfg", "hybrid"))
@@ -3708,6 +3788,17 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     if raw_frames is None:
         raw_frames = result[0]
     frames_u8 = frames_to_uint8_list(raw_frames, np_mod, pil_image_mod)
+    upscale_info = None
+    if up_factor > 1 and frames_u8:
+        t_up0 = time.perf_counter()
+        gen_hw = (width, height)
+        frames_u8, up_method = upscale_frames(frames_u8, out_h, out_w, args.upscaler, torch_mod, np_mod, pil_image_mod, device)
+        if device == "cuda":
+            torch_mod.cuda.synchronize()
+        upscale_s = time.perf_counter() - t_up0
+        gen_s += upscale_s  # the finished video includes the upscale
+        height, width = out_h, out_w
+        upscale_info = {"factor": up_factor, "method": up_method, "generated": f"{gen_hw[0]}x{gen_hw[1]}", "upscale_s": round(upscale_s, 2)}
 
     base_out = Path(args.output)
     out_file = str(base_out.with_name(f"baseline_{base_out.name}")) if mode == "baseline" else str(base_out)
@@ -3765,6 +3856,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "cfg_cache": args.cfg_cache if cfg_wrapper else "off",
         "cfg_skipped": cfg_skipped,
         "cfg_steps": state.get("cfg_cut_at"),
+        "upscale": upscale_info,
         "cache_predicted_steps": sum(x.predicted for x in extrap_ctrls) if extrap_ctrls else None,
         "asymmetric_cfg": args.asymmetric_cfg if asym_wrapper else "off",
         "asymmetric_uncond_calls": asym_calls,
@@ -3828,6 +3920,10 @@ def build_parser():
     p.add_argument("--cache", choices=["fbc", "taylorseer", "pab", "off"], default="fbc")
     p.add_argument("--cache-threshold", type=float, default=0.15,
                    help="FBC skip threshold; 0.15 measured 99.2%% SSIM at 2.27x on T4 (0.20: 97.7%%, 2.76x)")
+    p.add_argument("--upscale", type=int, choices=[1, 2, 3, 4], default=1,
+                   help="Generate at 1/N width and height, then upscale to the requested size (much faster, softer)")
+    p.add_argument("--upscaler", choices=["esrgan", "lanczos"], default="esrgan",
+                   help="esrgan = Real-ESRGAN compact (BSD-3, ~5 MB, auto-download); lanczos = plain resize")
     p.add_argument("--cache-extrapolate", type=float, default=0.0,
                    help="FBC: predict skipped steps from the last two computed ones (0 = reuse last, 1 = full linear)")
     p.add_argument("--cfg-cache", choices=["off", "auto", "aggressive"], default="off",
@@ -3840,7 +3936,7 @@ def build_parser():
                    help="Dynamically adjust token/CFG skipping from live latent velocity")
     p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
-    p.add_argument("--preset", choices=["off", "fast", "balanced", "quality"], default="off",
+    p.add_argument("--preset", choices=["off", "turbo", "fast", "balanced", "quality"], default="off",
                    help="fast = CausVid 8 steps; balanced = CausVid 0.6 + CFG on 3 steps; quality = step skip 0.15 + full VAE (the defaults); fast/balanced use the light VAE")
     p.add_argument("--cfg-steps", type=int, default=0,
                    help="Use CFG only for the first N steps, then one pass per step (0 = every step)")
@@ -3902,6 +3998,10 @@ PRESETS = {
     "balanced": {  # ~70 s: CausVid at 0.6 + light CFG on the first 3 steps; natural look
         "lora": CAUSVID_LORA, "lora_scale": 0.6, "steps": 8, "guidance_scale": 1.5, "cfg_steps": 3,
         "cache": "off", "vae": "tiny",
+    },
+    "turbo": {  # ~10 s target on T4 (server mode / cached prompt): half-size CausVid + light VAE + upscale
+        "lora": CAUSVID_LORA, "lora_scale": 0.95, "steps": 8, "guidance_scale": 1.0, "cache": "off", "vae": "tiny",
+        "upscale": 2, "upscaler": "esrgan",
     },
     "quality": {  # T4, 1 GPU: FBC 0.15 + compile + full fp16 VAE = 169 s at 99.2% SSIM vs plain (= the defaults)
         "cache": "fbc", "cache_threshold": 0.15, "vae": "full", "compile": "auto",

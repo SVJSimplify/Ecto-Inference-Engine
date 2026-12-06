@@ -91,6 +91,7 @@ python ~/.ecto/repo/crates/ecto/src/engine/video_runner.py \
 
 | Preset | What it sets | Look |
 |---|---|---|
+| `turbo` | `fast` at half width/height, then Real-ESRGAN x2 upscale (target ~10 s on T4 with a cached prompt; benchmark pending) | previews/drafts; softer, upscaler look |
 | `fast` | CausVid LoRA 0.95, 8 steps, no CFG, light VAE | sharpest, glossy/CG on natural scenes |
 | `balanced` | CausVid LoRA 0.6, 8 steps, CFG 1.5 on the first 3 steps only, light VAE | natural, recommended |
 | `quality` | Step skip (FBC 0.15), full fp16 VAE, auto compile (= the defaults) | closest to plain Wan (99.2% SSIM) |
@@ -120,6 +121,7 @@ Each job prints `ECTO_JOB_DONE {...}` or `ECTO_JOB_ERROR {...}`; a failed job do
 | `--cache-extrapolate 0..1` | Predict skipped steps from the last two computed ones instead of reusing the last (experimental, benchmark pending) |
 | `--lora owner/repo::file.safetensors --lora-scale` | Fuse a LoRA (e.g. CausVid) |
 | `--cfg-steps N` | Classifier-free guidance only for the first N steps, one pass per step after |
+| `--upscale 2 --upscaler esrgan\|lanczos` | Generate at half width/height and upscale to the requested size (~4x fewer tokens, much faster, softer detail). `esrgan` = Real-ESRGAN compact (BSD-3, ~5 MB, auto-download) |
 | `--vae tiny` | Light VAE decoder (TAEW2.1): ~0.8 s decode, softer fine detail |
 | `--vae-precision auto\|fp16\|fp32` | Full-VAE decode precision; auto = fp16 on sm_70+, fp32 retry on overflow |
 | `--compile auto\|default` | Per-block `torch.compile` (compatible with step skipping) |
@@ -170,7 +172,7 @@ python tests/runner_smoke.py   # CPU: tiny random Wan + LTX pipelines -> real MP
 - Benchmark extrapolated step skipping and other models (Wan2.2 TI2V-5B: 720p-native, sizes in multiples of 32;
   LTX-Video) with the same notebook
 - Low-end GPUs (e.g. GeForce 920MX, 2 GB) and a native Windows installer
-- Small-size generation + upscale + frame interpolation
+- Benchmark `--upscale` / `turbo`; latent "hires fix" refine pass; frame interpolation
 
 ## Web Workbench
 

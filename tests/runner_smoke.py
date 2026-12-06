@@ -157,6 +157,11 @@ def main():
         checks["cfg-steps: CFG cut after step 2"] = cs["ecto"].get("cfg_steps") == 2
         fv = run(wan, tmp / "wan_vae16.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--vae-precision", "fp16")
         checks["fp16 full-VAE decode active"] = fv["ecto"].get("vae") == "full-fp16"
+        up = run(wan, tmp / "wan_up.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--width", "64", "--height", "64",
+                 "--upscale", "2", "--upscaler", "lanczos")
+        checks["upscale: generated half size, output full size"] = (
+            (up["ecto"].get("upscale") or {}).get("generated") == "32x32" and up["ecto"]["width"] == 64 and up["ecto"]["height"] == 64
+        )
         xa = run(wan, tmp / "wan_fbc.mp4", "--frames", "9", "--steps", "16", "--guidance-scale", "3",
                  "--cache", "fbc", "--cache-threshold", "0.1")
         xb = run(wan, tmp / "wan_xfbc.mp4", "--frames", "9", "--steps", "16", "--guidance-scale", "3",
