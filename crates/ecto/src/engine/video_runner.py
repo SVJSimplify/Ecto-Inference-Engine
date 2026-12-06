@@ -2624,7 +2624,9 @@ def apply_lora_and_scheduler(pipe, diffusers_mod, args):
                 pipe.fuse_lora(lora_scale=float(args.lora_scale))
             lora_label = f"{args.lora}@{args.lora_scale}"
         except Exception as exc:
-            log(f"LoRA '{args.lora}' skipped ({exc}); ensure peft is installed and compatible.")
+            # A requested LoRA that silently fails turns an 8-step distilled run into a broken video
+            # that still looks "fast"; fail loudly instead.
+            raise RuntimeError(f"LoRA '{args.lora}' failed to load ({exc}); ensure peft is installed and compatible.") from exc
 
     req_sched = getattr(args, "scheduler", "auto")
     if req_sched != "auto" and getattr(pipe, "scheduler", None) is not None:

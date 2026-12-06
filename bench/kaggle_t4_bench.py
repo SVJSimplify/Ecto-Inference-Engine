@@ -61,6 +61,12 @@ def _load_runner_helpers():
     return mod.compute_video_metrics, mod.resolve_ffmpeg_bin
 
 
+# Few-step distilled LoRA for Wan 1.3B (Kijai's CausVid extraction; loads via diffusers load_lora_weights). Distilled runs use
+# guidance 1.0 (no CFG pass), so their SSIM vs the 30-step plain reference measures how different
+# the distilled video is, not how broken it is: judge those rows by eye.
+CAUSVID_LORA = "Kijai/WanVideo_comfy::Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank32.safetensors"
+CAUSVID_ARGS = ["--lora", CAUSVID_LORA, "--lora-scale", "0.95", "--steps", "8", "--guidance-scale", "1.0", "--prompt-cache", "off"]
+
 CONFIGS = [
     ("plain (model offload, no cache, 1 GPU)", ["--mode", "balanced", "--cache", "off", "--offload", "model", "--prompt-cache", "off", "--kv-cache", "off", "--rope-cache", "off", "--schedule-cache", "off", "--fast-shards", "off"]),
     ("ecto resident (no cache, 1 GPU)", ["--mode", "balanced", "--cache", "off", "--prompt-cache", "off"]),
@@ -73,6 +79,8 @@ CONFIGS = [
     ("ecto max, no cache (2 GPUs)", ["--mode", "max", "--cache", "off", "--prompt-cache", "off"]),
     ("ecto max + fbc 0.10 (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off"]),
     ("ecto max + fbc 0.10, threaded (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off", "--dual-dispatch", "thread"]),
+    ("causvid lora 8 steps, no cfg (1 GPU)", ["--mode", "balanced", "--cache", "off", *CAUSVID_ARGS]),
+    ("causvid lora 8 steps, no cfg (2 GPUs)", ["--mode", "max", "--cache", "off", *CAUSVID_ARGS]),
     ("ecto max + full stack (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--split-vae", "on", "--prompt-cache", "on"]),
 ]
 
@@ -201,6 +209,36 @@ def _host_free_ram_gb() -> float:
     except Exception:
         pass
     return 0.0
+
+
+def _localize_loras(extra):
+    """Download a --lora ref once and pass its local .safetensors path (runs use --local-files-only).
+
+    Accepts a local path, "repo_id::filename", or a repo id holding exactly one .safetensors file.
+    """
+    extra = list(extra)
+    if "--lora" not in extra:
+        return extra
+    i = extra.index("--lora") + 1
+    ref = extra[i]
+    if Path(ref).exists():
+        return extra
+    if "::" in ref:
+        from huggingface_hub import hf_hub_download
+
+        repo_id, filename = ref.split("::", 1)
+        extra[i] = hf_hub_download(repo_id=repo_id, filename=filename)
+        print(f"[ecto bench] LoRA {ref} -> {extra[i]}", flush=True)
+        return extra
+    from huggingface_hub import snapshot_download
+
+    snap = Path(snapshot_download(repo_id=ref, allow_patterns=["*.safetensors"]))
+    files = sorted(snap.rglob("*.safetensors"))
+    if len(files) != 1:
+        raise SystemExit(f"[ecto bench] LoRA repo {ref} has {len(files)} .safetensors files; expected exactly 1")
+    extra[i] = str(files[0])
+    print(f"[ecto bench] LoRA {ref} -> {files[0]}", flush=True)
+    return extra
 
 
 def run_config(label, extra, args, out_dir: Path, model_path: str, local_only: bool, idx: int = 0, total: int = 0):
@@ -348,6 +386,8 @@ def main():
         configs = [c for c in configs if c[0].startswith("plain") or needle in c[0].lower()]
     if args.include_bf16:
         configs.append(("model-card recipe (bf16, no cache, 1 GPU)", ["--mode", "balanced", "--cache", "off", "--precision", "bf16"]))
+
+    configs = [(label, _localize_loras(extra)) for label, extra in configs]
 
     results = []
     total_cfg = len(configs)
