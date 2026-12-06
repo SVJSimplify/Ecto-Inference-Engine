@@ -2975,7 +2975,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if device == "cuda":
             torch_mod.backends.cuda.matmul.allow_tf32 = True
             torch_mod.backends.cudnn.allow_tf32 = True
-            torch_mod.backends.cudnn.benchmark = max_mode
+            # ECTO_CUDNN_BENCHMARK=0/1 overrides (diagnosing multi-GPU illegal-address faults).
+            bench_env = os.environ.get("ECTO_CUDNN_BENCHMARK")
+            torch_mod.backends.cudnn.benchmark = (bench_env == "1") if bench_env in ("0", "1") else max_mode
         vae = getattr(pipe, "vae", None)
         if vae is not None:
             if hasattr(vae, "enable_slicing"):
