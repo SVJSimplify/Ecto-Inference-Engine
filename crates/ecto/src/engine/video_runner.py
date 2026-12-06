@@ -3890,6 +3890,8 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 raise ValueError(f"unknown argument(s): {', '.join(unknown)}")
             for k, v in req.items():
                 setattr(job_args, k.replace("-", "_"), v)
+            if "preset" in req:
+                apply_preset(job_args, sys.argv[1:] + [f"--{k.replace('_', '-')}" for k in req if k != "preset"])
             job_args.serve = False
             t0 = time.perf_counter()
             run_job(job_args, hw, torch, diffusers, np, Image)
