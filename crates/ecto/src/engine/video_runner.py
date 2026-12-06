@@ -624,6 +624,35 @@ def _analyze_and_prefetch_model_shards(model_dir: str, skip_attrs=None, fast_sha
     return comp_gb
 
 
+# --serve keeps the process (and the text encoder, ~75 s of each cold load on Wan) alive between jobs.
+# Only text encoders are reused: they are never wrapped by Ecto's speed hooks, so reusing them cannot
+# leak per-job state. Denoiser and VAE reload per job (a few seconds from the page cache).
+SERVE_STATE = {"active": False, "te_cache": {}}
+
+
+def _serve_te_key(args, dtype):
+    return (str(args.model), str(dtype), getattr(args, "quantize", "off"))
+
+
+def park_serve_components(torch_mod):
+    """Between jobs: strip accelerate offload hooks from cached text encoders and keep them in CPU RAM."""
+    for comps in SERVE_STATE["te_cache"].values():
+        for mod in comps.values():
+            try:
+                from accelerate.hooks import remove_hook_from_module
+
+                remove_hook_from_module(mod, recurse=True)
+            except Exception:
+                pass
+            try:
+                mod.to("cpu")
+            except Exception:
+                pass
+    gc.collect()
+    if torch_mod.cuda.is_available():
+        torch_mod.cuda.empty_cache()
+
+
 def load_pipeline(diffusers_mod, model_ref: str, dtype, skip_attrs=None, local_files_only: bool = False, fast_shards: bool = True):
     dkw = _dtype_kwarg(diffusers_mod, dtype)
     resolved_ref, is_local = _resolve_local_model_dir(model_ref, local_only=local_files_only)
@@ -941,6 +970,16 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
                 return orig_encode(*a, **kw)
             finally:
                 avail_ram = _available_system_ram_gb()
+                if SERVE_STATE["active"] and any(getattr(pipe, attr, None) is not None for attr in TEXT_ENCODER_ATTRS):
+                    if 0 < avail_ram < te_gb + 2.0:
+                        # Not enough RAM to keep it between jobs: forget it (it reloads next job).
+                        held = {id(getattr(pipe, attr, None)) for attr in TEXT_ENCODER_ATTRS}
+                        for k, comps in list(SERVE_STATE["te_cache"].items()):
+                            if any(id(m) in held for m in comps.values()):
+                                SERVE_STATE["te_cache"].pop(k, None)
+                        log("Serve mode: too little RAM to keep the text encoder between jobs.")
+                    else:
+                        _move_attrs(pipe, TEXT_ENCODER_ATTRS, "cpu")
                 # Release large (>=4GB) spent text encoders directly instead of copying 10+ GB back into CPU RAM.
                 if te_gb >= 4.0 or (0 < avail_ram < 14.0 and te_gb >= 1.5):
                     released = []
@@ -3063,14 +3102,22 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     if skip_te:
         log("Prompt cache hit detected; skipping text encoder weights during load.")
     log(f"Stage 1/3: Loading pipeline ({_mem_debug_str(torch_mod)})")
+    te_key = _serve_te_key(args, dtype)
+    reuse_te = SERVE_STATE["te_cache"].get(te_key) if (SERVE_STATE["active"] and not skip_te) else None
+    if reuse_te:
+        log(f"Serve mode: reusing loaded {', '.join(reuse_te)} (skips the text-encoder load).")
     pipe = load_pipeline(
         diffusers_mod,
         args.model,
         dtype,
-        skip_attrs=skip_te,
+        skip_attrs=reuse_te or skip_te,
         local_files_only=getattr(args, "local_files_only", False),
         fast_shards=(mode == "ecto" and fast_shards_enabled),
     )
+    if SERVE_STATE["active"] and not skip_te and te_key not in SERVE_STATE["te_cache"]:
+        comps = {a: getattr(pipe, a) for a in TEXT_ENCODER_ATTRS if getattr(pipe, a, None) is not None}
+        if comps:
+            SERVE_STATE["te_cache"][te_key] = comps
     log(f"Stage 2/3: Pipeline loaded in {time.perf_counter() - t_load0:.1f}s ({_mem_debug_str(torch_mod)})")
     family, spec = detect_family(pipe)
     is_video = is_video_pipeline(pipe)
@@ -3599,6 +3646,8 @@ def build_parser():
                    help="Dynamically adjust token/CFG skipping from live latent velocity")
     p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
+    p.add_argument("--serve", action="store_true",
+                   help="Stay running: read one JSON object of argument overrides per stdin line, keep the text encoder loaded")
     p.add_argument("--vae", choices=["full", "tiny"], default="full",
                    help="tiny: TAEW2.1 decoder for Wan 2.1 latents (~50x faster decode, softer detail)")
     p.add_argument("--tiny-vae-path", default="", help="Local taew2_1.safetensors (else ~/.ecto/models/taehv, downloaded once)")
@@ -3663,6 +3712,46 @@ def main():
     cc = f"sm_{hw['cc'][0]}{hw['cc'][1]}" if hw["cc"] else hw["device"]
     log(f"Device: {hw['name']} ({cc}, {hw['gpu_count']} GPU, {hw['free_vram_gb']}/{hw['total_vram_gb']} GB free)")
 
+    if args.serve:
+        serve_loop(args, hw, torch, diffusers, np, Image)
+        return
+    run_job(args, hw, torch, diffusers, np, Image)
+
+
+def serve_loop(args, hw, torch, diffusers, np, Image):
+    """Read one JSON object per stdin line with argument overrides, e.g.
+    {"prompt": "a red fox", "seed": 7, "output": "fox.mp4"}; run each as a job in this process.
+    Prints ECTO_SERVE_READY once, then ECTO_JOB_DONE / ECTO_JOB_ERROR (JSON) per job."""
+    SERVE_STATE["active"] = True
+    valid = set(vars(args))
+    print("ECTO_SERVE_READY", flush=True)
+    for n, line in enumerate(sys.stdin, start=1):
+        line = line.strip()
+        if not line:
+            continue
+        if line in ("quit", "exit"):
+            break
+        job_args = copy.copy(args)
+        try:
+            req = json.loads(line)
+            if not isinstance(req, dict):
+                raise ValueError("each line must be a JSON object of argument overrides")
+            unknown = sorted(k for k in req if k.replace("-", "_") not in valid)
+            if unknown:
+                raise ValueError(f"unknown argument(s): {', '.join(unknown)}")
+            for k, v in req.items():
+                setattr(job_args, k.replace("-", "_"), v)
+            job_args.serve = False
+            t0 = time.perf_counter()
+            run_job(job_args, hw, torch, diffusers, np, Image)
+            print("ECTO_JOB_DONE " + json.dumps({"job": n, "output": job_args.output, "wall_s": round(time.perf_counter() - t0, 2)}), flush=True)
+        except Exception as exc:
+            print("ECTO_JOB_ERROR " + json.dumps({"job": n, "error": f"{type(exc).__name__}: {exc}"}), flush=True)
+        finally:
+            park_serve_components(torch)
+
+
+def run_job(args, hw, torch, diffusers, np, Image):
     ecto_res = run_single_pass("ecto", args, hw, torch, diffusers, np, Image)
     per_gpu = ecto_res.get("peak_vram_per_gpu_mb") or []
     vram_label = (
@@ -3711,6 +3800,8 @@ def main():
     print(f"ECTO_METRICS_JSON:{json.dumps(summary)}")
     if args.metrics_json:
         Path(args.metrics_json).write_text(json.dumps(summary, indent=2))
+
+
 
 
 if __name__ == "__main__":

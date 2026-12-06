@@ -138,6 +138,20 @@ def main():
                   "--parallel-devices", "cpu,cpu", "--dual-dispatch", "thread", "--compare")
         checks["max mode (threaded dispatch): guidance passes ran in parallel"] = mxt["ecto"]["dual_device"]["parallel_pairs"] == 7
         checks["max mode (threaded dispatch): output identical to single device"] = mxt["psnr_db"] == 50.0
+        jobs = "\n".join([json.dumps({"prompt": "a boat", "seed": 1, "output": str(tmp / "srv_a.mp4")}),
+                          json.dumps({"bogus_flag": 1}),
+                          json.dumps({"prompt": "a fox", "seed": 2, "output": str(tmp / "srv_b.mp4")}), "quit"]) + "\n"
+        srv = subprocess.run(
+            [sys.executable, str(RUNNER), "--model", str(wan), "--prompt", "x", "--frames", "9", "--steps", "4",
+             "--width", "32", "--height", "32", "--cache", "off", "--prompt-cache", "off", "--serve",
+             "--output", str(tmp / "srv_unused.mp4")],
+            input=jobs, capture_output=True, text=True,
+        )
+        srv_log = srv.stdout + srv.stderr
+        checks["serve mode: 2 jobs done, bad job reported, server survived"] = (
+            srv.returncode == 0 and srv_log.count("ECTO_JOB_DONE") == 2 and srv_log.count("ECTO_JOB_ERROR") == 1
+        )
+        checks["serve mode: text encoder reused on 2nd job"] = "reusing loaded text_encoder" in srv_log
 
         sys.path.insert(0, str(RUNNER.parent))
         import torch
