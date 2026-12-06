@@ -152,6 +152,9 @@ def main():
             srv.returncode == 0 and srv_log.count("ECTO_JOB_DONE") == 2 and srv_log.count("ECTO_JOB_ERROR") == 1
         )
         checks["serve mode: text encoder reused on 2nd job"] = "reusing loaded text_encoder" in srv_log
+        cs = run(wan, tmp / "wan_cfgsteps.mp4", "--frames", "9", "--steps", "6", "--cache", "off",
+                 "--guidance-scale", "3", "--cfg-steps", "2")
+        checks["cfg-steps: CFG cut after step 2"] = cs["ecto"].get("cfg_steps") == 2
 
         sys.path.insert(0, str(RUNNER.parent))
         import torch

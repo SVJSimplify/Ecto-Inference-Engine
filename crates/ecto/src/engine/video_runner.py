@@ -2953,6 +2953,11 @@ class StageTimer:
                 state["non_finite_step"] = step_index
             if self.throttle is not None:
                 self.throttle.observe(latents, self.torch)
+            cfg_steps = getattr(self, "cfg_steps", 0)
+            if cfg_steps and step_index + 1 == cfg_steps and getattr(pipe, "_guidance_scale", 0) > 1.0:
+                # Layout is settled; later steps only refine detail, so drop the uncond pass (2x -> 1x cost).
+                pipe._guidance_scale = 1.0
+                state["cfg_cut_at"] = cfg_steps
             if self.adaptive_precision and self.cuda and step_index + 1 >= int(self.total_steps * 0.65):
                 # Switch to strict higher-precision accumulation for the final 35% sharpening steps.
                 self.torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
@@ -3477,6 +3482,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     timer.wrap(pipe, "encode_prompt", "text_encode_s")
     if getattr(pipe, "vae", None) is not None:
         timer.wrap(pipe.vae, "decode", "vae_decode_s")
+    timer.cfg_steps = max(0, int(getattr(args, "cfg_steps", 0) or 0))
+    if timer.cfg_steps and not (args.guidance_scale > 1.0 and "callback_on_step_end" in params):
+        timer.cfg_steps = 0
     if "callback_on_step_end" in params:
         call_kwargs["callback_on_step_end"] = timer.step_callback(state)
     # Installed after any scheduler swap so step boundaries are tracked without GPU syncs.
@@ -3607,6 +3615,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "cache": cache_label,
         "cfg_cache": args.cfg_cache if cfg_wrapper else "off",
         "cfg_skipped": cfg_skipped,
+        "cfg_steps": state.get("cfg_cut_at"),
         "asymmetric_cfg": args.asymmetric_cfg if asym_wrapper else "off",
         "asymmetric_uncond_calls": asym_calls,
         "motion_merge": motion_stats,
@@ -3678,6 +3687,8 @@ def build_parser():
                    help="Dynamically adjust token/CFG skipping from live latent velocity")
     p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
+    p.add_argument("--cfg-steps", type=int, default=0,
+                   help="Use CFG only for the first N steps, then one pass per step (0 = every step)")
     p.add_argument("--serve", action="store_true",
                    help="Stay running: read one JSON object of argument overrides per stdin line, keep the text encoder loaded")
     p.add_argument("--vae", choices=["full", "tiny"], default="full",
