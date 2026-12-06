@@ -2772,6 +2772,7 @@ def _prompt_cache_path(model_ref: str, pipe_name: str, dtype, args) -> tuple[Pat
             "prompt": norm_prompt,
             "negative_prompt": norm_neg,
             "guidance_scale": float(args.guidance_scale),
+            "te": getattr(args, "_te_variant", "fp"),
         },
         sort_keys=True,
     ).encode("utf-8")
@@ -2799,6 +2800,97 @@ def _neg_prompt_cache_path(model_ref: str, pipe_name: str, dtype, args) -> tuple
     if not re.fullmatch(r"[0-9a-f]{64}", key):
         raise ValueError("invalid negative prompt cache key")
     return cache_dir / f"neg_{key}.pt", key
+
+
+# ---------------------------------------------------------------- int8 text encoder (low VRAM / low RAM)
+
+_TE_LINEAR_SUFFIXES = (".q.weight", ".k.weight", ".v.weight", ".o.weight", ".wi.weight", ".wi_0.weight", ".wi_1.weight", ".wo.weight")
+
+
+def _int8_linear_cls(torch_mod):
+    nn, F = torch_mod.nn, torch_mod.nn.functional
+
+    class Int8Linear(nn.Module):
+        """Weight-only int8 linear: int8 weights + one fp16 scale per output row, dequantized per call."""
+
+        def __init__(self, in_features, out_features):
+            super().__init__()
+            self.in_features, self.out_features = in_features, out_features
+            self.register_buffer("weight", torch_mod.empty(out_features, in_features, dtype=torch_mod.int8))
+            self.register_buffer("int8_scale", torch_mod.empty(out_features, dtype=torch_mod.float16))
+
+        def forward(self, x):
+            w = self.weight.to(x.dtype) * self.int8_scale.to(x.dtype)[:, None]
+            return F.linear(x, w)
+
+    return Int8Linear
+
+
+def _text_encoder_dir(args) -> Path:
+    resolved, is_local = _resolve_local_model_dir(args.model, local_only=getattr(args, "local_files_only", False))
+    if is_local and (Path(resolved) / "text_encoder").is_dir():
+        return Path(resolved) / "text_encoder"
+    from huggingface_hub import snapshot_download
+
+    root = snapshot_download(args.model, allow_patterns=["text_encoder/*"], local_files_only=getattr(args, "local_files_only", False))
+    return Path(root) / "text_encoder"
+
+
+def build_int8_text_encoder(args, torch_mod):
+    """Quantize the text encoder to int8 once (streamed shard by shard, so peak RAM stays near the int8 size),
+    cache it under ~/.ecto/cache/te_int8, and build the model directly from the cache on later runs."""
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+    from transformers import AutoConfig, T5EncoderModel, UMT5EncoderModel
+
+    te_dir = _text_encoder_dir(args)
+    cfg = AutoConfig.from_pretrained(te_dir)
+    cls = UMT5EncoderModel if cfg.model_type == "umt5" else T5EncoderModel
+    key = hashlib.sha256(f"v1|{args.model}|{te_dir.resolve()}".encode()).hexdigest()[:24]
+    cache = ecto_home() / "cache" / "te_int8" / f"{key}.safetensors"
+    if not cache.is_file():
+        t0 = time.perf_counter()
+        log(f"Quantizing text encoder to int8 once ({te_dir}) -> {cache}")
+        out = {}
+        for shard in sorted(te_dir.glob("*.safetensors")):
+            with safe_open(str(shard), "pt") as sf:
+                for k in sf.keys():
+                    t = sf.get_tensor(k)
+                    if t.ndim == 2 and k.endswith(_TE_LINEAR_SUFFIXES):
+                        w = t.float()
+                        scale = w.abs().amax(dim=1).clamp_min(1e-8) / 127.0
+                        out[k] = torch_mod.round(w / scale[:, None]).clamp_(-127, 127).to(torch_mod.int8).contiguous()
+                        out[k[: -len("weight")] + "int8_scale"] = scale.to(torch_mod.float16)
+                        del w
+                    else:
+                        out[k] = t.to(torch_mod.float16).contiguous()
+                    del t
+        if not out:
+            raise RuntimeError(f"no safetensors weights in {te_dir}")
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(".part")
+        save_file(out, str(tmp))
+        tmp.replace(cache)
+        del out
+        log(f"int8 text encoder cached in {time.perf_counter() - t0:.0f}s ({cache.stat().st_size / GB:.2f} GB).")
+    from accelerate import init_empty_weights
+
+    Int8Linear = _int8_linear_cls(torch_mod)
+    sd = load_file(str(cache))
+    with init_empty_weights():
+        model = cls(cfg)
+    for name, mod in list(model.named_modules()):
+        for child_name, child in list(mod.named_children()):
+            full = f"{name}.{child_name}" if name else child_name
+            if isinstance(child, torch_mod.nn.Linear) and f"{full}.int8_scale" in sd:
+                setattr(mod, child_name, Int8Linear(child.in_features, child.out_features))
+    model.load_state_dict(sd, strict=False, assign=True)
+    model.tie_weights()
+    left = [n for n, p in list(model.named_parameters()) + list(model.named_buffers()) if p.is_meta]
+    if left:
+        raise RuntimeError(f"int8 text encoder missing weights: {left[:4]}")
+    model.eval()
+    return model
 
 
 def _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype):
@@ -3567,7 +3659,28 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
 
     t_load0 = time.perf_counter()
     fast_shards_enabled = getattr(args, "fast_shards", "auto") != "off"
+    te_choice = getattr(args, "text_encoder", "auto") if mode == "ecto" else "fp16"
+    if te_choice == "auto":
+        # Low-VRAM / low-RAM tiers: int8 halves the 12.5 GB UMT5 so it fits beside the model (no swapping).
+        te_choice = "int8" if hw["device"] == "cuda" and (hw["total_vram_gb"] < 12.5 or 0 < _available_system_ram_gb() < 16) else "fp16"
+    args._te_variant = "int8" if te_choice == "int8" else "fp"
     skip_te = _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype) if mode == "ecto" else None
+    te_int8_label = None
+    if not skip_te and te_choice == "int8":
+        try:
+            k8 = ("int8", str(args.model))
+            te8 = SERVE_STATE["te_cache"].get(k8, {}).get("text_encoder") if SERVE_STATE["active"] else None
+            if te8 is None:
+                te8 = build_int8_text_encoder(args, torch_mod)
+                if SERVE_STATE["active"]:
+                    SERVE_STATE["te_cache"][k8] = {"text_encoder": te8}
+            if hw["device"] != "cuda" or hw.get("cc", (8, 0))[0] < 6:
+                te8 = te8.float()  # CPU / Maxwell: compute in fp32 (int8 weights stay int8)
+            skip_te = {"text_encoder": te8}
+            te_int8_label = "int8"
+        except Exception as exc:
+            log(f"int8 text encoder unavailable ({str(exc).splitlines()[0][:160]}); using the normal one.")
+            args._te_variant = "fp"
     if skip_te:
         log("Prompt cache hit detected; skipping text encoder weights during load.")
     log(f"Stage 1/3: Loading pipeline ({_mem_debug_str(torch_mod)})")
@@ -4146,6 +4259,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "cfg_cache": args.cfg_cache if cfg_wrapper else "off",
         "cfg_skipped": cfg_skipped,
         "cfg_steps": state.get("cfg_cut_at"),
+        "text_encoder": te_int8_label,
+        "vram_limit_gb": getattr(args, "vram_limit", 0.0) or None,
         "upscale": upscale_info,
         "post": post_info,
         "audio": audio_info,
@@ -4212,6 +4327,10 @@ def build_parser():
     p.add_argument("--cache", choices=["fbc", "taylorseer", "pab", "off"], default="fbc")
     p.add_argument("--cache-threshold", type=float, default=0.15,
                    help="FBC skip threshold; 0.15 measured 99.2%% SSIM at 2.27x on T4 (0.20: 97.7%%, 2.76x)")
+    p.add_argument("--text-encoder", choices=["auto", "fp16", "int8"], default="auto",
+                   help="int8 = weight-only int8 UMT5 (half the memory, cached after first use); auto = int8 below 12.5 GB VRAM or 16 GB RAM")
+    p.add_argument("--vram-limit", type=float, default=0.0,
+                   help="Pretend the GPU has only this many GB (tests low-VRAM tiers on a big GPU)")
     p.add_argument("--image", default="", help="Input image (path or URL) for image-to-video: becomes the first frame")
     p.add_argument("--extend", type=int, default=0,
                    help="Continue the clip N more times from its last frames (long video; needs an image-conditioned model)")
@@ -4329,6 +4448,28 @@ def apply_preset(args, argv):
     log(f"Preset '{preset}': {', '.join(f'{k}={v}' for k, v in applied.items())}")
 
 
+def apply_vram_limit(args, hw, torch_mod):
+    """--vram-limit: cap PyTorch's usable memory per GPU so the low-VRAM recipes can be tested on a big GPU."""
+    limit = float(getattr(args, "vram_limit", 0) or 0)
+    if limit <= 0 or hw["device"] != "cuda":
+        return
+    for idx in range(torch_mod.cuda.device_count()):
+        total = torch_mod.cuda.get_device_properties(idx).total_memory / GB
+        torch_mod.cuda.set_per_process_memory_fraction(min(1.0, limit / total), idx)
+    cap_b = int(limit * GB)
+    real_mem_get_info = torch_mod.cuda.mem_get_info
+
+    def capped_mem_get_info(device=None):
+        free_b, total_b = real_mem_get_info(device)
+        idx = device.index if hasattr(device, "index") and device.index is not None else (device if isinstance(device, int) else torch_mod.cuda.current_device())
+        return max(0, min(free_b, cap_b - torch_mod.cuda.memory_reserved(idx))), min(total_b, cap_b)
+
+    torch_mod.cuda.mem_get_info = capped_mem_get_info  # every free-memory decision in Ecto sees the cap
+    hw["total_vram_gb"] = min(hw["total_vram_gb"], limit)
+    hw["free_vram_gb"] = min(hw["free_vram_gb"], limit)
+    log(f"VRAM limited to {limit:g} GB per GPU (low-VRAM recipes apply).")
+
+
 def main():
     args = build_parser().parse_args()
     apply_preset(args, sys.argv[1:])
@@ -4342,6 +4483,7 @@ def main():
     from PIL import Image
 
     hw = detect_hardware(torch, args.gpu_target)
+    apply_vram_limit(args, hw, torch)
     if args.mode == "auto":
         args.mode = "max" if (hw["device"] == "cuda" and hw["gpu_count"] >= 2) else "balanced"
     if args.mode == "max":

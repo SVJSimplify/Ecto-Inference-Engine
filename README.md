@@ -148,6 +148,8 @@ curl -N localhost:7432/v1/video/events        # live progress (server-sent event
 | `--interpolate 2 --interpolator flow\|blend` | Frame interpolation (16 -> 32 fps) with optical-flow warping |
 | `--grain 0..1`, `--sharpen 0..1` | Film grain / unsharp mask |
 | `--audio mmaudio [--audio-prompt ...]` | Soundtrack via MMAudio, installed on first use. **Weights are CC-BY-NC 4.0: non-commercial only.** |
+| `--text-encoder auto\|fp16\|int8` | int8 UMT5 (half of 12.5 GB; quantized once, cached in `~/.ecto/cache`). auto = int8 below 12.5 GB VRAM or 16 GB RAM |
+| `--vram-limit GB` | Cap usable VRAM (tests the low-VRAM recipes on a big GPU) |
 | `--vae tiny` | Light VAE decoder (TAEW2.1): ~0.8 s decode, softer fine detail |
 | `--vae-precision auto\|fp16\|fp32` | Full-VAE decode precision; auto = fp16 on sm_70+, fp32 retry on overflow |
 | `--compile auto\|default` | Per-block `torch.compile` (compatible with step skipping) |

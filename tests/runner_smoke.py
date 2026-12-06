@@ -207,6 +207,8 @@ def main():
         checks["two LoRAs with separate strengths fused"] = (lm["ecto"].get("lora") or "").count("@") == 2
         pp = run(wan, tmp / "wan_pp.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--interpolate", "2", "--grain", "0.3", "--sharpen", "0.5")
         checks["flow interpolation x2: 17 frames at 32 fps"] = (pp["ecto"].get("post") or {}).get("interpolator") == "flow" and pp["ecto"]["fps"] == 32
+        t8 = run(wan, tmp / "wan_te8.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--prompt-cache", "off", "--text-encoder", "int8")
+        checks["int8 text encoder built from cache"] = t8["ecto"].get("text_encoder") == "int8"
         up = run(wan, tmp / "wan_up.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--width", "64", "--height", "64",
                  "--upscale", "2", "--upscaler", "lanczos")
         checks["upscale: generated half size, output full size"] = (
