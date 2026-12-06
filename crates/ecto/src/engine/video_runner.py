@@ -4058,6 +4058,10 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 has_triton = False
             # Skipped with 2-GPU guidance: the GPU-2 replica stays eager, so the pair would wait on it.
             regional_mode = "default" if (device == "cuda" and hw["cc"] and hw["cc"][0] >= 7 and has_triton and dual is None) else "off"
+        if regional_mode != "off" and plan in ("prefetch", "model", "group", "sequential"):
+            # Weights stream in and out of the GPU between blocks; compiled blocks can't follow that.
+            log(f"torch.compile skipped: the '{plan}' memory plan streams weights between CPU and GPU.")
+            regional_mode = "off"
         if denoiser is not None and regional_mode != "off" and args.cache != "off":
             regional_compiled = compile_blocks_regional(torch_mod, denoiser, regional_mode)
 
