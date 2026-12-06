@@ -143,7 +143,7 @@ curl -N localhost:7432/v1/video/events        # live progress (server-sent event
 |---|---|
 | `--preset fast\|balanced\|quality` | Measured settings bundles (above) |
 | `--cache fbc --cache-threshold 0.15` | First-Block Cache step skipping (default) |
-| `--cache-extrapolate 0..1` | Predict skipped steps from the last two computed ones instead of reusing the last (experimental, benchmark pending) |
+| `--cache-extrapolate 0..1` | **Beta, off by default.** Predict skipped steps from the last two computed ones instead of reusing the last. On a T4 it was not faster and drifted further from the original (strict SSIM 62% vs 80% at default skipping) |
 | `--lora owner/repo::file.safetensors --lora-scale` | Fuse a LoRA (e.g. CausVid) |
 | `--cfg-steps N` | Classifier-free guidance only for the first N steps, one pass per step after |
 | `--upscale 2 --upscaler esrgan\|lanczos` | Generate at half width/height and upscale to the requested size (~4x fewer tokens, much faster, softer detail). `esrgan` = Real-ESRGAN compact (BSD-3, ~5 MB, auto-download) |

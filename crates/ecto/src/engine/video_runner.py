@@ -3969,6 +3969,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             if xc.install():
                 extrap_ctrls.append(xc)
                 cache_label = f"{cache_label}+extrapolate({args.cache_extrapolate})"
+                log("BETA: --cache-extrapolate is experimental; on a T4 it was not faster and drifted further from the original.")
 
         # Install motion-gated FFN skipping before compiling/wrapping outer forward loops.
         if denoiser is not None and args.motion_merge != "off":
@@ -4379,7 +4380,8 @@ def build_parser():
     p.add_argument("--upscaler", choices=["esrgan", "lanczos"], default="esrgan",
                    help="esrgan = Real-ESRGAN compact (BSD-3, ~5 MB, auto-download); lanczos = plain resize")
     p.add_argument("--cache-extrapolate", type=float, default=0.0,
-                   help="FBC: predict skipped steps from the last two computed ones (0 = reuse last, 1 = full linear)")
+                   help="BETA, off by default: predict skipped steps from the last two computed ones (0 = off, 1 = full). "
+                        "On a T4 it was not faster and drifted further from the original (strict SSIM 62%% vs 80%%)")
     p.add_argument("--cfg-cache", choices=["off", "auto", "aggressive"], default="off",
                    help="Reuse unconditional CFG predictions on late steps for extra speedup")
     p.add_argument("--asymmetric-cfg", choices=["off", "auto", "aggressive"], default="off",
