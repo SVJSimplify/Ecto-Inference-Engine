@@ -2975,9 +2975,10 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if device == "cuda":
             torch_mod.backends.cuda.matmul.allow_tf32 = True
             torch_mod.backends.cudnn.allow_tf32 = True
-            # ECTO_CUDNN_BENCHMARK=0/1 overrides (diagnosing multi-GPU illegal-address faults).
-            bench_env = os.environ.get("ECTO_CUDNN_BENCHMARK")
-            torch_mod.backends.cudnn.benchmark = (bench_env == "1") if bench_env in ("0", "1") else max_mode
+            # cudnn.benchmark is OFF by default: on Kaggle 2xT4 it caused "illegal memory access"
+            # crashes in max mode and huge conv workspaces (14 GB peak, 66 s VAE decode).
+            # ECTO_CUDNN_BENCHMARK=1 opts back in.
+            torch_mod.backends.cudnn.benchmark = os.environ.get("ECTO_CUDNN_BENCHMARK") == "1"
         vae = getattr(pipe, "vae", None)
         if vae is not None:
             if hasattr(vae, "enable_slicing"):
