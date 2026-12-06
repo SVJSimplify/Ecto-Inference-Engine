@@ -143,15 +143,29 @@ def run_round(stage_dir, model, label, extra, timeout):
     cmd = [sys.executable, "-u", str(RUNNER), "--model", model, "--prompt", PROMPT, *base_for(extra), *extra,
            "--output", str(out_mp4), "--metrics-json", str(out_json)]
     t0 = time.time()
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        tail = (r.stdout + r.stderr)[-3000:]
-        ok = r.returncode == 0 and out_json.is_file()
-    except subprocess.TimeoutExpired as e:
-        ok, tail = False, f"timeout after {timeout}s\n" + str(e.stdout or "")[-1500:]
+    log_path = stage_dir / f"{label}.log"
+    log(f"{label}: started (live log: {log_path})")
+    with open(log_path, "w") as lf:
+        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, text=True)
+        timed_out, next_beat = False, t0 + 300
+        while proc.poll() is None:
+            time.sleep(5)
+            if time.time() - t0 > timeout:
+                proc.kill(); proc.wait(); timed_out = True
+                break
+            if time.time() >= next_beat:  # heartbeat so long rounds don't look stuck
+                next_beat += 300
+                last = [l for l in log_path.read_text(errors="replace").splitlines() if l.strip()][-1:] or ["(no output yet)"]
+                log(f"{label}: still running, {(time.time() - t0) / 60:.0f} min — {last[0][-140:]}")
+    tail = log_path.read_text(errors="replace")[-3000:]
+    ok = not timed_out and proc.returncode == 0 and out_json.is_file()
+    if timed_out:
+        tail = f"timeout after {timeout}s\n" + tail[-1500:]
     if not ok:
-        out_json.write_text(json.dumps({"error": tail.strip().splitlines()[-1] if tail.strip() else "failed", "log_tail": tail}))
-    (stage_dir / f"{label}.log").write_text(tail)
+        reason = tail.strip().splitlines()[-1] if tail.strip() else "failed"
+        if proc.returncode and proc.returncode < 0:
+            reason = f"killed by signal {-proc.returncode} (likely out of system RAM) — " + reason
+        out_json.write_text(json.dumps({"error": reason, "log_tail": tail}))
     log(f"{label}: {'OK' if ok else 'FAILED'} in {time.time() - t0:.0f}s")
 
 
