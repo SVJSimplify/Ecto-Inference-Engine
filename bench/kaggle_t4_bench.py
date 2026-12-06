@@ -84,6 +84,8 @@ CONFIGS = [
     ("causvid lora 8 steps, no cfg (1 GPU)", ["--mode", "balanced", "--cache", "off", *CAUSVID_ARGS]),
     ("causvid lora 8 steps, no cfg (2 GPUs)", ["--mode", "max", "--cache", "off", *CAUSVID_ARGS]),
     ("causvid + tiny vae (1 GPU)", ["--mode", "balanced", "--cache", "off", *CAUSVID_ARGS, "--vae", "tiny"]),
+    ("preset balanced (1 GPU)", ["--mode", "balanced", "--preset", "balanced", "--prompt-cache", "off"]),
+    ("preset balanced (2 GPUs)", ["--mode", "max", "--preset", "balanced", "--prompt-cache", "off"]),
     ("ecto max + full stack (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--split-vae", "on", "--prompt-cache", "on"]),
 ]
 

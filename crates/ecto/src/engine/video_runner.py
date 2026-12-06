@@ -2877,7 +2877,11 @@ def apply_lora_and_scheduler(pipe, diffusers_mod, args):
     if getattr(args, "lora", ""):
         _bypass_incompatible_torchao()
         try:
-            pipe.load_lora_weights(args.lora)
+            repo, _, weight = str(args.lora).partition("::")
+            if weight:  # "owner/repo::file.safetensors" picks one file from a multi-LoRA repo
+                pipe.load_lora_weights(repo, weight_name=weight, local_files_only=getattr(args, "local_files_only", False))
+            else:
+                pipe.load_lora_weights(args.lora)
             if hasattr(pipe, "fuse_lora"):
                 pipe.fuse_lora(lora_scale=float(args.lora_scale))
             lora_label = f"{args.lora}@{args.lora_scale}"
@@ -3687,6 +3691,8 @@ def build_parser():
                    help="Dynamically adjust token/CFG skipping from live latent velocity")
     p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
+    p.add_argument("--preset", choices=["off", "fast", "balanced", "quality"], default="off",
+                   help="fast = CausVid 8 steps; balanced = CausVid 0.6 + CFG on 3 steps; quality = step skip. All use the light VAE")
     p.add_argument("--cfg-steps", type=int, default=0,
                    help="Use CFG only for the first N steps, then one pass per step (0 = every step)")
     p.add_argument("--serve", action="store_true",
@@ -3736,8 +3742,40 @@ def build_parser():
     return p
 
 
+CAUSVID_LORA = "Kijai/WanVideo_comfy::Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank32.safetensors"
+# Measured on a Kaggle T4 (Wan2.1 1.3B, 832x480x33). Times are denoise-only for 1 GPU.
+PRESETS = {
+    "fast": {  # ~53 s: sharpest and fastest, but a glossy CG look on natural scenes
+        "lora": CAUSVID_LORA, "lora_scale": 0.95, "steps": 8, "guidance_scale": 1.0, "cache": "off", "vae": "tiny",
+    },
+    "balanced": {  # ~70 s: CausVid at 0.6 + light CFG on the first 3 steps; natural look
+        "lora": CAUSVID_LORA, "lora_scale": 0.6, "steps": 8, "guidance_scale": 1.5, "cfg_steps": 3,
+        "cache": "off", "vae": "tiny",
+    },
+    "quality": {  # ~115 s on 2 GPUs, ~190 s on 1: original Wan look (99.4% SSIM vs plain)
+        "cache": "fbc", "cache_threshold": 0.10, "vae": "tiny",
+    },
+}
+
+
+def apply_preset(args, argv):
+    """Fill in preset values for every option the user did not pass explicitly."""
+    preset = getattr(args, "preset", "off")
+    if preset == "off":
+        return
+    model = str(args.model).lower()
+    if "lora" in PRESETS[preset] and not ("wan" in model and "1.3b" in model and "t2v" in model):
+        raise SystemExit(f"--preset {preset} uses a Wan2.1 T2V 1.3B LoRA; use --preset quality for {args.model}.")
+    given = {a.split("=", 1)[0][2:].replace("-", "_") for a in argv if a.startswith("--")}
+    applied = {k: v for k, v in PRESETS[preset].items() if k not in given}
+    for k, v in applied.items():
+        setattr(args, k, v)
+    log(f"Preset '{preset}': {', '.join(f'{k}={v}' for k, v in applied.items())}")
+
+
 def main():
     args = build_parser().parse_args()
+    apply_preset(args, sys.argv[1:])
     ensure_runtime_deps()
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")

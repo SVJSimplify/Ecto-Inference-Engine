@@ -155,6 +155,21 @@ def main():
         cs = run(wan, tmp / "wan_cfgsteps.mp4", "--frames", "9", "--steps", "6", "--cache", "off",
                  "--guidance-scale", "3", "--cfg-steps", "2")
         checks["cfg-steps: CFG cut after step 2"] = cs["ecto"].get("cfg_steps") == 2
+        sys.path.insert(0, str(RUNNER.parent))
+        from video_runner import apply_preset, build_parser
+
+        pa = build_parser().parse_args(["--model", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "--prompt", "x", "--output", "o.mp4",
+                                        "--preset", "balanced", "--steps", "10"])
+        apply_preset(pa, ["--preset", "balanced", "--steps", "10"])
+        checks["preset balanced fills defaults, keeps explicit --steps"] = (
+            pa.lora_scale == 0.6 and pa.cfg_steps == 3 and pa.vae == "tiny" and pa.steps == 10
+        )
+        pb = build_parser().parse_args(["--model", str(wan), "--prompt", "x", "--output", "o.mp4", "--preset", "fast"])
+        try:
+            apply_preset(pb, ["--preset", "fast"])
+            checks["preset fast refuses non-Wan-1.3B models"] = False
+        except SystemExit:
+            checks["preset fast refuses non-Wan-1.3B models"] = True
 
         sys.path.insert(0, str(RUNNER.parent))
         import torch
