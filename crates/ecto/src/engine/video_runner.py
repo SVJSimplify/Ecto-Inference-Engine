@@ -3163,7 +3163,16 @@ def apply_lora_and_scheduler(pipe, diffusers_mod, args):
                 kw = {"adapter_name": name}
                 if weight:  # "owner/repo::file.safetensors" picks one file from a multi-LoRA repo
                     kw.update(weight_name=weight, local_files_only=getattr(args, "local_files_only", False))
-                pipe.load_lora_weights(src, **kw)
+                try:
+                    pipe.load_lora_weights(src, **kw)
+                except Exception:
+                    if not kw.get("local_files_only"):
+                        raise
+                    # --local-files-only but this LoRA was never downloaded (e.g. a preset's CausVid on a fresh
+                    # machine): LoRAs are small, so fetch it once instead of failing the whole run.
+                    log(f"LoRA '{ref}' is not cached locally; downloading it once.")
+                    kw["local_files_only"] = False
+                    pipe.load_lora_weights(src, **kw)
             except Exception as exc:
                 # A requested LoRA that silently fails turns an 8-step distilled run into a broken video
                 # that still looks "fast"; fail loudly instead.
