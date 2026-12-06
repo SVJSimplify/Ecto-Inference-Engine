@@ -80,6 +80,7 @@ CONFIGS = [
     ("ecto max + fbc 0.10 (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off"]),
     ("ecto max + fbc 0.10, threaded (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off", "--dual-dispatch", "thread"]),
     ("ecto resident + fbc 0.10 + torch.compile (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.10", "--compile", "default", "--prompt-cache", "off"]),
+    ("ecto max + fbc 0.10 + tiny vae (2 GPUs)", ["--mode", "max", "--cache", "fbc", "--cache-threshold", "0.10", "--prompt-cache", "off", "--vae", "tiny"]),
     ("causvid lora 8 steps, no cfg (1 GPU)", ["--mode", "balanced", "--cache", "off", *CAUSVID_ARGS]),
     ("causvid lora 8 steps, no cfg (2 GPUs)", ["--mode", "max", "--cache", "off", *CAUSVID_ARGS]),
     ("ecto max + full stack (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--split-vae", "on", "--prompt-cache", "on"]),
@@ -210,6 +211,24 @@ def _host_free_ram_gb() -> float:
     except Exception:
         pass
     return 0.0
+
+
+def _localize_tiny_vae(extra):
+    """Bench runs are offline (--local-files-only): fetch the TAEW2.1 weights once up front."""
+    extra = list(extra)
+    if "--vae" not in extra or extra[extra.index("--vae") + 1] != "tiny" or "--tiny-vae-path" in extra:
+        return extra
+    import os
+    import urllib.request
+
+    dst = Path(os.environ.get("ECTO_HOME", Path.home() / ".ecto")) / "models" / "taehv" / "taew2_1.safetensors"
+    if not dst.is_file():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        url = "https://raw.githubusercontent.com/madebyollin/taehv/main/safetensors/taew2_1.safetensors"
+        print(f"[ecto bench] Downloading tiny VAE {url}", flush=True)
+        urllib.request.urlretrieve(url, dst.with_suffix(".part"))
+        dst.with_suffix(".part").replace(dst)
+    return extra + ["--tiny-vae-path", str(dst)]
 
 
 def _localize_loras(extra):
@@ -388,7 +407,7 @@ def main():
     if args.include_bf16:
         configs.append(("model-card recipe (bf16, no cache, 1 GPU)", ["--mode", "balanced", "--cache", "off", "--precision", "bf16"]))
 
-    configs = [(label, _localize_loras(extra)) for label, extra in configs]
+    configs = [(label, _localize_tiny_vae(_localize_loras(extra))) for label, extra in configs]
 
     results = []
     total_cfg = len(configs)

@@ -9,6 +9,7 @@ Usage: python tests/runner_smoke.py
 """
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -124,6 +125,11 @@ def main():
                  "--parallel-devices", "cpu,cpu", "--compare")
         checks["max mode: guidance passes ran in parallel"] = mx["ecto"]["dual_device"]["parallel_pairs"] == 7
         checks["max mode: output identical to single device"] = mx["psnr_db"] == 50.0
+        taew = os.environ.get("ECTO_TAEW21", "")
+        if taew and Path(taew).is_file():
+            tv = run(wan, tmp / "wan_tinyvae.mp4", "--frames", "9", "--steps", "4", "--cache", "off",
+                     "--vae", "tiny", "--tiny-vae-path", taew)
+            checks["tiny VAE (TAEW2.1) decode active"] = tv["ecto"].get("vae") == "taew2_1"
         st = run(wan, tmp / "wan_storage.mp4", "--frames", "9", "--steps", "6", "--cache", "off",
                  "--precision", "fp32", "--storage-dtype", "fp16", "--compare")
         checks["old-GPU fp16 storage + fp32 compute active"] = st["ecto"].get("storage") == "fp16-storage/fp32-compute"
@@ -242,7 +248,6 @@ def main():
             and single_res["ecto"].get("sequence_parallel") is None
         )
 
-        import os
         cache_dir = tmp / "prompt_cache_store"
         os.environ["ECTO_PROMPT_CACHE_DIR"] = str(cache_dir)
         pc1 = run(wan, tmp / "wan_pc1.mp4", "--frames", "5", "--steps", "4", "--cache", "off", "--prompt-cache", "on")
