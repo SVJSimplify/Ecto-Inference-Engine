@@ -55,11 +55,11 @@ impl Default for RunnerTuning {
             offload: "auto".to_string(),
             attn: "auto".to_string(),
             cache: "fbc".to_string(),
-            cfg_cache: "auto".to_string(),
+            cfg_cache: "off".to_string(),
             asymmetric_cfg: "off".to_string(),
             motion_merge: "off".to_string(),
-            auto_throttle: true,
-            adaptive_precision: "auto".to_string(),
+            auto_throttle: false,
+            adaptive_precision: "off".to_string(),
             split_vae: "auto".to_string(),
             parallel_mode: "auto".to_string(),
             init_multi_cuda: "auto".to_string(),
@@ -73,7 +73,7 @@ impl Default for RunnerTuning {
             lora_scale: 1.0,
             scheduler: "auto".to_string(),
             quantize: "off".to_string(),
-            compile: "off".to_string(),
+            compile: "auto".to_string(),
             sync_steps: false,
             mode: "max".to_string(),
         }
@@ -671,12 +671,14 @@ mod tests {
         assert_eq!(t.offload, "auto");
         assert_eq!(t.attn, "auto");
         assert_eq!(t.cache, "fbc");
-        assert_eq!(t.cfg_cache, "auto");
+        assert_eq!(t.cfg_cache, "off");
         // Quality-unsafe on Wan T4 bench (SSIM 57.6%); opt-in only.
         assert_eq!(t.asymmetric_cfg, "off");
         assert_eq!(t.motion_merge, "off");
-        assert!(t.auto_throttle);
-        assert_eq!(t.adaptive_precision, "auto");
+        // Defaults = the benchmarked quality path (FBC 0.15 + compile + fp16 VAE); extras are opt-in.
+        assert!(!t.auto_throttle);
+        assert_eq!(t.adaptive_precision, "off");
+        assert_eq!(t.compile, "auto");
         assert_eq!(t.split_vae, "auto");
         assert_eq!(t.parallel_mode, "auto");
         assert_eq!(t.init_multi_cuda, "auto");

@@ -3746,7 +3746,8 @@ def build_parser():
     p.add_argument("--attn", choices=["auto", "sdpa", "sage", "radial"], default="auto",
                    help="Attention backend (auto tries SageAttention INT8 on CUDA then PyTorch SDPA)")
     p.add_argument("--cache", choices=["fbc", "taylorseer", "pab", "off"], default="fbc")
-    p.add_argument("--cache-threshold", type=float, default=0.10)
+    p.add_argument("--cache-threshold", type=float, default=0.15,
+                   help="FBC skip threshold; 0.15 measured 99.2%% SSIM at 2.27x on T4 (0.20: 97.7%%, 2.76x)")
     p.add_argument("--cfg-cache", choices=["off", "auto", "aggressive"], default="off",
                    help="Reuse unconditional CFG predictions on late steps for extra speedup")
     p.add_argument("--asymmetric-cfg", choices=["off", "auto", "aggressive"], default="off",
@@ -3758,7 +3759,7 @@ def build_parser():
     p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
     p.add_argument("--preset", choices=["off", "fast", "balanced", "quality"], default="off",
-                   help="fast = CausVid 8 steps; balanced = CausVid 0.6 + CFG on 3 steps; quality = step skip 0.15. All use the light VAE")
+                   help="fast = CausVid 8 steps; balanced = CausVid 0.6 + CFG on 3 steps; quality = step skip 0.15 + full VAE (the defaults); fast/balanced use the light VAE")
     p.add_argument("--cfg-steps", type=int, default=0,
                    help="Use CFG only for the first N steps, then one pass per step (0 = every step)")
     p.add_argument("--serve", action="store_true",
@@ -3796,8 +3797,8 @@ def build_parser():
                    help="Optional fast scheduler override")
     p.add_argument("--quantize", choices=["off", "int8", "fp8", "int8-te"], default="off",
                    help="Opt-in weight-only quantization via torchao (int8/fp8 denoiser, or int8-te text encoder)")
-    p.add_argument("--compile", choices=["off", "auto", "default", "reduce-overhead", "max-autotune"], default="off",
-                   help="Compile denoiser forward with torch.compile")
+    p.add_argument("--compile", choices=["off", "auto", "default", "reduce-overhead", "max-autotune"], default="auto",
+                   help="torch.compile; auto = per-block compile on sm_70+ with Triton when step skipping is on")
     p.add_argument("--fast-steps", action="store_true")
     p.add_argument("--sync-steps", action="store_true", help="Synchronize CUDA after every step for exact per-step timings")
     p.add_argument("--gpu-target", default="auto")
@@ -3820,8 +3821,8 @@ PRESETS = {
         "lora": CAUSVID_LORA, "lora_scale": 0.6, "steps": 8, "guidance_scale": 1.5, "cfg_steps": 3,
         "cache": "off", "vae": "tiny",
     },
-    "quality": {  # T4, 1 GPU: FBC 0.15 + compile = 169 s at 99.2% SSIM vs plain (full fp16 VAE)
-        "cache": "fbc", "cache_threshold": 0.15, "vae": "tiny", "compile": "auto",
+    "quality": {  # T4, 1 GPU: FBC 0.15 + compile + full fp16 VAE = 169 s at 99.2% SSIM vs plain (= the defaults)
+        "cache": "fbc", "cache_threshold": 0.15, "vae": "full", "compile": "auto",
     },
 }
 

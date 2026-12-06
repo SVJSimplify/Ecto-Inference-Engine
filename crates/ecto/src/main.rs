@@ -84,10 +84,10 @@ enum Commands {
         /// Step cache: fbc | taylorseer | pab | off
         #[arg(long, default_value = "fbc")]
         cache: String,
-        #[arg(long, default_value_t = 0.10)]
+        #[arg(long, default_value_t = 0.15)]
         cache_threshold: f32,
-        /// Late-step unconditional CFG reuse: off | auto | aggressive
-        #[arg(long, default_value = "auto")]
+        /// Late-step unconditional CFG reuse: off | auto | aggressive (off: slower + lower SSIM than FBC alone on T4)
+        #[arg(long, default_value = "off")]
         cfg_cache: String,
         /// Shallow middle-block skip for unconditional CFG pass: off | auto | aggressive
         #[arg(long, default_value = "off")]
@@ -95,14 +95,14 @@ enum Commands {
         /// Motion-gated FFN token skip: off | auto | aggressive
         #[arg(long, default_value = "off")]
         motion_merge: String,
-        /// Dynamically adjust skipping from live latent velocity (enabled by default)
+        /// Dynamically adjust skipping from live latent velocity (opt-in; not benchmarked on its own)
         #[arg(long, default_value_t = false)]
         auto_throttle: bool,
         /// Disable dynamic latent-velocity auto-throttling
         #[arg(long, default_value_t = false)]
         no_auto_throttle: bool,
-        /// Step-adaptive reduced accumulation early, strict late: off | auto
-        #[arg(long, default_value = "auto")]
+        /// Step-adaptive reduced accumulation early, strict late: off | auto (opt-in; not benchmarked)
+        #[arg(long, default_value = "off")]
         adaptive_precision: String,
         /// Split 3D VAE decoding spatially across 2 GPUs in max mode: auto | on | off
         #[arg(long, default_value = "auto")]
@@ -144,7 +144,7 @@ enum Commands {
         #[arg(long, default_value = "off")]
         quantize: String,
         /// torch.compile denoiser mode: off | auto | default | reduce-overhead | max-autotune
-        #[arg(long, default_value = "off")]
+        #[arg(long, default_value = "auto")]
         compile: String,
         /// balanced | max (max: 2-GPU guidance/sequence + VAE split, all CPU threads, more VRAM)
         #[arg(long, default_value = "max")]
@@ -344,7 +344,7 @@ async fn main() {
                 cfg_cache,
                 asymmetric_cfg,
                 motion_merge,
-                auto_throttle: !no_auto_throttle || auto_throttle,
+                auto_throttle: auto_throttle && !no_auto_throttle,
                 adaptive_precision,
                 split_vae,
                 parallel_mode,

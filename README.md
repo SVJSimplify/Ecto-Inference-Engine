@@ -12,17 +12,23 @@ are supported by the code but not yet benchmarked.
 
 Times exclude model loading (~75–95 s, paid once per process; `--serve` pays it once per session)
 and include text encoding (~21 s on a T4 for a new prompt, ~0 s with the prompt cache).
-Similarity is SSIM against plain Diffusers at 30 steps. All rows use the full VAE in fp16.
+Two baselines: **stock Diffusers** (its default fp32 VAE, what most users run) and **Diffusers with an
+fp16 VAE** (same decode as Ecto, the fairer like-for-like). Similarity is SSIM against the fp16-VAE
+Diffusers video. All Ecto rows use the full VAE in fp16.
 
-| Setting (1 GPU) | Time | Speedup | Similarity |
-|---|---|---|---|
-| Diffusers, plain | 383 s | 1.0× | reference |
-| Ecto plain + compile | 356 s | 1.07× | 99.96% |
-| Ecto step skip 0.10 + compile | 208 s | 1.84× | 99.6% |
-| **Ecto step skip 0.15 + compile** (`quality` preset) | **169 s** | **2.27×** | **99.2%** |
-| Ecto step skip 0.20 + compile | 139 s | 2.76× | 97.7% |
-| Ecto step skip 0.25 + compile | 130 s | 2.94× | 97.6% |
-| Ecto CausVid LoRA, 8 steps | 80 s | 4.8× | different video by design |
+| Setting (1 GPU) | Time | vs stock Diffusers | vs fp16-VAE Diffusers | Similarity |
+|---|---|---|---|---|
+| Stock Diffusers (fp32 VAE) | 468 s | 1.0× | – | – |
+| Diffusers, fp16 VAE | 383 s | 1.22× | 1.0× | reference |
+| Ecto plain + compile | 356 s | 1.31× | 1.07× | 99.96% |
+| Ecto step skip 0.10 + compile | 208 s | 2.25× | 1.84× | 99.6% |
+| **Ecto defaults** (step skip 0.15 + compile) | **169 s** | **2.77×** | **2.27×** | **99.2%** |
+| Ecto step skip 0.20 + compile | 139 s | 3.37× | 2.76× | 97.7% |
+| Ecto step skip 0.25 + compile | 130 s | 3.60× | 2.94× | 97.6% |
+| Ecto CausVid LoRA, 8 steps | 80 s | 5.85× | 4.76× | different video by design |
+
+The stock-Diffusers row was measured in an earlier session on the same Kaggle T4 setup; the benchmark
+script now runs both baselines in one session (`stock diffusers` and `plain` rounds).
 
 With the light VAE (`--vae tiny`, ~0.8 s decode instead of ~11 s, softer fine detail):
 
@@ -87,9 +93,9 @@ python ~/.ecto/repo/crates/ecto/src/engine/video_runner.py \
 |---|---|---|
 | `fast` | CausVid LoRA 0.95, 8 steps, no CFG, light VAE | sharpest, glossy/CG on natural scenes |
 | `balanced` | CausVid LoRA 0.6, 8 steps, CFG 1.5 on the first 3 steps only, light VAE | natural, recommended |
-| `quality` | Step skip (FBC 0.15), light VAE, auto compile | closest to plain Wan (99.2% SSIM with the full VAE) |
+| `quality` | Step skip (FBC 0.15), full fp16 VAE, auto compile (= the defaults) | closest to plain Wan (99.2% SSIM) |
 
-Flags you pass yourself override the preset. `fast` and `balanced` need Wan2.1 T2V 1.3B; `quality`
+With no flags at all you get the `quality` settings. Flags you pass yourself override the preset. `fast` and `balanced` need Wan2.1 T2V 1.3B; `quality`
 works with any supported model.
 
 ### Server mode
@@ -139,7 +145,7 @@ Every run prints stage timings, peak VRAM per GPU and the options used as `ECTO_
 ```bash
 python bench/kaggle_t4_bench.py --out ./ecto_bench            # all rounds, writes a markdown table
 python bench/kaggle_t4_bench.py --out ./ecto_bench --resume   # skip rounds already done
-python bench/kaggle_t4_bench.py --out ./ecto_bench --only "fp16 vae"
+python bench/kaggle_t4_bench.py --out ./ecto_bench --only "fp16 vae,stock,defaults"
 ```
 
 ## Tests

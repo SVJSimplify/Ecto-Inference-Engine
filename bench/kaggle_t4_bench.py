@@ -93,8 +93,26 @@ CONFIGS = [
     ("ecto fbc 0.15 + compile + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.15", "--compile", "default", "--prompt-cache", "off"]),
     ("ecto fbc 0.20 + compile + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.20", "--compile", "default", "--prompt-cache", "off"]),
     ("ecto fbc 0.25 + compile + fp16 vae (1 GPU)", ["--mode", "balanced", "--cache", "fbc", "--cache-threshold", "0.25", "--compile", "default", "--prompt-cache", "off"]),
+    # Stock Diffusers keeps its fp32 VAE; the "plain" reference above decodes in fp16 (same as Ecto's default).
+    ("stock diffusers (fp32 vae, model offload, 1 GPU)", ["--mode", "balanced", "--cache", "off", "--offload", "model", "--prompt-cache", "off", "--kv-cache", "off", "--rope-cache", "off", "--schedule-cache", "off", "--fast-shards", "off", "--vae-precision", "fp32"]),
+    # Out-of-the-box: no tuning flags at all (defaults = FBC 0.15 + per-block compile + fp16 VAE).
+    ("ecto defaults, no flags (1 GPU)", ["--mode", "balanced", "--prompt-cache", "off", "--keep-defaults"]),
+    ("ecto defaults, no flags (2 GPUs)", ["--mode", "max", "--prompt-cache", "off", "--keep-defaults"]),
     ("ecto max + full stack (2 GPUs)", ["--mode", "max", "--parallel-mode", "hybrid", "--cache", "fbc", "--cache-threshold", "0.05", "--motion-merge", "auto", "--auto-throttle", "--adaptive-precision", "auto", "--split-vae", "on", "--prompt-cache", "on"]),
 ]
+
+
+def _pin_defaults(extra):
+    """Rounds were measured with compile off and FBC 0.10 unless they say otherwise; keep them that way
+    now that the runner defaults changed. '--keep-defaults' rounds measure the new defaults as-is."""
+    extra = list(extra)
+    if "--keep-defaults" in extra:
+        return [a for a in extra if a != "--keep-defaults"]
+    if "--compile" not in extra and "--preset" not in extra:
+        extra += ["--compile", "off"]
+    if "--cache-threshold" not in extra and "--preset" not in extra and "taylorseer" not in extra:
+        extra += ["--cache-threshold", "0.10"]
+    return extra
 
 
 def _ensure_local_snapshot(model_ref: str, runner_mod=None) -> tuple[str, bool]:
@@ -372,7 +390,7 @@ def main():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default="ecto_bench")
     p.add_argument("--max-only", action="store_true", help="Run only plain reference + 2-GPU max configs")
-    p.add_argument("--only", default="", help="Only run plain reference + configs matching this substring (case-insensitive)")
+    p.add_argument("--only", default="", help="Only run plain reference + configs matching any comma-separated substring (case-insensitive)")
     p.add_argument("--quick", action="store_true", help="Fast sanity benchmark (12 steps, 17 frames, 512x320)")
     p.add_argument("--resume", action="store_true", help="Reuse matching completed variants in --out instead of rerunning")
     p.add_argument("--include-bf16", action="store_true")
@@ -412,12 +430,12 @@ def main():
     if args.max_only:
         configs = [c for c in configs if c[0].startswith("plain") or "--mode" in c[1] and "max" in c[1]]
     if args.only.strip():
-        needle = args.only.strip().lower()
-        configs = [c for c in configs if c[0].startswith("plain") or needle in c[0].lower()]
+        needles = [n.strip().lower() for n in args.only.split(",") if n.strip()]
+        configs = [c for c in configs if c[0].startswith("plain") or any(n in c[0].lower() for n in needles)]
     if args.include_bf16:
         configs.append(("model-card recipe (bf16, no cache, 1 GPU)", ["--mode", "balanced", "--cache", "off", "--precision", "bf16"]))
 
-    configs = [(label, _localize_tiny_vae(_localize_loras(extra))) for label, extra in configs]
+    configs = [(label, _localize_tiny_vae(_localize_loras(_pin_defaults(extra)))) for label, extra in configs]
 
     results = []
     total_cfg = len(configs)
