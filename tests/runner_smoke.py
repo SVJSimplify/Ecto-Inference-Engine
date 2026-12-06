@@ -213,6 +213,17 @@ def main():
         spec = importlib.util.spec_from_file_location("vr", RUNNER if "RUNNER" in globals() else Path(__file__).resolve().parents[1] / "crates/ecto/src/engine/video_runner.py")
         vr = importlib.util.module_from_spec(spec); spec.loader.exec_module(vr)
         q = vr._int8_linear_cls(torch)(1024, 1024)
+        from transformers import UMT5Config, UMT5EncoderModel
+        from types import SimpleNamespace as _NS
+        te = UMT5EncoderModel(UMT5Config(vocab_size=64, d_model=16, d_kv=4, d_ff=32, num_layers=3, num_heads=2)).eval()
+        ids = torch.randint(0, 64, (1, 7))
+        with torch.no_grad():
+            ref = te(ids).last_hidden_state
+            hs = vr._stream_text_encoders(_NS(text_encoder=te), torch, "cpu")
+            got = te(ids).last_hidden_state
+            for h in hs:
+                h.remove()
+        checks["text encoder streamed layer-by-layer: identical output"] = len(hs) == 6 and torch.equal(ref, got)
         checks["memory plan counts int8 buffers (1 MiB layer)"] = abs(vr.module_gb(q) * vr.GB - (1024 * 1024 + 1024 * 2)) < 1
         up = run(wan, tmp / "wan_up.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--width", "64", "--height", "64",
                  "--upscale", "2", "--upscaler", "lanczos")

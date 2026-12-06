@@ -1047,6 +1047,44 @@ def _mem_debug_str(torch_mod) -> str:
     return " | ".join(parts)
 
 
+def _te_blocks(te):
+    """The repeated layers of a text encoder (T5/UMT5, CLIP, decoder-only LLMs), or None."""
+    for path in (("encoder", "block"), ("text_model", "encoder", "layers"), ("model", "layers"), ("layers",)):
+        mod = te
+        for name in path:
+            mod = getattr(mod, name, None)
+            if mod is None:
+                break
+        if mod is not None and hasattr(mod, "__len__") and len(mod) >= 2:
+            return list(mod)
+    return None
+
+
+def _stream_text_encoders(pipe, torch_mod, device: str):
+    """Put a text encoder on the GPU one layer at a time: only the embeddings plus one layer are resident.
+    Bounds GPU use to ~(embeddings + 1 layer) whatever the encoder's total size. Returns hook handles."""
+    handles = []
+    for attr in TEXT_ENCODER_ATTRS:
+        te = getattr(pipe, attr, None)
+        if te is None:
+            continue
+        blocks = _te_blocks(te)
+        if not blocks:
+            _move_module_preserving_shards(te, device)
+            continue
+        _move_module_preserving_shards(te, device, pinned_blocks=blocks, preserve_streamed=False)
+        def _load(m, _a):
+            m.to(device)  # return None: a hook's return value would replace the layer's input/output
+
+        def _unload(m, _i, _o):
+            m.to("cpu")
+
+        for blk in blocks:
+            handles.append(blk.register_forward_pre_hook(_load))
+            handles.append(blk.register_forward_hook(_unload))
+    return handles
+
+
 def _install_resident_hooks(pipe, torch_mod, device: str):
     """Run text encoders on GPU once during encode_prompt, then keep only denoiser + VAE on GPU."""
     _move_attrs(pipe, (*DENOISER_ATTRS, "vae"), device)
@@ -1055,6 +1093,7 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
         def resident_encode(*a, **kw):
             te_gb = sum(module_gb(getattr(pipe, attr, None)) for attr in TEXT_ENCODER_ATTRS)
             parked_attrs = []
+            stream_handles = []
             is_cuda = torch_mod.device(device).type == "cuda"
             tm = {"t0": time.perf_counter()}
 
@@ -1073,17 +1112,27 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
                     torch_mod.cuda.empty_cache()
                 mark("park")
                 free_after = torch_mod.cuda.mem_get_info(0)[0] / GB
-                te_on_gpu = te_gb + 0.5 < free_after
-                if te_on_gpu:
-                    _move_attrs(pipe, TEXT_ENCODER_ATTRS, device)
+                # Whole encoder only with a wide margin; otherwise stream it layer by layer.
+                te_where = "gpu" if te_gb + 2.0 < free_after else "gpu-streamed"
+                if te_where == "gpu":
+                    try:
+                        _move_attrs(pipe, TEXT_ENCODER_ATTRS, device)
+                    except torch_mod.cuda.OutOfMemoryError:
+                        _move_attrs(pipe, TEXT_ENCODER_ATTRS, "cpu")
+                        torch_mod.cuda.empty_cache()
+                        te_where = "gpu-streamed"
+                if te_where == "gpu-streamed":
+                    stream_handles.extend(_stream_text_encoders(pipe, torch_mod, device))
                 log(f"[debug] text encode: te={te_gb:.2f}GB free={free_after:.2f}GB parked={parked_attrs or 'none'} "
-                    f"te_on={'gpu' if te_on_gpu else 'cpu'}")
+                    f"te_on={te_where} gpu_alloc_after_move={torch_mod.cuda.memory_allocated(0) / GB:.2f}GB")
                 mark("to_gpu")
             try:
                 out = orig_encode(*a, **kw)
                 mark("encode")
                 return out
             finally:
+                for h in stream_handles:
+                    h.remove()
                 avail_ram = _available_system_ram_gb()
                 if SERVE_STATE["active"] and any(getattr(pipe, attr, None) is not None for attr in TEXT_ENCODER_ATTRS):
                     if 0 < avail_ram < te_gb + 2.0:
