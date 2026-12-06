@@ -142,6 +142,12 @@ Every run prints stage timings, peak VRAM per GPU and the options used as `ECTO_
 
 ## Benchmarking
 
+**Reproduce everything on a free Kaggle T4:** open [`bench/ecto_t4_reproduce.ipynb`](bench/ecto_t4_reproduce.ipynb)
+in Kaggle (GPU T4 ×2, Internet on) and run all cells (~1.5 h). It installs Ecto, runs both Diffusers
+baselines and the Ecto settings, installs WanGP in a separate environment, runs it with the same
+prompt/size/seed/steps, and prints one combined table. Please post your table in an issue.
+
+
 ```bash
 python bench/kaggle_t4_bench.py --out ./ecto_bench            # all rounds, writes a markdown table
 python bench/kaggle_t4_bench.py --out ./ecto_bench --resume   # skip rounds already done
