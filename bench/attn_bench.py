@@ -26,6 +26,15 @@ HEADS, HEAD_DIM = 12, 128
 FRAME_TOKENS = 30 * 52  # 832x480 latent: (480/8/2) x (832/8/2) patches per latent frame
 
 
+# (label, kernel_options) for FlexAttention. "default" = Triton's own choice (fails on Turing at d=128).
+TILE_CONFIGS = [
+    ("default", None),
+    ("64x64,s1", {"BLOCK_M": 64, "BLOCK_N": 64, "num_stages": 1, "num_warps": 4}),
+    ("64x32,s1", {"BLOCK_M": 64, "BLOCK_N": 32, "num_stages": 1, "num_warps": 4}),
+    ("32x32,s1", {"BLOCK_M": 32, "BLOCK_N": 32, "num_stages": 1, "num_warps": 4}),
+]
+
+
 def tokens_for(frames: int) -> int:
     return ((frames - 1) // 4 + 1) * FRAME_TOKENS
 
@@ -67,16 +76,20 @@ def candidates(q, k, v, device, n_tokens, window_frames):
         from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
         flex = torch.compile(flex_attention, dynamic=False)
-        yield "flex_dense", lambda: flex(q, k, v), True
 
         # Sparse preview: each token attends only to tokens within +-window latent frames.
         def local(b, h, qi, ki):
             return (qi // FRAME_TOKENS - ki // FRAME_TOKENS).abs() <= window_frames
 
-        mask = create_block_mask(local, B=None, H=None, Q_LEN=n_tokens, KV_LEN=n_tokens, device=device)
+        # _compile=True builds the block mask tile by tile (no N x N materialisation: 8 GB at 81 frames).
+        mask = create_block_mask(local, B=None, H=None, Q_LEN=n_tokens, KV_LEN=n_tokens, device=device, _compile=True)
         frames = math.ceil(n_tokens / FRAME_TOKENS)
         kept = min(frames, 2 * window_frames + 1) / frames
-        yield f"flex_sparse_local(+-{window_frames} frames, ~{kept:.0%} of pairs)", lambda: flex(q, k, v, block_mask=mask), False
+        # Triton's default tiles need more shared memory than Turing has (64 KB/SM): try smaller ones.
+        for tag, opts in TILE_CONFIGS:
+            yield f"flex_dense[{tag}]", (lambda o=opts: flex(q, k, v, kernel_options=o)), True
+            yield (f"flex_sparse_local(+-{window_frames}f, ~{kept:.0%} pairs)[{tag}]",
+                   (lambda o=opts: flex(q, k, v, block_mask=mask, kernel_options=o)), False)
     except Exception as exc:
         print(f"  (flex_attention unavailable: {str(exc).splitlines()[0][:100]})")
     try:
@@ -135,7 +148,14 @@ def main():
     cc = ".".join(map(str, torch.cuda.get_device_capability(0))) if device == "cuda" else "-"
     print(f"GPU: {gpu} (sm {cc}), torch {torch.__version__}, {HEADS} heads x {HEAD_DIM} dims, {dtype}")
     results = {"gpu": gpu, "cc": cc, "torch": torch.__version__, "sizes": {}}
+    import warnings
+
+    warnings.filterwarnings("ignore", message=".*kernel not used because.*")
+    warnings.filterwarnings("ignore", message=".*runtime disabled.*")
+    warnings.filterwarnings("ignore", message=".*only supports gpu architectures.*")
     for n in sizes:
+        if device == "cuda":
+            torch.cuda.empty_cache()
         print(f"\n== {n} tokens ({n // FRAME_TOKENS} latent frames) ==")
         rows = bench_size(n, device, dtype, args.window)
         results["sizes"][n] = rows
@@ -145,6 +165,10 @@ def main():
                 print(f"{r['kernel']:<52}  unavailable: {r['error']}")
             else:
                 print(f"{r['kernel']:<52}{r['ms']:>9}{r['tflops']:>8}{r.get('speed_vs_mem_efficient', '-'):>14}{r.get('rel_error_pct', '-'):>9}")
+        base = next((r["ms"] for r in rows if r["kernel"] == "sdpa_mem_efficient" and "ms" in r), None)
+        if base:
+            # Wan2.1-1.3B: 30 blocks, 2 passes per step (CFG), 30 steps.
+            print(f"-> self-attention alone with the current kernel: ~{base * 30 * 2 * 30 / 1000:.0f} s per 30-step video")
     if args.json:
         with open(args.json, "w") as f:
             json.dump(results, f, indent=1)
