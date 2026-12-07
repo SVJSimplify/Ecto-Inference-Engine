@@ -4964,7 +4964,7 @@ def has_nvenc(ffmpeg_bin: str) -> bool:
         return False
 
 
-def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc: bool = True):
+def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc: bool = True, interpolate: int = 1):
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if not frames_u8:
@@ -4988,6 +4988,9 @@ def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc:
             ffmpeg_bin, "-y", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{w_even}x{h_even}", "-r", str(max(1, fps)), "-i", "-",
+            # --interpolate / --frame-trade: motion-compensated in-between frames (ffmpeg minterpolate)
+            *(["-vf", f"minterpolate=fps={max(1, fps) * interpolate}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"]
+              if interpolate > 1 else []),
             *codec_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out),
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -5000,7 +5003,7 @@ def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc:
         if proc.wait() == 0 and out.exists():
             return str(out)
         if use_nvenc:
-            return write_video(frames_u8, out_path, fps, pil_image_mod, prefer_nvenc=False)
+            return write_video(frames_u8, out_path, fps, pil_image_mod, prefer_nvenc=False, interpolate=interpolate)
 
     gif_path = out if out.suffix.lower() == ".gif" else out.with_suffix(".gif")
     if gif_path != out:
@@ -5777,7 +5780,11 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     out_file = str(base_out.with_name(f"baseline_{base_out.name}")) if mode == "baseline" else str(base_out)
     t_exp0 = time.perf_counter()
     serve_event("stage", stage="saving")
-    saved_path = write_video(frames_u8, out_file, fps, pil_image_mod, prefer_nvenc=(device == "cuda"))
+    interp = max(1, int(getattr(args, "interpolate", 1) or 1)) if mode == "ecto" else 1
+    fps_in = fps
+    if mode == "ecto" and getattr(args, "frame_trade", False):
+        fps_in, interp = max(1, fps // 2), 2  # half the frames were generated: play them at half rate, fill in
+    saved_path = write_video(frames_u8, out_file, fps_in, pil_image_mod, prefer_nvenc=(device == "cuda"), interpolate=interp)
     export_s = time.perf_counter() - t_exp0
     audio_info = None
     if mode == "ecto" and getattr(args, "audio", "off") == "mmaudio" and is_video:
@@ -5902,6 +5909,10 @@ def build_parser():
     p.add_argument("--model", required=True)
     p.add_argument("--prompt", required=True)
     p.add_argument("--negative-prompt", default="")
+    p.add_argument("--interpolate", type=int, default=1,
+                   help="Multiply the frame rate with motion-compensated in-between frames (ffmpeg minterpolate)")
+    p.add_argument("--frame-trade", action="store_true",
+                   help="Generate about half the frames (about 1/4 of the attention cost) and interpolate back to the same length and fps")
     p.add_argument("--drafts", type=int, default=1,
                    help="Best-of-N: render N seeds, score each against the prompt with CLIP, keep the best (N extra denoises)")
     p.add_argument("--draft-judge", default="", help="CLIP model for --drafts (default openai/clip-vit-base-patch32)")
@@ -6076,6 +6087,16 @@ PRESETS = {
 }
 
 
+def resolve_frame_trade(args):
+    """--frame-trade: halve the generated frames (kept at 4k+1 for Wan) before the run."""
+    if not getattr(args, "frame_trade", False) or getattr(args, "_frame_traded", False):
+        return
+    f = int(args.frames)
+    half = max(4, round(((f - 1) / 2) / 4) * 4) + 1
+    log(f"Frame trade: generating {half} frames instead of {f}, then interpolating x2.")
+    args.frames, args._frame_traded = half, True
+
+
 def resolve_nag(args):
     """--nag on: fill the negative prompt from the prompt when the user gave none (auto-negatives)."""
     if getattr(args, "nag", "off") != "on":
@@ -6133,6 +6154,7 @@ def main():
     args = build_parser().parse_args()
     apply_preset(args, sys.argv[1:])
     resolve_nag(args)
+    resolve_frame_trade(args)
     ensure_runtime_deps()
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -6205,6 +6227,9 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
             if getattr(job_args, "_neg_auto", False) and not any(k.replace("-", "_") == "negative_prompt" for k in req):
                 job_args.negative_prompt = ""  # auto-negatives belong to the job's own prompt
             resolve_nag(job_args)
+            if "frames" in req:
+                job_args._frame_traded = False  # the job's own frame count gets traded too
+            resolve_frame_trade(job_args)
             job_args.serve = False
             t0 = time.perf_counter()
             serve_event("start")
