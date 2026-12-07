@@ -81,8 +81,13 @@ def candidates(q, k, v, device, n_tokens, window_frames):
         def local(b, h, qi, ki):
             return (qi // FRAME_TOKENS - ki // FRAME_TOKENS).abs() <= window_frames
 
-        # _compile=True builds the block mask tile by tile (no N x N materialisation: 8 GB at 81 frames).
-        mask = create_block_mask(local, B=None, H=None, Q_LEN=n_tokens, KV_LEN=n_tokens, device=device, _compile=True)
+        # A compiled create_block_mask builds the mask tile by tile (no N x N materialisation: 8 GB at 81
+        # frames). Newer PyTorch dropped the old `_compile=True` flag, so compile the function instead.
+        try:
+            mask = torch.compile(create_block_mask)(local, None, None, n_tokens, n_tokens, device=device)
+        except Exception as exc:
+            print(f"  (compiled block mask failed: {str(exc).splitlines()[0][:90]}; building it directly)")
+            mask = create_block_mask(local, None, None, n_tokens, n_tokens, device=device)
         frames = math.ceil(n_tokens / FRAME_TOKENS)
         kept = min(frames, 2 * window_frames + 1) / frames
         # Triton's default tiles need more shared memory than Turing has (64 KB/SM): try smaller ones.
