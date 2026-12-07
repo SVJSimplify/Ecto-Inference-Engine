@@ -2485,6 +2485,138 @@ def _tensor_version(t):
         return None
 
 
+# ---------------------------------------------------------------- NAG (normalized attention guidance)
+
+NAG_BASE_NEGATIVE = "blurry, low resolution, static, distorted, deformed, oversaturated, watermark, text"
+_PERSON_WORDS = ("person", "people", "man", "men", "woman", "women", "girl", "boy", "child", "kid", "couple",
+                 "family", "crowd", "human", "lady", "guy", "friends", "dancer", "player", "someone", "portrait",
+                 "face", "he", "she", "they", "his", "her")
+
+
+def auto_negative_prompt(prompt: str) -> str:
+    """Negatives implied by the prompt (keyword rules; an LLM can replace this later).
+    No person asked for -> keep people out; people asked for -> guard the usual anatomy failures."""
+    words = set(re.findall(r"[a-z]+", str(prompt).lower()))
+    wants_people = any(w in words or (w + "s") in words for w in _PERSON_WORDS)
+    extra = ("extra fingers, deformed hands, extra limbs, merged bodies, distorted face" if wants_people
+             else "people, person, human, crowd")
+    return f"{NAG_BASE_NEGATIVE}, {extra}"
+
+
+class NAGWanAttnProcessor:
+    """Cross-attention with Normalized Attention Guidance (Chen et al. 2025, arXiv 2505.21179; MIT reference
+    code github.com/ChenDarYen/Normalized-Attention-Guidance). The block receives [positive; negative] text
+    states (2B). Both are attended with the same query, then extrapolated away from the negative, L1-normalised
+    per token (ratio capped at tau) and blended with alpha. Batch B (no negative) falls back to the base path."""
+
+    def __init__(self, base, scale: float, tau: float, alpha: float, torch_mod, dispatch=None):
+        self.base, self.scale, self.tau, self.alpha = base, float(scale), float(tau), float(alpha)
+        self.torch, self.dispatch = torch_mod, dispatch
+        self.calls = 0
+
+    def _attend(self, q, k, v):
+        if self.dispatch is not None:
+            return self.dispatch(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False)
+        F = self.torch.nn.functional
+        return F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
+
+    def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, rotary_emb=None, **kw):
+        B = hidden_states.shape[0]
+        enc = encoder_hidden_states
+        nag_ok = (enc is not None and enc.shape[0] == 2 * B and getattr(attn, "add_k_proj", None) is None
+                  and not getattr(attn, "fused_projections", False) and attention_mask is None)
+        if not nag_ok:
+            if enc is not None and enc.shape[0] == 2 * B:
+                enc = enc[:B]
+            return self.base(attn, hidden_states, enc, attention_mask, rotary_emb, **kw)
+        torch = self.torch
+        q = attn.norm_q(attn.to_q(hidden_states)).unflatten(2, (attn.heads, -1))
+        k = attn.norm_k(attn.to_k(enc)).unflatten(2, (attn.heads, -1))
+        v = attn.to_v(enc).unflatten(2, (attn.heads, -1))
+        k_p, k_n = k.chunk(2)
+        v_p, v_n = v.chunk(2)
+        z_p = self._attend(q, k_p, v_p).flatten(2, 3)
+        z_n = self._attend(q, k_n, v_n).flatten(2, 3)
+        zp32 = z_p.float()
+        zg = zp32 * self.scale - z_n.float() * (self.scale - 1.0)
+        ratio = zg.abs().sum(-1, keepdim=True) / zp32.abs().sum(-1, keepdim=True).clamp_min(1e-6)
+        zg = torch.where(ratio > self.tau, zg * (self.tau / ratio), zg)
+        z = (self.alpha * zg + (1.0 - self.alpha) * zp32).to(q.dtype)
+        self.calls += 1
+        z = attn.to_out[0](z)
+        return attn.to_out[1](z)
+
+
+class NAGController:
+    """--nag: negative prompts for few-step (guidance 1) runs at a fraction of CFG's cost (paper: +12%/step
+    on Wan vs +100% for CFG). Encodes the negative once, feeds [pos; neg] text states to the transformer,
+    and swaps every cross-attention ("attn2") processor for NAGWanAttnProcessor. Inactive while guidance > 1."""
+
+    def __init__(self, pipe, denoiser, torch_mod, args):
+        self.pipe, self.denoiser, self.torch, self.args = pipe, denoiser, torch_mod, args
+        self.neg = None
+        self._cat = (None, None, None)
+        self.procs = []
+        self.handle = None
+
+    def install(self) -> bool:
+        if self.denoiser is None or getattr(self.pipe, "encode_prompt", None) is None:
+            return False
+        try:
+            from diffusers.models.attention_dispatch import dispatch_attention_fn as dispatch
+        except Exception:
+            dispatch = None
+        for name, mod in self.denoiser.named_modules():
+            if name.endswith("attn2") and getattr(mod, "processor", None) is not None:
+                proc = NAGWanAttnProcessor(mod.processor, self.args.nag_scale, self.args.nag_tau,
+                                           self.args.nag_alpha, self.torch, dispatch)
+                if hasattr(mod, "set_processor"):
+                    mod.set_processor(proc)
+                else:
+                    mod.processor = proc
+                self.procs.append(proc)
+        if not self.procs:
+            return False
+        ctrl, orig_encode = self, self.pipe.encode_prompt
+
+        def nag_encode(*a, **kw):
+            wanted_cfg = bool(kw.get("do_classifier_free_guidance", False))
+            if "do_classifier_free_guidance" in kw:
+                kw["do_classifier_free_guidance"] = True  # NAG needs the negative embeds
+            out = orig_encode(*a, **kw)
+            if isinstance(out, tuple) and len(out) >= 2 and out[1] is not None:
+                ctrl.neg = out[1]
+                if not wanted_cfg:
+                    out = (out[0], None, *out[2:])
+            return out
+
+        nag_encode.__wrapped__ = getattr(orig_encode, "__wrapped__", orig_encode)
+        self.pipe.encode_prompt = nag_encode
+
+        def pre_hook(module, args, kwargs):
+            enc = kwargs.get("encoder_hidden_states")
+            hs = kwargs.get("hidden_states", args[0] if args else None)
+            if (ctrl.neg is None or enc is None or hs is None or enc.shape[0] != hs.shape[0]
+                    or float(getattr(ctrl.pipe, "_guidance_scale", 1.0) or 1.0) > 1.0):
+                return None
+            if ctrl._cat[0] is not enc or ctrl._cat[2] is not ctrl.neg:  # one concat per prompt pair
+                neg = ctrl.neg.to(device=enc.device, dtype=enc.dtype)
+                if neg.shape[0] != enc.shape[0]:
+                    neg = neg[:1].expand(enc.shape[0], *neg.shape[1:])
+                ctrl._cat = (enc, ctrl.torch.cat([enc, neg], dim=0), ctrl.neg)
+            kwargs = dict(kwargs)
+            kwargs["encoder_hidden_states"] = ctrl._cat[1]
+            return args, kwargs
+
+        self.handle = self.denoiser.register_forward_pre_hook(pre_hook, with_kwargs=True)
+        return True
+
+    def stats(self):
+        return {"layers": len(self.procs), "nag_calls": sum(p.calls for p in self.procs),
+                "scale": self.args.nag_scale, "tau": self.args.nag_tau, "alpha": self.args.nag_alpha,
+                "negative": self.args.negative_prompt}
+
+
 class StaticCrossAttnKVCache:
     """Lossless elimination of repeated cross-attention text K/V projections across denoising steps."""
 
@@ -3830,7 +3962,7 @@ def _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype):
         # Verify the cached prompt tensor file loads cleanly before skipping text_encoder shards.
         loaded = torch_mod.load(str(cache_path), map_location="cpu", weights_only=True)
         # A refine pass runs with guidance: it needs negative embeds a no-guidance cache entry lacks.
-        needs_neg = float(getattr(args, "guidance_scale", 0) or 0) > 1.0 or (
+        needs_neg = getattr(args, "nag", "off") == "on" or float(getattr(args, "guidance_scale", 0) or 0) > 1.0 or (
             int(getattr(args, "refine_steps", 0) or 0) > 0 and float(getattr(args, "refine_guidance", 0) or 0) > 1.0)
         if needs_neg and isinstance(loaded, tuple) and len(loaded) in (2, 4) and loaded[1 if len(loaded) == 2 else 2] is None:
             neg_path, _ = _neg_prompt_cache_path(args.model, pipe_name, dtype, args)
@@ -5009,6 +5141,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     cfg_wrapper = None
     asym_wrapper = None
     motion_ctrl = None
+    nag_ctrl = None
     seq_split_ctrl = None
     prompt_cache_ctrl = None
     kv_cache_ctrl = None
@@ -5140,6 +5273,17 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 extrap_ctrls.append(xc)
                 cache_label = f"{cache_label}+extrapolate({args.cache_extrapolate})"
                 log("BETA: --cache-extrapolate is experimental; on a T4 it was not faster and drifted further from the original.")
+
+        if mode == "ecto" and denoiser is not None and getattr(args, "nag", "off") == "on":
+            if float(args.guidance_scale or 0) > 1.0:
+                log("NAG skipped: it is for guidance-1 (few-step) runs; this run uses CFG.")
+            else:
+                nag_ctrl = NAGController(pipe, denoiser, torch_mod, args)
+                if nag_ctrl.install():
+                    log(f"NAG on: {len(nag_ctrl.procs)} cross-attention layers, scale {args.nag_scale}, "
+                        f"tau {args.nag_tau}, alpha {args.nag_alpha}")
+                else:
+                    nag_ctrl = None
 
         # Install motion-gated FFN skipping before compiling/wrapping outer forward loops.
         if denoiser is not None and args.motion_merge != "off":
@@ -5555,6 +5699,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "prefetch": prefetch_stats,
         "prompt_cache": prompt_cache_stats,
         "kv_cache": kv_cache_stats,
+        "nag": nag_ctrl.stats() if nag_ctrl is not None else None,
         "rope_cache": rope_cache_stats,
         "schedule_cache": sched_cache_stats,
         "fast_shards": fast_shards_enabled,
@@ -5623,6 +5768,11 @@ def build_parser():
     p.add_argument("--model", required=True)
     p.add_argument("--prompt", required=True)
     p.add_argument("--negative-prompt", default="")
+    p.add_argument("--nag", choices=["off", "on"], default="off",
+                   help="Normalized Attention Guidance: negative prompts for few-step runs (guidance 1) at ~+12%%/step")
+    p.add_argument("--nag-scale", type=float, default=5.0, help="NAG extrapolation (1 = off)")
+    p.add_argument("--nag-tau", type=float, default=2.5, help="NAG cap on the per-token L1 ratio")
+    p.add_argument("--nag-alpha", type=float, default=0.25, help="NAG blend with the plain positive output")
     p.add_argument("--steps", type=int, default=30)
     p.add_argument("--frames", type=int, default=0, help="0 = family default")
     p.add_argument("--fps", type=int, default=0, help="0 = model's native fps")
@@ -5775,17 +5925,30 @@ PRESETS = {
     # Few-step distilled students (StepBridge). Weights: the Hugging Face card says Apache-2.0 but the
     # project's repository says CC BY-NC-SA 4.0, so Ecto treats them as NON-COMMERCIAL.
     "lightning": {  # 2 model passes total (2 steps, no CFG): SMD student LoRA on the base model
-        "lora": STEPBRIDGE_2STEP_LORA, "lora_scale": 1.0, "steps": 2, "guidance_scale": 1.0,
+        "lora": STEPBRIDGE_2STEP_LORA, "lora_scale": 1.0, "steps": 2, "guidance_scale": 1.0, "nag": "on",
         "scheduler": "flow-euler", "flow_shift": 5.0, "cache": "off", "vae": "full", "text_encoder": "int8",
     },
     "lightning4": {  # 4 passes: DMD2 four-step distilled weights (original-Wan timestep embedding)
-        "transformer_weights": STEPBRIDGE_4STEP_DMD2, "timestep_embedding": "wan", "steps": 4, "guidance_scale": 1.0,
+        "transformer_weights": STEPBRIDGE_4STEP_DMD2, "timestep_embedding": "wan", "steps": 4, "guidance_scale": 1.0, "nag": "on",
         "scheduler": "flow-euler", "flow_shift": 5.0, "cache": "off", "vae": "full", "text_encoder": "int8",
     },
     "quality": {  # T4, 1 GPU: FBC 0.15 + compile + full fp16 VAE = 169 s at 99.2% SSIM vs plain (= the defaults)
         "cache": "fbc", "cache_threshold": 0.15, "vae": "full", "compile": "auto",
     },
 }
+
+
+def resolve_nag(args):
+    """--nag on: fill the negative prompt from the prompt when the user gave none (auto-negatives)."""
+    if getattr(args, "nag", "off") != "on":
+        return
+    if float(getattr(args, "nag_scale", 1.0) or 1.0) <= 1.0:
+        args.nag = "off"
+        return
+    if not str(getattr(args, "negative_prompt", "") or "").strip():
+        args.negative_prompt = auto_negative_prompt(args.prompt)
+        args._neg_auto = True
+        log(f"NAG negative (auto): {args.negative_prompt}")
 
 
 def apply_preset(args, argv):
@@ -5831,6 +5994,7 @@ def apply_vram_limit(args, hw, torch_mod):
 def main():
     args = build_parser().parse_args()
     apply_preset(args, sys.argv[1:])
+    resolve_nag(args)
     ensure_runtime_deps()
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -5900,6 +6064,9 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 setattr(job_args, k.replace("-", "_"), v)
             if "preset" in req:
                 apply_preset(job_args, sys.argv[1:] + [f"--{k.replace('_', '-')}" for k in req if k != "preset"])
+            if getattr(job_args, "_neg_auto", False) and not any(k.replace("-", "_") == "negative_prompt" for k in req):
+                job_args.negative_prompt = ""  # auto-negatives belong to the job's own prompt
+            resolve_nag(job_args)
             job_args.serve = False
             t0 = time.perf_counter()
             serve_event("start")

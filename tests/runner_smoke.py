@@ -307,6 +307,32 @@ def main():
         checks["prompt cache: a guidance call never gets a draft entry without negative embeds"] = (
             _miss is None and _fill is not None and _fill[1] is not None
         )
+        try:
+            import types as _types
+            from diffusers import WanTransformer3DModel as _WT
+            torch.manual_seed(0)
+            _m = _WT(patch_size=(1, 2, 2), num_attention_heads=2, attention_head_dim=16, in_channels=4, out_channels=4,
+                     text_dim=32, freq_dim=32, ffn_dim=64, num_layers=2, rope_max_seq_len=32).eval()
+            _x, _t = torch.randn(1, 4, 3, 8, 8), torch.tensor([500])
+            _pos, _neg = torch.randn(1, 7, 32), torch.randn(1, 7, 32)
+            with torch.no_grad():
+                _base = _m(hidden_states=_x, timestep=_t, encoder_hidden_states=_pos, return_dict=False)[0]
+            _pipe = _types.SimpleNamespace(_guidance_scale=1.0,
+                                           encode_prompt=lambda **kw: (_pos, _neg if kw.get("do_classifier_free_guidance") else None))
+            _nc = vr.NAGController(_pipe, _m, torch, _types.SimpleNamespace(nag_scale=5.0, nag_tau=2.5, nag_alpha=0.25, negative_prompt="x"))
+            _ok = _nc.install() and _pipe.encode_prompt(prompt="p", do_classifier_free_guidance=False)[1] is None
+            with torch.no_grad():
+                _nag = _m(hidden_states=_x, timestep=_t, encoder_hidden_states=_pos, return_dict=False)[0]
+            _nc.neg = _pos.clone()
+            with torch.no_grad():
+                _same = _m(hidden_states=_x, timestep=_t, encoder_hidden_states=_pos, return_dict=False)[0]
+            checks["NAG changes cross-attention, and is exact when negative == positive"] = (
+                _ok and (_nag - _base).abs().mean().item() > 1e-4 and torch.allclose(_same, _base, atol=1e-5))
+        except ImportError:
+            pass
+        checks["auto-negatives: no people asked -> keep people out"] = (
+            "people" in vr.auto_negative_prompt("A sunset at the beach")
+            and "deformed hands" in vr.auto_negative_prompt("Two people at the beach"))
         checks["memory plan counts int8 buffers (1 MiB layer)"] = abs(vr.module_gb(q) * vr.GB - (1024 * 1024 + 1024 * 2)) < 1
         up = run(wan, tmp / "wan_up.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--width", "64", "--height", "64",
                  "--upscale", "2", "--upscaler", "lanczos")

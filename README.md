@@ -40,6 +40,7 @@ With the light VAE (`--vae tiny`, ~0.8 s decode instead of ~11 s, softer fine de
 | Setting | GPUs | Time |
 |---|---|---|
 | `--preset fast` (CausVid + light VAE) | 1 | 78 s |
+| `--nag on` (`--nag-scale 5 --nag-tau 2.5 --nag-alpha 0.25`) | Normalized Attention Guidance ([paper](https://arxiv.org/abs/2505.21179), MIT reference code): negative prompts for guidance-1 (few-step) runs; paper reports about +12% per step on Wan vs +100% for CFG. On in `lightning`/`lightning4`. With no `--negative-prompt`, Ecto writes one from the prompt (no people asked for: keeps people out; people asked for: guards hands/limbs). Not yet tuned for 1.3B on a T4 |
 | `--transformer-weights` | Replace the denoiser with a distilled checkpoint (file or `owner/repo::path.safetensors`); refuses partial matches |
 | `--scheduler flow-euler` + `--flow-shift` | Euler on the few-step distilled sigma grid (knots 1→0, shift-warped, first capped at 0.999) |
 | `--timestep-embedding wan` | Original-Wan float64 timestep embedding, for checkpoints distilled in the Wan code base |
