@@ -302,6 +302,85 @@ def install_fp16_vae(pipe, args, hw, torch_mod) -> str | None:
     return "full-fp16"
 
 
+LIGHTVAE_GIT = "git+https://github.com/ModelTC/LightVAE@4359cdfac1a27c22e21f57bb92802b18f8d98f70"
+LIGHTVAE_REPO, LIGHTVAE_PRO_WAN21 = "lightx2v/LightVAE", "lightvae-pro-wan21-decoder.safetensors"
+
+
+def _import_lightvae(local_only: bool):
+    try:
+        import lightvae  # noqa: F401
+        from lightvae.wan21_lightvae_decoder import Decoder
+        return lightvae, Decoder
+    except ImportError:
+        if local_only:
+            raise
+    log("Installing the LightVAE package (ModelTC, pinned commit) for --vae light ...")
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", LIGHTVAE_GIT], check=True)
+    import importlib
+
+    importlib.invalidate_caches()
+    import lightvae
+    from lightvae.wan21_lightvae_decoder import Decoder
+    return lightvae, Decoder
+
+
+def install_light_vae(pipe, args, family, hw, torch_mod) -> str | None:
+    """--vae light: LightVAE-Pro decoder for Wan 2.1 latents (lightx2v/LightVAE, weights Apache-2.0).
+    Paper (arXiv 2610.14726, H100): about 2x the full VAE's decode speed at PSNR within 0.1 dB. Decoder only:
+    the Wan encoder is untouched. fp16 on GPUs without bf16; falls back to fp32 if fp16 gives non-finite
+    pixels, and to the full VAE if the package or weights can't be loaded."""
+    if getattr(args, "vae", "full") != "light":
+        return None
+    vae = getattr(pipe, "vae", None)
+    z_dim = getattr(getattr(vae, "config", None), "z_dim", None)
+    if family != "wan" or vae is None or z_dim != 16:
+        log(f"--vae light supports Wan 2.1-latent models only (family={family}, z_dim={z_dim}); using the full VAE.")
+        args.vae = "full"
+        return None
+    local_only = bool(getattr(args, "local_files_only", False))
+    try:
+        lightvae_mod, Decoder = _import_lightvae(local_only)
+        from huggingface_hub import hf_hub_download
+
+        weights = getattr(args, "light_vae_path", "") or hf_hub_download(
+            LIGHTVAE_REPO, LIGHTVAE_PRO_WAN21, local_files_only=local_only)
+        cfg_path = Path(lightvae_mod.__file__).parent / "config" / "lightvae-pro-wan21.json"
+        dec = Decoder(json.loads(cfg_path.read_text()), weights)
+        dec.input_is_normalized = False  # diffusers pipelines hand the VAE un-normalized latents
+    except Exception as exc:
+        log(f"--vae light unavailable ({str(exc).splitlines()[0][:160]}); using the full VAE.")
+        args.vae = "full"
+        return None
+    cuda_fp16 = hw["device"] == "cuda"
+    state = {"dtype": torch_mod.float16 if cuda_fp16 else torch_mod.float32, "placed": None}
+
+    def run(z):
+        dev = z.device
+        if state["placed"] != (dev, state["dtype"]):
+            dec.to(device=dev, dtype=state["dtype"])
+            state["placed"] = (dev, state["dtype"])
+        with torch_mod.inference_mode():
+            return dec(z.to(state["dtype"]))
+
+    def light_decode(z, return_dict=True, **_kw):
+        frames = run(z)
+        if state["dtype"] == torch_mod.float16 and not bool(torch_mod.isfinite(frames).all()):
+            log("LightVAE fp16 decode gave non-finite pixels; decoding in fp32 from now on.")
+            state["dtype"] = torch_mod.float32
+            frames = run(z)
+        frames = frames.float().clamp(-1, 1)
+        if not return_dict:
+            return (frames,)
+        from types import SimpleNamespace
+
+        return SimpleNamespace(sample=frames)
+
+    vae.decode = light_decode
+    args.split_vae = "off"  # the full-VAE replica on GPU 2 would bypass this decoder
+    log("LightVAE-Pro decoding enabled (lightx2v/LightVAE; weights Apache-2.0, code from ModelTC/LightVAE).")
+    return "lightvae-pro"
+
+
 def install_tiny_vae(pipe, args, family, torch_mod) -> str | None:
     """--vae tiny: replace Wan 2.1's VAE decode with TAEW2.1 (~50x faster, lower fine detail)."""
     if getattr(args, "vae", "full") != "tiny":
@@ -5031,7 +5110,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 if changes_weights:
                     log("Draft-and-refine: kept a copy of the original weights for the refine steps.")
         lora_label, sched_label = apply_lora_and_scheduler(pipe, diffusers_mod, args)
-        vae_label = install_tiny_vae(pipe, args, family, torch_mod) or install_fp16_vae(pipe, args, hw, torch_mod)
+        vae_label = (install_tiny_vae(pipe, args, family, torch_mod)
+                     or install_light_vae(pipe, args, family, hw, torch_mod)
+                     or install_fp16_vae(pipe, args, hw, torch_mod))
 
     storage_label = None
     if mode == "ecto":
@@ -5832,8 +5913,9 @@ def build_parser():
                    help="Stay running: read one JSON object of argument overrides per stdin line, keep the text encoder loaded")
     p.add_argument("--vae-precision", choices=["auto", "fp16", "fp32"], default="auto",
                    help="Full-VAE decode precision; auto = fp16 on sm_70+ GPUs with fp32 retry on overflow")
-    p.add_argument("--vae", choices=["full", "tiny"], default="full",
-                   help="tiny: TAEW2.1 decoder for Wan 2.1 latents (~50x faster decode, softer detail)")
+    p.add_argument("--vae", choices=["full", "light", "tiny"], default="full",
+                   help="light: LightVAE-Pro decoder (about 2x faster, near-full detail); tiny: TAEW2.1 (~50x faster, softer)")
+    p.add_argument("--light-vae-path", default="", help="Local lightvae-pro-wan21-decoder.safetensors (else Hugging Face)")
     p.add_argument("--tiny-vae-path", default="", help="Local taew2_1.safetensors (else ~/.ecto/models/taehv, downloaded once)")
     p.add_argument("--split-vae", choices=["auto", "on", "off"], default="auto",
                    help="Split 3D VAE decoding spatially across 2 GPUs in max mode")
