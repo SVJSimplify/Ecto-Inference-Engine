@@ -63,6 +63,23 @@ STAGES = {
         ("defaults_81_frames", ["--mode", "balanced", "--frames", "81"], False),
         ("SERVE_balanced_x3", ["--mode", "balanced", "--preset", "balanced"], False),
         ("AUDIO_turbo_mmaudio", ["--mode", "balanced", "--preset", "turbo", "--audio", "mmaudio"], False),
+        # Calibrated step skipping: calibrate on two OTHER prompts (not the test prompt), then measure.
+        ("calibrate_prompt1", ["--mode", "balanced", "--cache", "calibrate", "--prompt", SERVE_PROMPTS[0]], False),
+        ("calibrate_prompt2", ["--mode", "balanced", "--cache", "calibrate", "--prompt", SERVE_PROMPTS[1]], False),
+        ("calibrated_0.10", ["--mode", "balanced", "--cache", "calibrated", "--cache-threshold", "0.10"], True),
+        ("calibrated_0.15", ["--mode", "balanced", "--cache", "calibrated", "--cache-threshold", "0.15"], True),
+        ("calibrated_0.20", ["--mode", "balanced", "--cache", "calibrated", "--cache-threshold", "0.20"], True),
+        ("calibrated_0.30", ["--mode", "balanced", "--cache", "calibrated", "--cache-threshold", "0.30"], True),
+        # Fewer steps.
+        ("steps20_plain", ["--mode", "balanced", "--cache", "off", "--compile", "off", "--steps", "20"], True),
+        ("steps20_defaults", ["--mode", "balanced", "--steps", "20"], True),
+        ("steps20_calibrated_0.15", ["--mode", "balanced", "--steps", "20", "--cache", "calibrated", "--cache-threshold", "0.15"], True),
+        # int8 math (w8a8) for the video model.
+        ("w8a8_plain_eager", ["--mode", "balanced", "--cache", "off", "--compile", "off", "--quantize", "w8a8"], True),
+        ("w8a8_plain_compiled", ["--mode", "balanced", "--cache", "off", "--compile", "default", "--quantize", "w8a8"], True),
+        ("w8a8_defaults", ["--mode", "balanced", "--quantize", "w8a8"], True),
+        ("w8a8_calibrated_0.15", ["--mode", "balanced", "--quantize", "w8a8", "--cache", "calibrated", "--cache-threshold", "0.15"], True),
+        ("plain_compiled", ["--mode", "balanced", "--cache", "off", "--compile", "default"], True),
     ]),
     "B": (TI2V5, [
         ("ref_plain_5b", REF, False),
@@ -71,6 +88,9 @@ STAGES = {
         ("i2v_5b_defaults", ["--mode", "balanced", "--image", "{IMAGE}"], False),
         ("i2v_5b_extend1", ["--mode", "balanced", "--image", "{IMAGE}", "--extend", "1"], False),
         ("vram8_5b_defaults", ["--mode", "balanced", "--vram-limit", "8"], True),
+        ("calibrate_5b_prompt1", ["--mode", "balanced", "--cache", "calibrate", "--prompt", SERVE_PROMPTS[0]], False),
+        ("calibrated_5b_0.15", ["--mode", "balanced", "--cache", "calibrated", "--cache-threshold", "0.15"], True),
+        ("w8a8_5b_defaults", ["--mode", "balanced", "--quantize", "w8a8"], True),
     ]),
     "C": (VACE13, [
         ("vace_i2v_defaults", ["--mode", "balanced", "--image", "{IMAGE}"], False),
@@ -262,7 +282,7 @@ def summarize(out, final=False):
             m = d.get("ecto") or {}
             sim = ssim_pct(ref, sd / f"{label}.mp4") if compare and ref.is_file() else None
             notes = []
-            for key in ("upscale", "post", "audio", "text_encoder", "vram_limit_gb", "cache", "lora"):
+            for key in ("upscale", "post", "audio", "text_encoder", "vram_limit_gb", "cache", "step_skip", "quantize", "compile", "steps", "lora"):
                 if m.get(key):
                     v = m[key]
                     notes.append(f"{key}={json.dumps(v) if isinstance(v, dict) else v}")

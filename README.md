@@ -144,6 +144,8 @@ curl -N localhost:7432/v1/video/events        # live progress (server-sent event
 | `--preset fast\|balanced\|quality` | Measured settings bundles (above) |
 | `--cache fbc --cache-threshold 0.15` | First-Block Cache step skipping (default) |
 | `--cache-extrapolate 0..1` | **Beta, off by default.** Predict skipped steps from the last two computed ones instead of reusing the last. On a T4 it was not faster and drifted further from the original (strict SSIM 62% vs 80% at default skipping) |
+| `--cache calibrated` | **Experimental, not yet measured on a T4.** Skip rule tuned per model: a calibration run (computes every step) records how much the output really changes for a given first-block change at each point of the schedule; later runs skip until the *estimated* accumulated drift reaches `--cache-threshold`. The first run on a new model calibrates itself; `--cache calibrate` adds more prompts to the calibration |
+| `--quantize w8a8` | **Experimental, not yet measured on a T4.** The video model's matrix multiplies run int8 x int8 on tensor cores (sm_75+), weights per output row, activations per token; halves the model's VRAM. Fastest with `--compile` (the quantize steps get fused) |
 | `--lora owner/repo::file.safetensors --lora-scale` | Fuse a LoRA (e.g. CausVid) |
 | `--cfg-steps N` | Classifier-free guidance only for the first N steps, one pass per step after |
 | `--upscale 2 --upscaler esrgan\|lanczos` | Generate at half width/height and upscale to the requested size (~4x fewer tokens, much faster, softer detail). `esrgan` = Real-ESRGAN compact (BSD-3, ~5 MB, auto-download) |
@@ -153,7 +155,7 @@ curl -N localhost:7432/v1/video/events        # live progress (server-sent event
 | `--interpolate 2 --interpolator flow\|blend` | Frame interpolation (16 -> 32 fps) with optical-flow warping |
 | `--grain 0..1`, `--sharpen 0..1` | Film grain / unsharp mask |
 | `--audio mmaudio [--audio-prompt ...]` | Soundtrack via MMAudio, installed on first use. **Weights are CC-BY-NC 4.0: non-commercial only.** |
-| `--text-encoder auto\|fp16\|int8` | int8 UMT5 (half of 12.5 GB; quantized once, cached in `~/.ecto/cache`). auto = int8 below 12.5 GB VRAM or 16 GB RAM |
+| `--text-encoder auto\|fp16\|int8` | int8 UMT5 (half of 12.5 GB; quantized once, cached in `~/.ecto/cache`). auto = int8 below 12.5 GB VRAM, below 16 GB RAM, or when free RAM is less than the model's size on disk + 4 GB |
 | `--vram-limit GB` | Cap usable VRAM (tests the low-VRAM recipes on a big GPU) |
 | `--vae tiny` | Light VAE decoder (TAEW2.1): ~0.8 s decode, softer fine detail |
 | `--vae-precision auto\|fp16\|fp32` | Full-VAE decode precision; auto = fp16 on sm_70+, fp32 retry on overflow |

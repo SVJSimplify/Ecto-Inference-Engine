@@ -236,6 +236,23 @@ def main():
                  "--cache", "fbc", "--cache-threshold", "0.1", "--cache-extrapolate", "1.0")
         checks["extrapolated FBC predicted skipped steps"] = (xb["ecto"].get("cache_predicted_steps") or 0) > 0
         import imageio.v3 as _iio
+        os.environ["ECTO_HOME"] = str(tmp / "ecto_home")  # calibration files go here, not ~/.ecto
+        c0 = run(wan, tmp / "wan_c0.mp4", "--frames", "9", "--steps", "8", "--cache", "off")
+        c1 = run(wan, tmp / "wan_c1.mp4", "--frames", "9", "--steps", "8", "--cache", "calibrate")
+        c2 = run(wan, tmp / "wan_c2.mp4", "--frames", "9", "--steps", "8", "--cache", "calibrated", "--cache-threshold", "0")
+        c3 = run(wan, tmp / "wan_c3.mp4", "--frames", "9", "--steps", "8", "--cache", "calibrated", "--cache-threshold", "0.3")
+        checks["calibrate run computes every step and saves a curve"] = (
+            c1["ecto"]["step_skip"]["skipped_block_passes"] == 0 and any((tmp / "ecto_home" / "cache" / "step_calibration").glob("*.json")))
+        checks["calibrated skip, threshold 0: identical to no cache"] = bool((_iio.imread(tmp / "wan_c2.mp4") == _iio.imread(tmp / "wan_c0.mp4")).all())
+        checks["calibrated skip, threshold 0.3: skips model passes"] = c3["ecto"]["step_skip"]["skipped_block_passes"] > 0
+        q8 = run(wan, tmp / "wan_w8.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--quantize", "w8a8", "--compare")
+        checks["w8a8 int8 math: swapped layers, >=97% similar"] = (q8["ecto"].get("quantize") or "").startswith("w8a8") and (q8.get("ssim_pct") or 0) >= 97
+        for i in range(2):  # 1st run calibrates (VACE), 2nd skips; extend must survive both
+            vc = run(wanv, tmp / f"wan_vace_cal{i}.mp4", "--frames", "9", "--steps", "8", "--cache", "calibrated",
+                     "--cache-threshold", "0.3", "--image", str(tmp / "in.png"), "--extend", "1")
+        checks["VACE + extend + calibrated skip: 16 frames, skipped passes"] = (
+            vc["ecto"]["frames"] == 16 and vc["ecto"]["step_skip"]["skipped_block_passes"] > 0)
+        os.environ.pop("ECTO_HOME", None)
         checks["extrapolated FBC changes output vs plain FBC"] = not (_iio.imread(tmp / "wan_xfbc.mp4") == _iio.imread(tmp / "wan_fbc.mp4")).all()
         sys.path.insert(0, str(RUNNER.parent))
         from video_runner import apply_preset, build_parser

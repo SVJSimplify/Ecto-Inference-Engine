@@ -874,6 +874,73 @@ def maybe_quantize_module(mod, method: str, label: str) -> str | None:
         return None
 
 
+def _w8a8_linear_cls(torch_mod):
+    nn, F = torch_mod.nn, torch_mod.nn.functional
+
+    class W8A8Linear(nn.Module):
+        """int8 x int8 matmul on tensor cores (Turing+), int32 accumulate.
+
+        Weights: int8 + one fp32 scale per output row (quantized once). Activations: quantized per
+        token (row) on every call. y = (Xq @ Wq^T) * x_scale * w_scale + bias. Tiny batches or shapes
+        the int8 kernel can't take fall back to a dequantized fp16 matmul (same result, no speedup)."""
+
+        def __init__(self, lin):
+            super().__init__()
+            w = lin.weight.detach().float()
+            scale = w.abs().amax(dim=1).clamp(min=1e-8) / 127.0
+            self.in_features, self.out_features = lin.in_features, lin.out_features
+            self.weight = nn.Parameter((w / scale[:, None]).round().clamp(-127, 127).to(torch_mod.int8), requires_grad=False)
+            self.w_scale = nn.Parameter(scale, requires_grad=False)
+            self.bias = lin.bias
+            self.int8_ok = self.in_features % 8 == 0 and self.out_features % 8 == 0
+
+        def forward(self, x):
+            shp = x.shape
+            x2 = x.reshape(-1, shp[-1])
+            if not self.int8_ok or x2.shape[0] <= 16:
+                w = self.weight.to(x.dtype) * self.w_scale.to(x.dtype)[:, None]
+                return F.linear(x, w, self.bias)
+            xf = x2.float()
+            xs = xf.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0
+            xq = (xf / xs).round().clamp(-127, 127).to(torch_mod.int8)
+            y = torch_mod._int_mm(xq, self.weight.t()).float() * xs * self.w_scale[None, :]
+            if self.bias is not None:
+                y = y + self.bias.float()
+            return y.to(x.dtype).reshape(*shp[:-1], self.out_features)
+
+    return W8A8Linear
+
+
+def quantize_denoiser_w8a8(denoiser, torch_mod, hw) -> str | None:
+    """Swap every nn.Linear inside the repeated transformer blocks for W8A8Linear. Embeddings, the
+    timestep MLP and the output head stay fp16 (small, and most sensitive)."""
+    blocks = getattr(denoiser, "blocks", None) or getattr(denoiser, "transformer_blocks", None)
+    if blocks is None:
+        log("w8a8 skipped: no transformer blocks found.")
+        return None
+    dev = "cuda" if hw["device"] == "cuda" else "cpu"
+    if dev == "cuda":
+        if hw.get("cc") and tuple(hw["cc"]) < (7, 5):
+            log(f"w8a8 skipped: int8 tensor cores need sm_75+ (this GPU is sm_{hw['cc'][0]}{hw['cc'][1]}).")
+            return None
+        try:  # the int8 kernel must actually run here (driver/cuBLAS support), else stay fp16
+            a = torch_mod.ones(32, 64, dtype=torch_mod.int8, device=dev)
+            torch_mod._int_mm(a, torch_mod.ones(64, 32, dtype=torch_mod.int8, device=dev))
+        except Exception as exc:
+            log(f"w8a8 skipped: int8 matmul unavailable on this GPU ({str(exc).splitlines()[0][:120]}).")
+            return None
+    W8A8Linear = _w8a8_linear_cls(torch_mod)
+    swapped = 0
+    for blk in blocks:
+        for name, mod in list(blk.named_modules()):
+            for child_name, child in list(mod.named_children()):
+                if type(child) is torch_mod.nn.Linear:
+                    setattr(mod, child_name, W8A8Linear(child))
+                    swapped += 1
+    log(f"w8a8: {swapped} linear layers in {len(blocks)} blocks now run int8 x int8 (weights {module_gb(denoiser):.2f} GB).")
+    return f"w8a8({swapped} layers)" if swapped else None
+
+
 def supports_sage_auto(hw) -> bool:
     """SageAttention INT8 Triton kernels require Ampere+ (sm_80+); T4 (sm_75) hits MLIR lowering bugs."""
     cc = hw.get("cc")
@@ -1546,6 +1613,201 @@ def _fbc_head_hooks(denoiser):
         if hook is not None and hasattr(hook, "threshold"):
             hooks.append(hook)
     return hooks
+
+
+class CalibratedStepCache:
+    """Step skipping with a per-model calibration (TeaCache/MagCache idea, measured by Ecto itself).
+
+    Every step runs block 0. Its residual change r (vs the previous step) is cheap to measure, but how
+    much the *output* changes for a given r depends on where we are in the schedule. A calibration run
+    (computes every step) records, per step position, ratio = output-residual change / r. At run time:
+        estimated output drift  = ratio(step) * r
+        accumulated drift      += estimated drift
+        skip blocks 1..N (reuse the cached residual) while accumulated drift < threshold.
+    Early steps (layout forms there), the last step, and runs of more than `max_skips` are never skipped.
+    State is per call within a step (call 0 = cond, call 1 = uncond), so each CFG branch keeps its own.
+    """
+
+    BINS = 20
+
+    def __init__(self, torch_mod, denoiser, model_key: str, threshold: float, total_steps: int, calibrate: bool,
+                 max_skips: int = 3):
+        self.torch = torch_mod
+        self.denoiser = denoiser
+        self.threshold = float(threshold)
+        self.total_steps = max(1, int(total_steps))
+        self.calibrate = calibrate
+        self.max_skips = max_skips
+        self.warmup = max(2, int(round(0.1 * self.total_steps)))
+        self.path = self.path_for(model_key)
+        self.model_key = model_key
+        self.curve = None if calibrate else self.load_curve(self.path)
+        self.states = {}
+        self.samples = []  # (step_frac, r, o) from calibration
+        self.skipped = 0
+        self.computed = 0
+        self._orig = []
+        self._step = None
+        self._base = None
+        self._call = 0
+        self.cur = None
+
+    @staticmethod
+    def path_for(model_key: str) -> Path:
+        return ecto_home() / "cache" / "step_calibration" / (hashlib.sha1(model_key.encode()).hexdigest()[:16] + ".json")
+
+    @staticmethod
+    def load_curve(path):
+        try:
+            data = json.loads(Path(path).read_text())
+            ratio = [float(x) for x in data["ratio"]]
+            return ratio if len(ratio) == CalibratedStepCache.BINS else None
+        except Exception:
+            return None
+
+    @property
+    def label(self) -> str:
+        if self.calibrate:
+            return "calibrating(step-skip, computes every step)"
+        return f"calibrated-skip(threshold={self.threshold})"
+
+    def _blocks(self):
+        blocks = getattr(self.denoiser, "blocks", None) or getattr(self.denoiser, "transformer_blocks", None)
+        return list(blocks) if blocks is not None and len(blocks) >= 3 else None
+
+    def install(self) -> bool:
+        blocks = self._blocks()
+        if blocks is None or (not self.calibrate and self.curve is None):
+            return False
+        ctrl = self
+        outer = self.denoiser.forward
+
+        def tracked_forward(*a, **kw):
+            # StepClock counts forever; make the step local to this generation. A new pipe call
+            # (e.g. the next --extend chunk) starts again from step 0 with fresh state.
+            if ctrl._base is None or StepClock.value - ctrl._base >= ctrl.total_steps:
+                ctrl._base, ctrl._step, ctrl.states = StepClock.value, None, {}
+            step = StepClock.value - ctrl._base
+            if step != ctrl._step:
+                ctrl._step, ctrl._call = step, 0
+            else:
+                ctrl._call += 1
+            ctrl.cur = ctrl.states.setdefault(ctrl._call, {"acc": 0.0, "run": 0, "prev_r0": None, "R": None, "prevR": None, "r": None})
+            ctrl.cur["step"] = step
+            ctrl.cur.pop("h0", None)
+            try:
+                return outer(*a, **kw)
+            finally:
+                ctrl.cur = None
+
+        def head(inner):
+            def fwd(hidden_states, *a, **kw):
+                st = ctrl.cur
+                out = inner(hidden_states, *a, **kw)
+                if st is None:  # blocks called outside the tracked forward: just compute
+                    return out
+                res0 = out - hidden_states  # kept in model dtype (half the memory); measured in fp32
+                r = None
+                if st["prev_r0"] is not None:
+                    prev = st["prev_r0"].float()
+                    r = float((res0.float() - prev).abs().mean() / (prev.abs().mean() + 1e-8))
+                st["prev_r0"], st["h0"], st["r"] = res0, out, r
+                st["skip"] = (not ctrl.calibrate) and ctrl._should_skip(st, r)
+                return out
+            return fwd
+
+        def middle(inner):
+            def fwd(hidden_states, *a, **kw):
+                st = ctrl.cur
+                return hidden_states if (st is not None and st.get("skip")) else inner(hidden_states, *a, **kw)
+            return fwd
+
+        def tail(inner):
+            def fwd(hidden_states, *a, **kw):
+                st = ctrl.cur
+                if st is None or "h0" not in st:
+                    return inner(hidden_states, *a, **kw)
+                if st["skip"]:
+                    ctrl.skipped += 1
+                    # From block 0's output, not `hidden_states`: models like VACE add control hints
+                    # between blocks, and those are already inside the cached residual R.
+                    return st["h0"] + st["R"]
+                out = inner(hidden_states, *a, **kw)
+                R = out - st["h0"]
+                if ctrl.calibrate and st["R"] is not None and st["r"]:
+                    prev = st["R"].float()
+                    o = float((R.float() - prev).abs().mean() / (prev.abs().mean() + 1e-8))
+                    ctrl.samples.append((ctrl._frac(st["step"]), st["r"], o))
+                st["R"] = R
+                st["acc"], st["run"] = 0.0, 0
+                ctrl.computed += 1
+                return out
+            return fwd
+
+        wrapped = [(self.denoiser, outer, tracked_forward), (blocks[0], blocks[0].forward, head(blocks[0].forward))]
+        wrapped += [(b, b.forward, middle(b.forward)) for b in blocks[1:-1]]
+        wrapped.append((blocks[-1], blocks[-1].forward, tail(blocks[-1].forward)))
+        for mod, _orig, new in wrapped:
+            mod.forward = new
+        self._orig = wrapped
+        return True
+
+    def _frac(self, step) -> float:
+        return min(1.0, max(0.0, step / max(1, self.total_steps - 1)))
+
+    def _ratio(self, frac: float) -> float:
+        i = min(self.BINS - 1, int(frac * self.BINS))
+        return self.curve[i]
+
+    def _should_skip(self, st, r) -> bool:
+        step = st["step"]
+        if r is None or st["R"] is None or step < self.warmup or step >= self.total_steps - 1 or st["run"] >= self.max_skips:
+            return False
+        est = self._ratio(self._frac(step)) * r
+        if st["acc"] + est < self.threshold:
+            st["acc"] += est
+            st["run"] += 1
+            return True
+        return False
+
+    def finish(self):
+        """Restore the original forwards; after a calibration run, save (merge) the curve."""
+        for mod, orig, ours in reversed(self._orig):
+            if mod.forward is ours:  # something wrapped on top of us later: leave that chain intact
+                mod.forward = orig
+        self._orig = []
+        self.states = {}  # free cached residuals
+        if not self.calibrate or not self.samples or getattr(self, "samples_disabled", False):
+            return
+        sums, counts = [0.0] * self.BINS, [0] * self.BINS
+        for frac, r, o in self.samples:
+            if r > 1e-6:
+                i = min(self.BINS - 1, int(frac * self.BINS))
+                sums[i] += o / r
+                counts[i] += 1
+        old = {}
+        try:
+            old = json.loads(self.path.read_text())
+        except Exception:
+            pass
+        o_sums = old.get("sums", [0.0] * self.BINS)
+        o_counts = old.get("counts", [0] * self.BINS)
+        sums = [a + b for a, b in zip(sums, o_sums)]
+        counts = [a + b for a, b in zip(counts, o_counts)]
+        # Empty bins (e.g. warm-up steps) take the nearest filled neighbour.
+        ratio = [s / c if c else None for s, c in zip(sums, counts)]
+        filled = [i for i, v in enumerate(ratio) if v is not None]
+        if not filled:
+            return
+        ratio = [ratio[i] if ratio[i] is not None else ratio[min(filled, key=lambda j: abs(j - i))] for i in range(self.BINS)]
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({"model": self.model_key, "bins": self.BINS, "ratio": [round(x, 5) for x in ratio],
+                                         "sums": sums, "counts": counts, "runs": int(old.get("runs", 0)) + 1}))
+        log(f"Step-skip calibration saved ({len(self.samples)} samples, {int(old.get('runs', 0)) + 1} run(s)): {self.path}")
+
+    def stats(self):
+        return {"skipped_block_passes": self.skipped, "computed_block_passes": self.computed,
+                "calibrating": self.calibrate, "threshold": None if self.calibrate else self.threshold}
 
 
 class ExtrapolatedFBC:
@@ -3906,6 +4168,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                     if q_res:
                         te_labels.append(f"{te_attr}:int8")
             quant_label = ",".join(te_labels) if te_labels else None
+        elif args.quantize == "w8a8":
+            quant_label = quantize_denoiser_w8a8(denoiser, torch_mod, hw)
         else:
             quant_label = maybe_quantize_module(denoiser, args.quantize, "denoiser")
 
@@ -3991,6 +4255,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                         break
 
     cache_label = None
+    step_cal_ctrls = []
     sched_cache_ctrl = None
     cfg_wrapper = None
     asym_wrapper = None
@@ -4094,16 +4359,31 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             regional_compiled = compile_blocks_regional(torch_mod, denoiser, regional_mode)
 
         schedule_aware_enabled = getattr(args, "schedule_cache", "auto") != "off"
-        cache_label, sched_cache_ctrl = enable_step_cache(
-            pipe,
-            tr_denoiser,
-            args.cache,
-            args.cache_threshold,
-            diffusers_mod,
-            torch_mod,
-            schedule_aware=schedule_aware_enabled,
-            total_steps=run_steps,
-        )
+        if args.cache in ("calibrated", "calibrate"):
+            cal_key = f"{args.model}|{type(tr_denoiser).__name__}"
+            want_cal = args.cache == "calibrate" or CalibratedStepCache.load_curve(CalibratedStepCache.path_for(cal_key)) is None
+            if want_cal and args.cache == "calibrated":
+                log("No step-skip calibration for this model yet: this run computes every step and records one "
+                    "(slower once; later runs use it). Re-run with --cache calibrate on more prompts to refine it.")
+            cal = CalibratedStepCache(torch_mod, tr_denoiser, cal_key, args.cache_threshold, run_steps, want_cal)
+            # Needs a step counter (scheduler.step); without one every call would look like a new branch.
+            ok = StepClock.install(pipe) and tr_denoiser is not None and cal.install()
+            cache_label, sched_cache_ctrl = (cal.label, None) if ok else (None, None)
+            if not ok:
+                log("Calibrated step skipping unavailable for this model; running without step skipping.")
+            if cache_label:
+                step_cal_ctrls.append(cal)
+        else:
+            cache_label, sched_cache_ctrl = enable_step_cache(
+                pipe,
+                tr_denoiser,
+                args.cache,
+                args.cache_threshold,
+                diffusers_mod,
+                torch_mod,
+                schedule_aware=schedule_aware_enabled,
+                total_steps=run_steps,
+            )
         if args.cache == "fbc" and getattr(args, "cache_extrapolate", 0.0) > 0 and tr_denoiser is not None:
             xc = ExtrapolatedFBC(torch_mod, tr_denoiser, args.cache_extrapolate)
             if xc.install():
@@ -4143,7 +4423,13 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 StaticCrossAttnKVCache(dual.replica).install()
             if getattr(args, "rope_cache", "auto") != "off":
                 StaticRoPECache(dual.replica).install()
-            if cache_label:
+            if cache_label and step_cal_ctrls:
+                cal_r = CalibratedStepCache(torch_mod, dual.replica, step_cal_ctrls[0].model_key, args.cache_threshold,
+                                            run_steps, step_cal_ctrls[0].calibrate)
+                if cal_r.install():
+                    cal_r.samples_disabled = True
+                    step_cal_ctrls.append(cal_r)
+            elif cache_label:
                 enable_step_cache(
                     pipe,
                     dual.replica,
@@ -4338,6 +4624,12 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     timer.sync()
     gen_s = time.perf_counter() - t_gen0
     log(f"Stage 3/3 complete in {gen_s:.1f}s ({_mem_debug_str(torch_mod)})")
+    for cal in step_cal_ctrls:
+        cal.finish()
+    if step_cal_ctrls and not step_cal_ctrls[0].calibrate:
+        st0 = step_cal_ctrls[0].stats()
+        log(f"Calibrated skip: reused {st0['skipped_block_passes']} of "
+            f"{st0['skipped_block_passes'] + st0['computed_block_passes']} model passes.")
 
     if "non_finite_step" in state:
         raise SystemExit(
@@ -4444,6 +4736,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "scheduler": sched_label,
         "attn": active_attn,
         "cache": cache_label,
+        "step_skip": step_cal_ctrls[0].stats() if step_cal_ctrls else None,
         "cfg_cache": args.cfg_cache if cfg_wrapper else "off",
         "cfg_skipped": cfg_skipped,
         "cfg_steps": state.get("cfg_cut_at"),
@@ -4512,7 +4805,9 @@ def build_parser():
     p.add_argument("--reserve-gb", type=float, default=3.0, help="VRAM kept free for activations and decode")
     p.add_argument("--attn", choices=["auto", "sdpa", "sage", "radial"], default="auto",
                    help="Attention backend (auto tries SageAttention INT8 on CUDA then PyTorch SDPA)")
-    p.add_argument("--cache", choices=["fbc", "taylorseer", "pab", "off"], default="fbc")
+    p.add_argument("--cache", choices=["fbc", "calibrated", "calibrate", "taylorseer", "pab", "off"], default="fbc",
+                   help="Step skipping: fbc (default); calibrated = per-model calibrated skip rule (first run "
+                        "calibrates); calibrate = force a calibration run (computes every step)")
     p.add_argument("--cache-threshold", type=float, default=0.15,
                    help="FBC skip threshold; 0.15 measured 99.2%% SSIM at 2.27x on T4 (0.20: 97.7%%, 2.76x)")
     p.add_argument("--text-encoder", choices=["auto", "fp16", "int8"], default="auto",
@@ -4586,8 +4881,9 @@ def build_parser():
     p.add_argument("--lora-scale", default="1.0", help="LoRA strength; comma-separated for several LoRAs (one value = all)")
     p.add_argument("--scheduler", choices=["auto", "unipc", "euler", "lcm", "dpm"], default="auto",
                    help="Optional fast scheduler override")
-    p.add_argument("--quantize", choices=["off", "int8", "fp8", "int8-te"], default="off",
-                   help="Opt-in weight-only quantization via torchao (int8/fp8 denoiser, or int8-te text encoder)")
+    p.add_argument("--quantize", choices=["off", "w8a8", "int8", "fp8", "int8-te"], default="off",
+                   help="w8a8 = int8 math on tensor cores for the video model (sm_75+, halves its VRAM); "
+                        "int8/fp8 = torchao weight-only; int8-te = text encoder")
     p.add_argument("--compile", choices=["off", "auto", "default", "reduce-overhead", "max-autotune"], default="auto",
                    help="torch.compile; auto = per-block compile on sm_70+ with Triton when step skipping is on")
     p.add_argument("--fast-steps", action="store_true")
