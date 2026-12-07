@@ -1078,6 +1078,43 @@ def fast_attention_context(torch_mod, hw, attn_mode: str):
             if attn_mode == "sage":
                 log("SageAttention not installed; falling back to PyTorch SDPA (pip install sageattention).")
 
+    if attn_mode == "fa-turing":
+        try:
+            try:
+                from flash_attention_interface import flash_attn_func as fa_turing
+            except ImportError:
+                # pip installs only the compiled kernel; its Python wrapper stays in the source folder.
+                sys.path.insert(0, str(Path(os.environ.get("ECTO_HOME", Path.home() / ".ecto")) / "tools" / "flash-attention-turing"))
+                from flash_attention_interface import flash_attn_func as fa_turing
+
+            fa_disabled = False
+            prev_sdpa = F.scaled_dot_product_attention
+
+            def ecto_fa_turing_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kwargs):
+                nonlocal fa_disabled
+                if (not fa_disabled and attn_mask is None and dropout_p == 0.0 and query.is_cuda and not kwargs
+                        and query.dtype == torch_mod.float16 and key.dtype == torch_mod.float16
+                        and query.dim() == 4 and query.shape[-1] in (64, 96, 128)
+                        and key.shape[1] == query.shape[1]):
+                    try:
+                        # SDPA layout is (B, H, L, D); this kernel takes (B, L, H, D).
+                        out = fa_turing(query.transpose(1, 2).contiguous(), key.transpose(1, 2).contiguous(),
+                                        value.transpose(1, 2).contiguous(), softmax_scale=scale, causal=is_causal)
+                        return out.transpose(1, 2)
+                    except BaseException as exc:
+                        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                            raise
+                        fa_disabled = True
+                        log(f"flash-attention-turing failed ({str(exc).splitlines()[0][:120]}); falling back to SDPA.")
+                return prev_sdpa(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
+                                 is_causal=is_causal, scale=scale, **kwargs)
+
+            F.scaled_dot_product_attention = ecto_fa_turing_sdpa
+            patched_sage = True  # restored on exit like the Sage patch
+            active_label = "fa-turing"
+        except Exception:
+            log("flash-attention-turing not installed (bash bench/install_fa_turing.sh); using PyTorch SDPA.")
+
     if attn_mode == "radial":
         active_label = "radial-sdpa"
 
@@ -5986,7 +6023,7 @@ def build_parser():
     p.add_argument("--baseline-precision", choices=["same", "fp32", "fp16", "bf16"], default="same")
     p.add_argument("--offload", choices=["auto", "none", "resident", "prefetch", "model", "group", "sequential"], default="auto")
     p.add_argument("--reserve-gb", type=float, default=3.0, help="VRAM kept free for activations and decode")
-    p.add_argument("--attn", choices=["auto", "sdpa", "sage", "radial"], default="auto",
+    p.add_argument("--attn", choices=["auto", "sdpa", "sage", "fa-turing", "radial"], default="auto",
                    help="Attention backend (auto tries SageAttention INT8 on CUDA then PyTorch SDPA)")
     p.add_argument("--cache", choices=["fbc", "calibrated", "calibrate", "taylorseer", "pab", "off"], default="fbc",
                    help="Step skipping: fbc (default); calibrated = per-model calibrated skip rule (first run "
