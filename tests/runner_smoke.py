@@ -152,6 +152,29 @@ def main():
         checks["prefetch streaming + compile: blocks compiled, still streamed"] = (
             (sp["ecto"].get("compile") or "").startswith("default/per-block") and sp["ecto"]["prefetch"]["streamed_blocks"] > 0)
         pr = run(wan, tmp / "wan_prof.mp4", "--frames", "9", "--steps", "8", "--profile")
+        import torch as _torch
+        import imageio.v3 as _iio
+        from safetensors.torch import save_file as _save
+        from diffusers import WanTransformer3DModel as _WT0
+        _tr = _WT0.from_pretrained(wan, subfolder="transformer")
+        _save({k: v.contiguous() for k, v in _tr.state_dict().items()}, str(tmp / "full_tr.safetensors"))
+        _l = {}
+        for _i, _b in enumerate(_tr.blocks):
+            _w = _b.attn1.to_q.weight
+            _l[f"blocks.{_i}.attn1.to_q.lora_A.weight"] = _torch.randn(4, _w.shape[1]) * 0.5
+            _l[f"blocks.{_i}.attn1.to_q.lora_B.weight"] = _torch.randn(_w.shape[0], 4) * 0.5
+        (tmp / "plain_lora").mkdir(exist_ok=True)
+        _save(_l, str(tmp / "plain_lora" / "weights.safetensors"))
+        (tmp / "plain_lora" / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 4.0}))
+        few = ["--frames", "9", "--steps", "2", "--guidance-scale", "1", "--cache", "off", "--seed", "1", "--scheduler", "flow-euler"]
+        fa = run(wan, tmp / "few_a.mp4", *few)
+        run(wan, tmp / "few_b.mp4", *few, "--transformer-weights", str(tmp / "full_tr.safetensors"), "--timestep-embedding", "wan")
+        fc = run(wan, tmp / "few_c.mp4", *few, "--lora", str(tmp / "plain_lora" / "weights.safetensors"))
+        checks["flow-euler few-step scheduler active"] = (fa["ecto"].get("scheduler") or "").startswith("flow-euler")
+        checks["--transformer-weights (same weights) + wan embedding: same video"] = bool(
+            (_iio.imread(tmp / "few_a.mp4") == _iio.imread(tmp / "few_b.mp4")).all())
+        checks["plain A/B LoRA fused directly and changes the video"] = bool(fc["ecto"].get("lora")) and not bool(
+            (_iio.imread(tmp / "few_a.mp4") == _iio.imread(tmp / "few_c.mp4")).all())
         checks["--profile: time split adds up to ~100%"] = abs(sum(pr["ecto"]["profile"][k] for k in ("attention_pct", "matmul_pct", "other_pct", "copy_pct")) - 100) < 1
         taew = os.environ.get("ECTO_TAEW21", "")
         if taew and Path(taew).is_file():

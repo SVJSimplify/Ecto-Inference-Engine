@@ -40,6 +40,9 @@ With the light VAE (`--vae tiny`, ~0.8 s decode instead of ~11 s, softer fine de
 | Setting | GPUs | Time |
 |---|---|---|
 | `--preset fast` (CausVid + light VAE) | 1 | 78 s |
+| `--transformer-weights` | Replace the denoiser with a distilled checkpoint (file or `owner/repo::path.safetensors`); refuses partial matches |
+| `--scheduler flow-euler` + `--flow-shift` | Euler on the few-step distilled sigma grid (knots 1→0, shift-warped, first capped at 0.999) |
+| `--timestep-embedding wan` | Original-Wan float64 timestep embedding, for checkpoints distilled in the Wan code base |
 | `--preset balanced` | 1 | ~70 s + text |
 | Step skip 0.10 + light VAE, two-GPU guidance | 2 | 139 s |
 
@@ -96,6 +99,8 @@ python ~/.ecto/repo/crates/ecto/src/engine/video_runner.py \
 
 | Preset | What it sets | Look |
 |---|---|---|
+| `lightning` | **Experimental, not yet measured on a T4. Non-commercial weights.** 2 model passes in total (2 steps, no CFG) with the StepBridge SMD two-step student LoRA on the base model, Euler on the distilled sigma grid, light VAE | fastest drafts; quality to be blind-tested |
+| `lightning4` | **Experimental, not yet measured on a T4. Non-commercial weights.** 4 passes with the StepBridge DMD2 four-step distilled weights (original-Wan timestep embedding) | fast drafts, likely better than `lightning` |
 | `turbo` | `fast` at half width/height, then Real-ESRGAN x2 upscale. T4: 39 s on a new prompt with the full text encoder; ~14 s with a cached prompt | previews/drafts; softer, upscaler look |
 | `fast` | CausVid LoRA 0.95, 8 steps, no CFG, light VAE | sharpest, glossy/CG on natural scenes |
 | `balanced` | CausVid LoRA 0.6, 8 steps, CFG 1.5 on the first 3 steps only, light VAE | natural, recommended |
@@ -231,3 +236,7 @@ part of the video speed path.
 backends, FlexAttention, SageAttention / xformers if installed) on Wan2.1-1.3B shapes (33 and 81 frames at
 832x480) and reports speed and error vs the memory-efficient kernel Ecto uses on a T4. It also times a
 local-window *sparse* FlexAttention as a preview of what sparse attention could save.
+
+> **Licensing note:** the `lightning` / `lightning4` weights come from StepBridge. Their Hugging Face card says
+> Apache-2.0 but the project repository says CC BY-NC-SA 4.0, so Ecto treats them as non-commercial and logs a
+> notice when they are used. Ecto does not include StepBridge code; it only downloads the weights on request.

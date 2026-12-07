@@ -3644,18 +3644,159 @@ def resolve_lora_ref(ref: str):
     return (repo, weight) if weight else (ref, None)
 
 
+def _torch_of(_pipe):
+    import torch
+
+    return torch
+
+
+def fetch_weight_file(ref: str, local_only: bool = False) -> Path:
+    """A local file, or 'owner/repo::path/in/repo.safetensors' from the Hugging Face Hub (cached)."""
+    if Path(ref).expanduser().is_file():
+        return Path(ref).expanduser()
+    repo, _, fname = ref.partition("::")
+    if not fname:
+        raise ValueError(f"'{ref}' is neither a file nor 'owner/repo::file'")
+    from huggingface_hub import hf_hub_download
+    try:
+        return Path(hf_hub_download(repo, fname, local_files_only=local_only))
+    except Exception:
+        if not local_only:
+            raise
+        log(f"'{ref}' is not cached locally; downloading it once.")
+        return Path(hf_hub_download(repo, fname))
+
+
+def _sibling_json(ref: str, weight_path: Path, name: str, local_only: bool):
+    """Read e.g. adapter_config.json that sits next to a weight file (locally or in the same repo folder)."""
+    cand = weight_path.parent / name
+    if not cand.is_file() and "::" in ref:
+        repo, _, fname = ref.partition("::")
+        folder = fname.rsplit("/", 1)[0] + "/" if "/" in fname else ""
+        try:
+            cand = fetch_weight_file(f"{repo}::{folder}{name}", local_only)
+        except Exception:
+            return None
+    try:
+        return json.loads(Path(cand).read_text())
+    except Exception:
+        return None
+
+
+def fuse_lora_direct(transformer, ref: str, scale: float, torch_mod, local_only: bool = False) -> int:
+    """Fuse a plain LoRA file ('<module>.lora_A.weight' / '<module>.lora_B.weight' pairs) straight into the
+    weights: W += scale * (alpha / rank) * B @ A, in fp32. For adapters diffusers' loader doesn't recognise.
+    rank/alpha come from an adapter_config.json next to the file (r, lora_alpha); default alpha = rank."""
+    from safetensors.torch import load_file
+
+    path = fetch_weight_file(ref, local_only)
+    sd = load_file(str(path))
+    cfg = _sibling_json(ref, path, "adapter_config.json", local_only) or {}
+    prefixes = ("transformer.", "diffusion_model.", "model.", "base_model.model.")
+    fused = 0
+    for key, a in sd.items():
+        if ".lora_A." not in key:
+            continue
+        b = sd.get(key.replace(".lora_A.", ".lora_B."))
+        if b is None:
+            continue
+        mod_name = key.split(".lora_A.", 1)[0]
+        for pre in prefixes:
+            if mod_name.startswith(pre):
+                mod_name = mod_name[len(pre):]
+        try:
+            mod = transformer.get_submodule(mod_name)
+        except AttributeError:
+            continue
+        w = getattr(mod, "weight", None)
+        if w is None or w.shape != (b.shape[0], a.shape[1]):
+            continue
+        rank = int(cfg.get("r", a.shape[0]))
+        alpha = float(cfg.get("lora_alpha", rank))
+        delta = (b.float() @ a.float()) * (scale * alpha / rank)
+        w.data = (w.data.float() + delta.to(w.device)).to(w.dtype)
+        fused += 1
+    return fused
+
+
+def load_transformer_weights(transformer, ref: str, torch_mod, local_only: bool = False) -> int:
+    """--transformer-weights: replace every weight of the denoiser with a distilled checkpoint (same
+    architecture, diffusers key names). Refuses partial matches: a half-replaced model is silently broken."""
+    from safetensors.torch import load_file
+
+    path = fetch_weight_file(ref, local_only)
+    log(f"Loading transformer weights from {path.name} ...")
+    sd = load_file(str(path))
+    for pre in ("transformer.", "model."):
+        if sd and all(k.startswith(pre) for k in sd):
+            sd = {k[len(pre):]: v for k, v in sd.items()}
+    own = transformer.state_dict()
+    missing = [k for k in own if k not in sd]
+    unexpected = [k for k in sd if k not in own]
+    bad_shape = [k for k in sd if k in own and tuple(sd[k].shape) != tuple(own[k].shape)]
+    if missing or unexpected or bad_shape:
+        raise RuntimeError(
+            f"--transformer-weights {ref} doesn't fit {type(transformer).__name__}: {len(missing)} missing, "
+            f"{len(unexpected)} unexpected, {len(bad_shape)} wrong-shape keys (e.g. {(missing + unexpected + bad_shape)[:3]})")
+    with torch_mod.no_grad():
+        for k, v in sd.items():
+            own[k].copy_(v.to(own[k].dtype))
+    return len(sd)
+
+
+def use_wan_timestep_embedding(transformer, torch_mod) -> bool:
+    """Original-Wan sinusoidal timestep embedding (computed in float64, [cos, sin]). Checkpoints distilled in
+    the original Wan code base expect it; diffusers' Timesteps differs by float32 rounding (~3e-5)."""
+    proj = getattr(getattr(transformer, "condition_embedder", None), "timesteps_proj", None)
+    if proj is None:
+        return False
+    dim = int(getattr(proj, "num_channels", 256))
+    half = dim // 2
+
+    def wan_sinusoidal(timesteps):
+        pos = timesteps.to(torch_mod.float64).reshape(-1)
+        freqs = torch_mod.pow(torch_mod.tensor(10000.0, dtype=torch_mod.float64, device=pos.device),
+                              -torch_mod.arange(half, dtype=torch_mod.float64, device=pos.device) / half)
+        ang = pos[:, None] * freqs[None, :]
+        return torch_mod.cat([ang.cos(), ang.sin()], dim=1).float()
+
+    proj.forward = wan_sinusoidal
+    return True
+
+
+def flow_euler_raw_sigmas(num_steps: int, shift: float, max_sigma: float = 0.999) -> list:
+    """Sigma grid for few-step distilled Wan students: knots spaced evenly from 1 to 0, warped by
+    shift * t / (1 + (shift - 1) * t), first knot capped at max_sigma. Returned *before* the shift
+    (diffusers' FlowMatchEulerDiscreteScheduler applies the shift itself and appends the final 0)."""
+    raw = [1.0 - i / num_steps for i in range(num_steps)]
+    out = []
+    for t in raw:
+        sigma = min(shift * t / (1.0 + (shift - 1.0) * t), max_sigma)
+        out.append(sigma / (shift - (shift - 1.0) * sigma))  # inverse of the shift warp
+    return out
+
+
 def apply_lora_and_scheduler(pipe, diffusers_mod, args):
     """Wave 3: Optional few-step distilled LoRA fusing + fast scheduler override."""
     lora_label = None
     sched_label = None
+    local_only = getattr(args, "local_files_only", False)
+    tw = getattr(args, "transformer_weights", "") or ""
+    if tw:
+        n = load_transformer_weights(pipe.transformer, tw, _torch_of(pipe), local_only)
+        log(f"Transformer weights replaced from {tw} ({n} tensors).")
+    if getattr(args, "timestep_embedding", "diffusers") == "wan":
+        if use_wan_timestep_embedding(pipe.transformer, _torch_of(pipe)):
+            log("Timestep embedding: original Wan (float64) formulation.")
     specs = lora_specs(args)
+    direct = []
     if specs:
         _bypass_incompatible_torchao()
         names = []
         for i, (ref, scale) in enumerate(specs):
             name = f"ecto{i}"
+            src, weight = resolve_lora_ref(ref)
             try:
-                src, weight = resolve_lora_ref(ref)
                 kw = {"adapter_name": name}
                 if weight:  # "owner/repo::file.safetensors" picks one file from a multi-LoRA repo
                     kw.update(weight_name=weight, local_files_only=getattr(args, "local_files_only", False))
@@ -3669,25 +3810,53 @@ def apply_lora_and_scheduler(pipe, diffusers_mod, args):
                     log(f"LoRA '{ref}' is not cached locally; downloading it once.")
                     kw["local_files_only"] = False
                     pipe.load_lora_weights(src, **kw)
+                hits = sum(1 for m in pipe.transformer.modules() if name in (getattr(m, "lora_A", None) or {}))
+                load_err = None
             except Exception as exc:
-                # A requested LoRA that silently fails turns an 8-step distilled run into a broken video
-                # that still looks "fast"; fail loudly instead.
-                raise RuntimeError(f"LoRA '{ref}' failed to load ({exc}); ensure peft is installed and compatible.") from exc
-            hits = sum(1 for m in pipe.transformer.modules() if name in (getattr(m, "lora_A", None) or {}))
+                hits, load_err = 0, exc
             if hits == 0:
-                raise RuntimeError(
-                    f"LoRA '{ref}' matched no layers of {type(pipe.transformer).__name__}: it was made for a different model."
-                )
+                # Not a format diffusers knows (e.g. plain '<module>.lora_A.weight' pairs): fuse it directly.
+                try:
+                    if load_err is None:
+                        pipe.delete_adapters(name)
+                except Exception:
+                    pass
+                try:
+                    file_ref = f"{src}::{weight}" if weight else src
+                    n_direct = fuse_lora_direct(pipe.transformer, file_ref, float(scale), _torch_of(pipe), local_only)
+                except Exception as exc2:
+                    n_direct, load_err = 0, load_err or exc2
+                if n_direct == 0:
+                    # A requested LoRA that silently fails turns a few-step distilled run into a broken video
+                    # that still looks "fast"; fail loudly instead.
+                    why = f" ({load_err})" if load_err else ""
+                    raise RuntimeError(f"LoRA '{ref}' matched no layers of {type(pipe.transformer).__name__}{why}: "
+                                       f"it was made for a different model, or peft is missing.")
+                direct.append((ref, scale))
+                log(f"LoRA '{ref}' @ {scale}: fused directly into {n_direct} layers.")
+                continue
             names.append(name)
             log(f"LoRA '{ref}' @ {scale}: {hits} layers.")
+        dspecs = [(r, sc) for r, sc in specs if (r, sc) not in direct]
         if len(names) == 1:
-            pipe.fuse_lora(lora_scale=float(specs[0][1]))
-        else:
-            pipe.set_adapters(names, adapter_weights=[float(sc) for _, sc in specs])
+            pipe.fuse_lora(lora_scale=float(dspecs[0][1]))
+        elif names:
+            pipe.set_adapters(names, adapter_weights=[float(sc) for _, sc in dspecs])
             pipe.fuse_lora(adapter_names=names, lora_scale=1.0)
         lora_label = " + ".join(f"{ref}@{scale}" for ref, scale in specs)
 
     req_sched = getattr(args, "scheduler", "auto")
+    if req_sched == "flow-euler" and getattr(pipe, "scheduler", None) is not None:
+        shift = float(getattr(args, "flow_shift", 5.0))
+        sched = diffusers_mod.FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=shift)
+        base_set = sched.set_timesteps
+
+        def set_timesteps(num_inference_steps=None, device=None, **_kw):
+            return base_set(sigmas=flow_euler_raw_sigmas(int(num_inference_steps), shift), device=device)
+
+        sched.set_timesteps = set_timesteps
+        pipe.scheduler = sched
+        return lora_label, f"flow-euler(shift={shift})"
     if req_sched != "auto" and getattr(pipe, "scheduler", None) is not None:
         sched_map = {
             "unipc": "UniPCMultistepScheduler",
@@ -4965,7 +5134,7 @@ def build_parser():
                    help="Dynamically adjust token/CFG skipping from live latent velocity")
     p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
-    p.add_argument("--preset", choices=["off", "turbo", "fast", "balanced", "quality"], default="off",
+    p.add_argument("--preset", choices=["off", "lightning", "lightning4", "turbo", "fast", "balanced", "quality"], default="off",
                    help="fast = CausVid 8 steps; balanced = CausVid 0.6 + CFG on 3 steps; quality = step skip 0.15 + full VAE (the defaults); fast/balanced use the light VAE")
     p.add_argument("--cfg-steps", type=int, default=0,
                    help="Use CFG only for the first N steps, then one pass per step (0 = every step)")
@@ -5001,8 +5170,13 @@ def build_parser():
     p.add_argument("--lora", default="",
                    help="LoRA(s), comma-separated: library name (~/.ecto/loras), URL, .safetensors path, repo or repo::file")
     p.add_argument("--lora-scale", default="1.0", help="LoRA strength; comma-separated for several LoRAs (one value = all)")
-    p.add_argument("--scheduler", choices=["auto", "unipc", "euler", "lcm", "dpm"], default="auto",
-                   help="Optional fast scheduler override")
+    p.add_argument("--scheduler", choices=["auto", "unipc", "euler", "lcm", "dpm", "flow-euler"], default="auto",
+                   help="Scheduler override; flow-euler = Euler on the few-step distilled sigma grid (see --flow-shift)")
+    p.add_argument("--flow-shift", type=float, default=5.0, help="Sigma shift for --scheduler flow-euler")
+    p.add_argument("--transformer-weights", default="",
+                   help="Replace the denoiser's weights with a distilled checkpoint: file or owner/repo::path.safetensors")
+    p.add_argument("--timestep-embedding", choices=["diffusers", "wan"], default="diffusers",
+                   help="wan = original-Wan float64 timestep embedding (needed by checkpoints distilled in the Wan code base)")
     p.add_argument("--quantize", choices=["off", "w8a8", "int8", "fp8", "int8-te"], default="off",
                    help="w8a8 = int8 math on tensor cores for the video model (sm_75+, halves its VRAM); "
                         "int8/fp8 = torchao weight-only; int8-te = text encoder")
@@ -5024,6 +5198,11 @@ def build_parser():
 
 CAUSVID_LORA = "Kijai/WanVideo_comfy::Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank32.safetensors"
 # Measured on a Kaggle T4 (Wan2.1 1.3B, 832x480x33). Times are denoise-only for 1 GPU.
+STEPBRIDGE_2STEP_LORA = "VisualGenMi/StepBridge-2step-LoRA::smd-wan2.1-1.3b-2step/weights.safetensors"
+STEPBRIDGE_4STEP_DMD2 = "VisualGenMi/StepBridge-4step-bridge::dmd2-wan2.1-1.3b-4step/model.safetensors"
+NONCOMMERCIAL_PRESETS = {"lightning": "StepBridge (CC BY-NC-SA 4.0 per its repository)",
+                         "lightning4": "StepBridge (CC BY-NC-SA 4.0 per its repository)"}
+
 PRESETS = {
     "fast": {  # ~53 s: sharpest and fastest, but a glossy CG look on natural scenes
         "lora": CAUSVID_LORA, "lora_scale": 0.95, "steps": 8, "guidance_scale": 1.0, "cache": "off", "vae": "tiny",
@@ -5037,6 +5216,16 @@ PRESETS = {
         "lora": CAUSVID_LORA, "lora_scale": 0.95, "steps": 8, "guidance_scale": 1.0, "cache": "off", "vae": "tiny",
         "upscale": 2, "upscaler": "esrgan", "text_encoder": "int8",
     },
+    # Few-step distilled students (StepBridge). Weights: the Hugging Face card says Apache-2.0 but the
+    # project's repository says CC BY-NC-SA 4.0, so Ecto treats them as NON-COMMERCIAL.
+    "lightning": {  # 2 model passes total (2 steps, no CFG): SMD student LoRA on the base model
+        "lora": STEPBRIDGE_2STEP_LORA, "lora_scale": 1.0, "steps": 2, "guidance_scale": 1.0,
+        "scheduler": "flow-euler", "flow_shift": 5.0, "cache": "off", "vae": "tiny", "text_encoder": "int8",
+    },
+    "lightning4": {  # 4 passes: DMD2 four-step distilled weights (original-Wan timestep embedding)
+        "transformer_weights": STEPBRIDGE_4STEP_DMD2, "timestep_embedding": "wan", "steps": 4, "guidance_scale": 1.0,
+        "scheduler": "flow-euler", "flow_shift": 5.0, "cache": "off", "vae": "tiny", "text_encoder": "int8",
+    },
     "quality": {  # T4, 1 GPU: FBC 0.15 + compile + full fp16 VAE = 169 s at 99.2% SSIM vs plain (= the defaults)
         "cache": "fbc", "cache_threshold": 0.15, "vae": "full", "compile": "auto",
     },
@@ -5049,7 +5238,10 @@ def apply_preset(args, argv):
     if preset == "off":
         return
     model = str(args.model).lower()
-    if "lora" in PRESETS[preset] and not ("wan" in model and "1.3b" in model and "t2v" in model):
+    if preset in NONCOMMERCIAL_PRESETS:
+        log(f"NOTE: --preset {preset} uses weights from {NONCOMMERCIAL_PRESETS[preset]}: non-commercial use only.")
+    needs_13b = "lora" in PRESETS[preset] or "transformer_weights" in PRESETS[preset]
+    if needs_13b and not ("wan" in model and "1.3b" in model and "t2v" in model):
         raise SystemExit(f"--preset {preset} uses a Wan2.1 T2V 1.3B LoRA; use --preset quality for {args.model}.")
     given = {a.split("=", 1)[0][2:].replace("-", "_") for a in argv if a.startswith("--")}
     applied = {k: v for k, v in PRESETS[preset].items() if k not in given}

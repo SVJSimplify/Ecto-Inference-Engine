@@ -87,6 +87,15 @@ STAGES = {
         ("profile_plain", REF + ["--profile"], False),
         ("profile_defaults", ["--mode", "balanced", "--profile"], False),
         ("profile_w8a8", ["--mode", "balanced", "--quantize", "w8a8", "--profile"], False),
+        # Few-step distilled students (StepBridge, non-commercial weights): 2 and 4 model passes in total.
+        ("preset_lightning", ["--mode", "balanced", "--preset", "lightning"], True),
+        ("preset_lightning4", ["--mode", "balanced", "--preset", "lightning4"], True),
+        ("lightning_fullvae", ["--mode", "balanced", "--preset", "lightning", "--vae", "full"], True),
+        ("lightning4_fullvae", ["--mode", "balanced", "--preset", "lightning4", "--vae", "full"], True),
+        ("lightning_vram4", ["--mode", "balanced", "--preset", "lightning", "--vram-limit", "4"], True),
+        # CUDA graphs (record the model once, replay it): plain and few-step.
+        ("plain_cudagraphs", ["--mode", "balanced", "--cache", "off", "--compile", "reduce-overhead"], True),
+        ("lightning4_cudagraphs", ["--mode", "balanced", "--preset", "lightning4", "--compile", "reduce-overhead"], True),
         ("profile_81_frames", ["--mode", "balanced", "--frames", "81", "--cache", "off", "--steps", "8", "--profile"], False),
     ]),
     "B": (TI2V5, [
@@ -175,15 +184,40 @@ def round_env(stage_dir):
 
 
 def gpu_check(label):
-    """Warn if something else is holding GPU memory before a round (it skews the memory plan)."""
+    """Before a round, the GPUs must be (nearly) empty: memory held by another process silently pushes Ecto
+    onto slower memory plans and records wrong numbers. Wait a bit for it to clear, else stop the benchmark."""
+    for attempt in range(7):  # ~3 minutes
+        try:
+            q = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True, timeout=20).stdout
+        except Exception:
+            break
+        busy = [l.strip() for l in q.splitlines() if l.strip() and int(l.split(",")[1]) > 1500]
+        if not busy:
+            break
+        procs = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader"],
+                               capture_output=True, text=True, timeout=20).stdout.strip()
+        if attempt < 6:
+            log(f"{label}: GPU memory in use by another process (gpu,MiB: {busy}); waiting 30 s ... [{procs}]")
+            time.sleep(30)
+            continue
+        cmds = []
+        for line in procs.splitlines():
+            pid = line.split(",")[0].strip()
+            try:
+                cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(bytes([0]), b" ").decode()[:120]
+                cmds.append(f"{pid}: {cmdline}")
+            except Exception:
+                cmds.append(pid)
+        log(f"STOPPED: GPU memory is still held by another process, so results would be wrong.\n"
+            f"  Holders: {cmds}\n"
+            f"  If it is a leftover Ecto run (video_runner.py), free it with:  !pkill -9 -f video_runner.py\n"
+            f"  If it is this notebook itself, restart the session. Then run the benchmark again (it resumes).")
+        sys.exit(3)
     try:
-        q = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=20).stdout
-        busy = [l.strip() for l in q.splitlines() if l.strip() and int(l.split(",")[1]) > 600]
-        if busy:
-            procs = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader"],
-                                   capture_output=True, text=True, timeout=20).stdout.strip()
-            log(f"{label}: WARNING GPU memory already in use before start (gpu,MiB: {busy}); processes: {procs or 'none listed'}")
+        log_free = shutil.disk_usage("/tmp").free / 1024**3
+        if log_free < 5:
+            log(f"{label}: WARNING /tmp has only {log_free:.1f} GB free")
     except Exception:
         pass
     try:
@@ -192,6 +226,20 @@ def gpu_check(label):
             log(f"{label}: WARNING /tmp has only {log_free:.1f} GB free")
     except Exception:
         pass
+
+
+def _wait_round(proc, t0, timeout, log_path, label):
+    next_beat = t0 + 300
+    while proc.poll() is None:
+        time.sleep(5)
+        if time.time() - t0 > timeout:
+            kill_group(proc)
+            proc.wait()
+            return
+        if time.time() >= next_beat:  # heartbeat so long rounds don't look stuck
+            next_beat += 300
+            last = [l for l in log_path.read_text(errors="replace").splitlines() if l.strip()][-1:] or ["(no output yet)"]
+            log(f"{label}: still running, {(time.time() - t0) / 60:.0f} min — {last[0][-140:]}")
 
 
 def kill_group(proc):
@@ -212,16 +260,14 @@ def run_round(stage_dir, model, label, extra, timeout):
     log(f"{label}: started (live log: {log_path})")
     with open(log_path, "w") as lf:
         proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, text=True, env=round_env(stage_dir), start_new_session=True)
-        timed_out, next_beat = False, t0 + 300
-        while proc.poll() is None:
-            time.sleep(5)
-            if time.time() - t0 > timeout:
-                proc.kill(); proc.wait(); timed_out = True
-                break
-            if time.time() >= next_beat:  # heartbeat so long rounds don't look stuck
-                next_beat += 300
-                last = [l for l in log_path.read_text(errors="replace").splitlines() if l.strip()][-1:] or ["(no output yet)"]
-                log(f"{label}: still running, {(time.time() - t0) / 60:.0f} min — {last[0][-140:]}")
+        try:
+            _wait_round(proc, t0, timeout, log_path, label)
+        except BaseException:
+            # Stopped cell / Ctrl-C / error: the round is in its own process session, so the interrupt
+            # does not reach it -- kill it or it keeps the GPU busy after we are gone.
+            kill_group(proc)
+            raise
+        timed_out = proc.returncode is not None and proc.returncode < 0 and (time.time() - t0) > timeout
     kill_group(proc)
     tail = log_path.read_text(errors="replace")[-12000:]
     ok = not timed_out and proc.returncode == 0 and out_json.is_file()
