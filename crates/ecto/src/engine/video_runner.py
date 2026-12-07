@@ -1462,6 +1462,55 @@ def run_coarse_to_fine(call_pipe, pipe, kw, args, torch_mod, res_mult, gen_devic
         undo_start()
 
 
+def pick_best_draft(call_pipe, pipe, kw, args, torch_mod, gen_device, reset_caches, info):
+    """--drafts N: render N candidate latents (seeds seed..seed+N-1), preview 3 frames of each with the tiny
+    VAE, score them against the prompt with CLIP, and return the winning seed. The caller then renders that
+    seed normally, so the output equals a plain run with that seed. Worth it when the denoise is cheap
+    (few-step presets); costs N extra denoises."""
+    n = int(args.drafts)
+    t0 = time.perf_counter()
+    dec, decode_ntchw = build_taew21_decoder(torch_mod, _taew21_path(args, getattr(args, "local_files_only", False)))
+    from transformers import CLIPModel, CLIPProcessor
+
+    clip_id = getattr(args, "draft_judge", "") or "openai/clip-vit-base-patch32"
+    proc = CLIPProcessor.from_pretrained(clip_id)
+    dev = "cuda" if torch_mod.cuda.is_available() else "cpu"
+    dt = torch_mod.float16 if dev == "cuda" else torch_mod.float32
+    clip = CLIPModel.from_pretrained(clip_id, torch_dtype=dt).to(dev).eval()
+    with torch_mod.inference_mode():
+        txt = proc(text=[str(args.prompt)], return_tensors="pt", padding=True, truncation=True, max_length=77).to(dev)
+        tfeat = clip.get_text_features(**txt)
+        tfeat = tfeat / tfeat.norm(dim=-1, keepdim=True)
+    scores = []
+    for i in range(n):
+        seed = int(args.seed) + i
+        reset_caches()
+        out = call_pipe(dict(kw, output_type="latent", generator=torch_mod.Generator(device=gen_device).manual_seed(seed)))
+        lat = out.frames if hasattr(out, "frames") else out[0]
+        t = lat.shape[2]
+        pick = sorted({0, t // 2, t - 1})
+        with torch_mod.inference_mode():
+            dec.to(lat.device, torch_mod.float16 if lat.is_cuda else torch_mod.float32)
+            z = lat[:, :, pick].to(next(dec.parameters()).dtype).transpose(1, 2)  # NTCHW, normalized latents
+            rgb = decode_ntchw(z)  # [0,1]
+            frames = rgb.reshape(-1, *rgb.shape[2:]).float().clamp(0, 1)
+            imgs = [(f.permute(1, 2, 0).cpu().numpy() * 255).astype("uint8") for f in frames]
+            pix = proc(images=imgs, return_tensors="pt").to(dev)
+            ifeat = clip.get_image_features(pixel_values=pix["pixel_values"].to(dt))
+            ifeat = ifeat / ifeat.norm(dim=-1, keepdim=True)
+            score = float((ifeat @ tfeat.T).float().mean())
+        scores.append(round(score, 4))
+        log(f"Draft {i + 1}/{n}: seed {seed}, prompt match {score:.4f}")
+    del clip, dec
+    if torch_mod.cuda.is_available():
+        torch_mod.cuda.empty_cache()
+    best = int(args.seed) + max(range(n), key=lambda i: scores[i])
+    info["drafts"] = {"n": n, "scores": scores, "picked_seed": best, "s": round(time.perf_counter() - t0, 2)}
+    log(f"Best draft: seed {best} (scores {scores}); rendering it.")
+    reset_caches()
+    return best
+
+
 def run_draft_and_refine(call_pipe, pipe, kw, args, torch_mod, diffusers_mod, res_mult, gen_device, reset_caches,
                          base_weights, info):
     """#2 draft and refine: a few-step draft (optionally at reduced size), then the ORIGINAL model polishes
@@ -5599,7 +5648,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if phased and extend_chunks > 0:
             raise SystemExit("[ecto video] --coarse-steps / --refine-steps can't be combined with --extend yet.")
         with torch_mod.inference_mode(), attn_ctx as active_attn, ecto_attention_patch(torch_mod, sparse_ctrl, pruner):
-            if (extend_chunks > 0 or phased) and getattr(pipe, "encode_prompt", None) is not None:
+            multi_call = extend_chunks > 0 or phased or (mode == "ecto" and int(getattr(args, "drafts", 1) or 1) > 1)
+            if multi_call and getattr(pipe, "encode_prompt", None) is not None:
                 # Same prompt for every chunk: encode once. (Low-VRAM paths free the text encoder after
                 # the first encode, so a second encode would find it gone.)
                 _orig_encode, _memo = pipe.encode_prompt, {}
@@ -5633,6 +5683,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 for cal in step_cal_ctrls:
                     cal.states, cal._base, cal._step = {}, None, None
 
+            if mode == "ecto" and int(getattr(args, "drafts", 1) or 1) > 1 and extend_chunks == 0:
+                best_seed = pick_best_draft(call_pipe, pipe, call_kwargs, args, torch_mod, gen_device, reset_caches, phase_info)
+                call_kwargs["generator"] = torch_mod.Generator(device=gen_device).manual_seed(best_seed)
             if phased and int(getattr(args, "refine_steps", 0) or 0) > 0:
                 result = run_draft_and_refine(call_pipe, pipe, call_kwargs, args, torch_mod, diffusers_mod,
                                               spec["res_mult"] if spec else 16, gen_device, reset_caches, base_weights, phase_info)
@@ -5849,6 +5902,9 @@ def build_parser():
     p.add_argument("--model", required=True)
     p.add_argument("--prompt", required=True)
     p.add_argument("--negative-prompt", default="")
+    p.add_argument("--drafts", type=int, default=1,
+                   help="Best-of-N: render N seeds, score each against the prompt with CLIP, keep the best (N extra denoises)")
+    p.add_argument("--draft-judge", default="", help="CLIP model for --drafts (default openai/clip-vit-base-patch32)")
     p.add_argument("--nag", choices=["off", "on"], default="off",
                    help="Normalized Attention Guidance: negative prompts for few-step runs (guidance 1) at ~+12%%/step")
     p.add_argument("--nag-scale", type=float, default=5.0, help="NAG extrapolation (1 = off)")
