@@ -138,15 +138,52 @@ def ssim_pct(a_path, b_path):
         return None
 
 
+def round_env(stage_dir):
+    """Private temp dir on the big output disk (a full /tmp broke vace_i2v_vram6)."""
+    tmp = stage_dir.parent / "tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True, exist_ok=True)
+    return {**os.environ, "TMPDIR": str(tmp), "TEMP": str(tmp), "TMP": str(tmp)}
+
+
+def gpu_check(label):
+    """Warn if something else is holding GPU memory before a round (it skews the memory plan)."""
+    try:
+        q = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=20).stdout
+        busy = [l.strip() for l in q.splitlines() if l.strip() and int(l.split(",")[1]) > 600]
+        if busy:
+            procs = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader"],
+                                   capture_output=True, text=True, timeout=20).stdout.strip()
+            log(f"{label}: WARNING GPU memory already in use before start (gpu,MiB: {busy}); processes: {procs or 'none listed'}")
+    except Exception:
+        pass
+    try:
+        log_free = shutil.disk_usage("/tmp").free / 1024**3
+        if log_free < 5:
+            log(f"{label}: WARNING /tmp has only {log_free:.1f} GB free")
+    except Exception:
+        pass
+
+
+def kill_group(proc):
+    """Kill everything the round started (helpers can outlive a killed runner and keep GPU memory)."""
+    try:
+        os.killpg(proc.pid, 9)
+    except Exception:
+        pass
+
+
 def run_round(stage_dir, model, label, extra, timeout):
     out_mp4, out_json = stage_dir / f"{label}.mp4", stage_dir / f"{label}.json"
     cmd = [sys.executable, "-u", str(RUNNER), "--model", model, "--prompt", PROMPT, *base_for(extra), *extra,
            "--output", str(out_mp4), "--metrics-json", str(out_json)]
     t0 = time.time()
     log_path = stage_dir / f"{label}.log"
+    gpu_check(label)
     log(f"{label}: started (live log: {log_path})")
     with open(log_path, "w") as lf:
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, text=True)
+        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, text=True, env=round_env(stage_dir), start_new_session=True)
         timed_out, next_beat = False, t0 + 300
         while proc.poll() is None:
             time.sleep(5)
@@ -157,6 +194,7 @@ def run_round(stage_dir, model, label, extra, timeout):
                 next_beat += 300
                 last = [l for l in log_path.read_text(errors="replace").splitlines() if l.strip()][-1:] or ["(no output yet)"]
                 log(f"{label}: still running, {(time.time() - t0) / 60:.0f} min — {last[0][-140:]}")
+    kill_group(proc)
     tail = log_path.read_text(errors="replace")[-12000:]
     ok = not timed_out and proc.returncode == 0 and out_json.is_file()
     if timed_out:
@@ -185,7 +223,8 @@ def run_serve(stage_dir, model, label, extra, timeout):
            "--output", str(stage_dir / "_unused.mp4")]
     t0 = time.time()
     try:
-        r = subprocess.run(cmd, input=jobs + "quit\n", capture_output=True, text=True, timeout=timeout)
+        gpu_check(label)
+        r = subprocess.run(cmd, input=jobs + "quit\n", capture_output=True, text=True, timeout=timeout, env=round_env(stage_dir))
         out = r.stdout + r.stderr
     except subprocess.TimeoutExpired as e:
         out = str(e.stdout or "") + "\ntimeout"

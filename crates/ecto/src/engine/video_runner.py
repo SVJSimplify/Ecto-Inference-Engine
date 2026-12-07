@@ -613,6 +613,22 @@ def _available_system_ram_gb() -> float:
     return 0.0
 
 
+def _model_disk_gb(model_ref: str) -> float:
+    """On-disk size of the weights a run loads (0 if the model isn't downloaded yet)."""
+    try:
+        root, is_local = _resolve_local_model_dir(model_ref, local_only=True)
+    except Exception:
+        return 0.0
+    root = Path(root)
+    if not is_local or not root.is_dir():
+        return 0.0
+    total = 0
+    for sub in root.iterdir():
+        if sub.is_dir():
+            total += sum(f.stat().st_size for f in sub.iterdir() if f.is_file() and f.suffix.lower() in (".safetensors", ".bin"))
+    return total / GB
+
+
 def _analyze_and_prefetch_model_shards(model_dir: str, skip_attrs=None, fast_shards: bool = True):
     """Inspect component safetensors footprints and safely warm compact active shards into OS page cache."""
     root = Path(model_dir)
@@ -1211,19 +1227,23 @@ class AsyncPredictiveStreamer:
         self.block_params = {}
         self.loaded = {}
 
-        _install_resident_hooks(pipe, torch_mod, device)
         denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
         blocks = getattr(denoiser, "blocks", None) or getattr(denoiser, "transformer_blocks", None) if denoiser else None
         if denoiser is None or blocks is None or len(blocks) < 2:
+            _install_resident_hooks(pipe, torch_mod, device)
             return
 
         block_list = list(blocks)
         n_blocks = len(block_list)
         if self.is_cuda:
+            # Measured before anything is placed: the non-block parts (embeddings, head) and the VAE
+            # go on the GPU too, so they come out of the budget.
             free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
             vae_gb = module_gb(getattr(pipe, "vae", None))
-            avg_blk_gb = max(0.05, sum(module_gb(b) for b in block_list) / max(1, n_blocks))
-            budget_gb = max(0.0, free_gb - reserve_gb - vae_gb - 0.8)
+            blocks_gb = sum(module_gb(b) for b in block_list)
+            rest_gb = max(0.0, module_gb(denoiser) - blocks_gb)
+            avg_blk_gb = max(0.05, blocks_gb / max(1, n_blocks))
+            budget_gb = max(0.0, free_gb - reserve_gb - vae_gb - rest_gb - 0.8)
             pinned = min(n_blocks - 1, max(0, int(budget_gb / avg_blk_gb)))
         else:
             # On CPU/explicit prefetch validation, stream trailing blocks so hooks run end-to-end.
@@ -1232,10 +1252,12 @@ class AsyncPredictiveStreamer:
         self.pinned_blocks = pinned
         self.streamed_blocks = n_blocks - pinned
         streamed_set = set(range(pinned, n_blocks))
+        if streamed_set:
+            # Mark first: the resident placement below skips these, so the full model never lands on the GPU.
+            denoiser._ecto_streamed_blocks = {block_list[idx] for idx in streamed_set}
+        _install_resident_hooks(pipe, torch_mod, device)
         if not streamed_set:
             return
-
-        denoiser._ecto_streamed_blocks = {block_list[idx] for idx in streamed_set}
         for idx in range(pinned):
             block_list[idx].to(device)
 
@@ -3797,7 +3819,13 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     te_choice = getattr(args, "text_encoder", "auto") if mode == "ecto" else "fp16"
     if te_choice == "auto":
         # Low-VRAM / low-RAM tiers: int8 halves the 12.5 GB UMT5 so it fits beside the model (no swapping).
-        te_choice = "int8" if hw["device"] == "cuda" and (hw["total_vram_gb"] < 12.5 or 0 < _available_system_ram_gb() < 16) else "fp16"
+        ram = _available_system_ram_gb()
+        disk_gb = _model_disk_gb(args.model)
+        # RAM: big models (Wan2.2 5B: ~32 GB on disk) got the Kaggle VM killed while loading with the
+        # full text encoder; int8 saves ~4-6 GB of RAM.
+        ram_tight = 0 < ram < 16 or (disk_gb > 0 and 0 < ram < disk_gb + 4)
+        te_choice = "int8" if hw["device"] == "cuda" and (hw["total_vram_gb"] < 12.5 or ram_tight) else "fp16"
+        log(f"[debug] text encoder auto -> {te_choice} (vram {hw['total_vram_gb']} GB, ram_avail {ram:.1f} GB, model on disk {disk_gb:.1f} GB)")
     args._te_variant = "int8" if te_choice == "int8" else "fp"
     skip_te = _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype) if mode == "ecto" else None
     te_int8_label = None
@@ -4271,6 +4299,20 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     attn_ctx = fast_attention_context(torch_mod, hw, args.attn) if mode == "ecto" else nullcontext("baseline")
     try:
         with torch_mod.inference_mode(), attn_ctx as active_attn:
+            if extend_chunks > 0 and getattr(pipe, "encode_prompt", None) is not None:
+                # Same prompt for every chunk: encode once. (Low-VRAM paths free the text encoder after
+                # the first encode, so a second encode would find it gone.)
+                _orig_encode, _memo = pipe.encode_prompt, {}
+
+                def _encode_once(*a, **kw):
+                    if "out" not in _memo:
+                        _memo["out"] = _orig_encode(*a, **kw)
+                    return _memo["out"]
+
+                pipe.encode_prompt = _encode_once
+                restore_encode = _orig_encode
+            else:
+                restore_encode = None
             result = pipe(**call_kwargs)
             if extend_chunks > 0:
                 # Continue the clip chunk by chunk from its own last frames (long video).
@@ -4291,6 +4333,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         raise
     finally:
         timer.restore()
+        if locals().get("restore_encode") is not None:
+            pipe.encode_prompt = restore_encode
     timer.sync()
     gen_s = time.perf_counter() - t_gen0
     log(f"Stage 3/3 complete in {gen_s:.1f}s ({_mem_debug_str(torch_mod)})")
