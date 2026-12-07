@@ -145,7 +145,8 @@ curl -N localhost:7432/v1/video/events        # live progress (server-sent event
 | `--cache fbc --cache-threshold 0.15` | First-Block Cache step skipping (default) |
 | `--cache-extrapolate 0..1` | **Beta, off by default.** Predict skipped steps from the last two computed ones instead of reusing the last. On a T4 it was not faster and drifted further from the original (strict SSIM 62% vs 80% at default skipping) |
 | `--cache calibrated` | **Experimental, not yet measured on a T4.** Skip rule tuned per model: a calibration run (computes every step) records how much the output really changes for a given first-block change at each point of the schedule; later runs skip until the *estimated* accumulated drift reaches `--cache-threshold`. The first run on a new model calibrates itself; `--cache calibrate` adds more prompts to the calibration |
-| `--quantize w8a8` | **Experimental, not yet measured on a T4.** The video model's matrix multiplies run int8 x int8 on tensor cores (sm_75+), weights per output row, activations per token; halves the model's VRAM. Fastest with `--compile` (the quantize steps get fused) |
+| `--quantize w8a8` | **Experimental, not yet measured on a T4.** The video model's matrix multiplies run int8 x int8 on tensor cores (sm_75+), weights per output row, activations per token; halves the model's VRAM. Only speeds up the linear layers; on Wan most of the time is attention, so expect a modest end-to-end gain. Fastest with `--compile` (the quantize steps get fused) |
+| `--profile` | Profiles 3 denoising steps after warm-up and splits GPU time into attention / matmul / other (norms, elementwise) / copies, with the top kernels |
 | `--lora owner/repo::file.safetensors --lora-scale` | Fuse a LoRA (e.g. CausVid) |
 | `--cfg-steps N` | Classifier-free guidance only for the first N steps, one pass per step after |
 | `--upscale 2 --upscaler esrgan\|lanczos` | Generate at half width/height and upscale to the requested size (~4x fewer tokens, much faster, softer detail). `esrgan` = Real-ESRGAN compact (BSD-3, ~5 MB, auto-download) |
@@ -222,3 +223,11 @@ python tests/runner_smoke.py   # CPU: tiny random Wan + LTX pipelines -> real MP
 
 An experimental TypeScript/WebGPU UI lives in the repo (`npm install && npm run dev`). It is not
 part of the video speed path.
+
+
+### Attention kernel benchmark
+
+`python bench/attn_bench.py` times every attention implementation available on your GPU (PyTorch SDPA
+backends, FlexAttention, SageAttention / xformers if installed) on Wan2.1-1.3B shapes (33 and 81 frames at
+832x480) and reports speed and error vs the memory-efficient kernel Ecto uses on a T4. It also times a
+local-window *sparse* FlexAttention as a preview of what sparse attention could save.

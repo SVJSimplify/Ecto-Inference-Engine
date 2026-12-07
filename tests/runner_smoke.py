@@ -145,6 +145,14 @@ def main():
                  "--parallel-devices", "cpu,cpu", "--compare")
         checks["max mode: guidance passes ran in parallel"] = mx["ecto"]["dual_device"]["parallel_pairs"] == 7
         checks["max mode: output identical to single device"] = mx["psnr_db"] == 50.0
+        mc = run(wan, tmp / "wan_max_c.mp4", "--frames", "9", "--cache", "fbc", "--mode", "max", "--compile", "default",
+                 "--parallel-devices", "cpu,cpu")
+        checks["max mode + compile: GPU-2 replica compiled too"] = "+gpu2(" in (mc["ecto"].get("compile") or "") and mc["ecto"]["dual_device"]["parallel_pairs"] > 0
+        sp = run(wan, tmp / "wan_stream_c.mp4", "--frames", "9", "--steps", "6", "--offload", "prefetch", "--cache", "fbc", "--compile", "default")
+        checks["prefetch streaming + compile: blocks compiled, still streamed"] = (
+            (sp["ecto"].get("compile") or "").startswith("default/per-block") and sp["ecto"]["prefetch"]["streamed_blocks"] > 0)
+        pr = run(wan, tmp / "wan_prof.mp4", "--frames", "9", "--steps", "8", "--profile")
+        checks["--profile: time split adds up to ~100%"] = abs(sum(pr["ecto"]["profile"][k] for k in ("attention_pct", "matmul_pct", "other_pct", "copy_pct")) - 100) < 1
         taew = os.environ.get("ECTO_TAEW21", "")
         if taew and Path(taew).is_file():
             tv = run(wan, tmp / "wan_tinyvae.mp4", "--frames", "9", "--steps", "4", "--cache", "off",

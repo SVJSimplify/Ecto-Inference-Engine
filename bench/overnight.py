@@ -80,6 +80,14 @@ STAGES = {
         ("w8a8_defaults", ["--mode", "balanced", "--quantize", "w8a8"], True),
         ("w8a8_calibrated_0.15", ["--mode", "balanced", "--quantize", "w8a8", "--cache", "calibrated", "--cache-threshold", "0.15"], True),
         ("plain_compiled", ["--mode", "balanced", "--cache", "off", "--compile", "default"], True),
+        # Compile now also covers the GPU-2 replica and low-VRAM streaming (re-measure those defaults).
+        ("defaults_2gpu_v2", ["--mode", "max"], True),
+        ("vram4_defaults_v2", ["--mode", "balanced", "--vram-limit", "4"], True),
+        # Where the GPU time goes (3 profiled steps after warm-up).
+        ("profile_plain", REF + ["--profile"], False),
+        ("profile_defaults", ["--mode", "balanced", "--profile"], False),
+        ("profile_w8a8", ["--mode", "balanced", "--quantize", "w8a8", "--profile"], False),
+        ("profile_81_frames", ["--mode", "balanced", "--frames", "81", "--cache", "off", "--steps", "8", "--profile"], False),
     ]),
     "B": (TI2V5, [
         ("ref_plain_5b", REF, False),
@@ -285,7 +293,12 @@ def summarize(out, final=False):
             for key in ("upscale", "post", "audio", "text_encoder", "vram_limit_gb", "cache", "step_skip", "quantize", "compile", "steps", "lora"):
                 if m.get(key):
                     v = m[key]
+                    if key == "profile" or (isinstance(v, dict) and "attention_pct" in v):
+                        continue
                     notes.append(f"{key}={json.dumps(v) if isinstance(v, dict) else v}")
+            pr = m.get("profile")
+            if pr:
+                notes.insert(0, f"PROFILE attention {pr['attention_pct']}% / matmul {pr['matmul_pct']}% / other {pr['other_pct']}% / copy {pr['copy_pct']}%")
             lines.append(f"| {label} | {m.get('gen_s')} | {m.get('text_encode_s')} | {m.get('denoise_s')} | {m.get('vae_decode_s')} | "
                          f"{m.get('frames')} | {sim if sim is not None else '–'} | {m.get('peak_vram_mb')} | {'; '.join(notes)[:300]} |")
         lines.append("")

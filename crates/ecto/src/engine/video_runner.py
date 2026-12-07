@@ -1410,12 +1410,15 @@ class AsyncPredictiveStreamer:
                     if nxt != b_idx:
                         load_block(nxt, async_copy=True)
                     try:
-                        return orig(*a, **kw)
+                        # Looked up per call: torch.compile may swap in a compiled version of the
+                        # block's math (the weight moves above stay plain Python).
+                        return block_list[b_idx]._ecto_inner_forward(*a, **kw)
                     finally:
                         evict_block(b_idx)
 
                 return streamed_fwd
 
+            blk._ecto_inner_forward = orig_fwd
             blk.forward = make_streamed_fwd(idx, orig_fwd)
 
         # Kick off the first streamed block when the last pinned block starts, so it is not
@@ -1509,7 +1512,11 @@ def compile_blocks_regional(torch_mod, denoiser, mode: str) -> int:
         # 30 identical blocks share one graph; leave headroom so none fall back to eager.
         dynamo.config.cache_size_limit = max(dynamo.config.cache_size_limit, len(blocks) + 8)
         for blk in blocks:
-            blk.forward = torch_mod.compile(blk.forward, mode=mode, dynamic=False)
+            if hasattr(blk, "_ecto_inner_forward"):
+                # Streamed block (low-VRAM prefetch): compile only the math, not the weight loading.
+                blk._ecto_inner_forward = torch_mod.compile(blk._ecto_inner_forward, mode=mode, dynamic=False)
+            else:
+                blk.forward = torch_mod.compile(blk.forward, mode=mode, dynamic=False)
     except Exception as exc:
         log(f"Per-block torch.compile('{mode}') skipped: {exc}")
         return 0
@@ -1549,6 +1556,107 @@ def enable_step_cache(pipe, denoiser, method: str, threshold: float, diffusers_m
     except Exception as exc:
         log(f"Step cache '{method}' not applied: {exc}")
         return None, None
+
+
+class StepProfiler:
+    """--profile: where the GPU time of a denoising step goes.
+
+    Profiles a few steps after warm-up (compile and caches settle in the first steps), then groups
+    GPU kernel time into attention / matmul (linear layers) / memory copies (weight streaming) /
+    other (norms, modulation, residual adds, RoPE, fused Triton kernels...)."""
+
+    ATTN = ("attention", "fmha", "flash", "sdpa", "qattn", "sage", "attn_fwd", "_attn", "flex")
+    # triton_tem = Inductor matmul templates; cutlass/xmma/gemm = cuBLAS/CUTLASS GEMMs (fp16 and int8)
+    MATMUL = ("gemm", "_int_mm", "triton_tem", "aten::mm", "aten::addmm", "aten::bmm", "aten::linear", "aten::matmul", "cutlass", "xmma")
+    COPY = ("memcpy", "memset", "aten::copy_", "aten::_to_copy")
+
+    def __init__(self, torch_mod, pipe, device: str, start_step: int = 3, active: int = 3):
+        self.torch, self.pipe, self.is_cuda = torch_mod, pipe, device == "cuda"
+        self.start_step, self.active = start_step, active
+        self.step = 0
+        self.prof = None
+        self.result = None
+        self._orig_step = None
+
+    def install(self) -> bool:
+        sched = getattr(self.pipe, "scheduler", None)
+        if sched is None or not hasattr(sched, "step"):
+            return False
+        self._orig_step = sched.step
+        prof_ctl = self
+
+        def profiled_step(*a, **kw):
+            out = prof_ctl._orig_step(*a, **kw)
+            prof_ctl.step += 1
+            if prof_ctl.step == prof_ctl.start_step:
+                prof_ctl._start()
+            elif prof_ctl.prof is not None and prof_ctl.step == prof_ctl.start_step + prof_ctl.active:
+                prof_ctl._stop()
+            return out
+
+        profiled_step._ecto_step_clock = getattr(self._orig_step, "_ecto_step_clock", False)  # clock stays in the chain
+        sched.step = profiled_step
+        return True
+
+    def _start(self):
+        from torch.profiler import ProfilerActivity, profile
+        acts = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if self.is_cuda else [])
+        self.prof = profile(activities=acts)
+        if self.is_cuda:
+            self.torch.cuda.synchronize()
+        self.prof.start()
+
+    def _stop(self):
+        if self.is_cuda:
+            self.torch.cuda.synchronize()
+        self.prof.stop()
+        n_steps = self.step - self.start_step
+        cats = {"attention": 0.0, "matmul": 0.0, "copy": 0.0, "other": 0.0}
+        rows = []
+        for evt in self.prof.key_averages():
+            name = evt.key
+            if self.is_cuda:
+                # Only the GPU-side events (kernels, memcpy). CPU ops also carry their kernels' time,
+                # so counting both would double it.
+                if not str(getattr(evt, "device_type", "")).upper().endswith("CUDA"):
+                    continue
+                t = getattr(evt, "self_device_time_total", None)
+                if t is None:
+                    t = getattr(evt, "self_cuda_time_total", 0)
+            else:
+                if not name.startswith("aten::"):
+                    continue
+                t = evt.self_cpu_time_total
+            if not t or t <= 0:
+                continue
+            low = name.lower()
+            cat = ("attention" if any(k in low for k in self.ATTN) else
+                   "matmul" if any(k in low for k in self.MATMUL) else
+                   "copy" if any(k in low for k in self.COPY) else "other")
+            cats[cat] += t
+            rows.append((t, cat, name))
+        total = sum(cats.values()) or 1.0
+        rows.sort(reverse=True)
+        self.result = {
+            "steps_profiled": n_steps,
+            "gpu_ms_per_step" if self.is_cuda else "cpu_ms_per_step": round(total / 1000 / max(1, n_steps), 1),
+            **{f"{k}_pct": round(100 * v / total, 1) for k, v in cats.items()},
+            "top_kernels": [{"name": n[:90], "cat": c, "ms_per_step": round(t / 1000 / max(1, n_steps), 2)} for t, c, n in rows[:8]],
+        }
+        self.prof = None
+        r = self.result
+        log(f"Profile ({n_steps} steps, {'GPU' if self.is_cuda else 'CPU'} time): attention {r['attention_pct']}% | "
+            f"matmul {r['matmul_pct']}% | other (norms/elementwise) {r['other_pct']}% | copies {r['copy_pct']}%")
+        for row in r["top_kernels"]:
+            log(f"  {row['ms_per_step']:>8} ms/step  [{row['cat']}] {row['name']}")
+
+    def finish(self):
+        if self.prof is not None:  # run ended inside the window
+            self._stop()
+        sched = getattr(self.pipe, "scheduler", None)
+        if self._orig_step is not None and sched is not None:
+            sched.step = self._orig_step
+        return self.result
 
 
 class StepClock:
@@ -4349,10 +4457,11 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 has_triton = True
             except Exception:
                 has_triton = False
-            # Skipped with 2-GPU guidance: the GPU-2 replica stays eager, so the pair would wait on it.
-            regional_mode = "default" if (device == "cuda" and hw["cc"] and hw["cc"][0] >= 7 and has_triton and dual is None) else "off"
-        if regional_mode != "off" and plan in ("prefetch", "model", "group", "sequential"):
-            # Weights stream in and out of the GPU between blocks; compiled blocks can't follow that.
+            # With 2-GPU guidance the GPU-2 replica is compiled too (below), so the pair stays balanced.
+            regional_mode = "default" if (device == "cuda" and hw["cc"] and hw["cc"][0] >= 7 and has_triton) else "off"
+        if regional_mode != "off" and plan in ("model", "group", "sequential"):
+            # Diffusers/accelerate offload hooks move weights inside the module call; compiled blocks
+            # can't follow that. (Ecto's own prefetch streamer is fine: only the block math is compiled.)
             log(f"torch.compile skipped: the '{plan}' memory plan streams weights between CPU and GPU.")
             regional_mode = "off"
         if denoiser is not None and regional_mode != "off" and args.cache != "off":
@@ -4423,6 +4532,11 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 StaticCrossAttnKVCache(dual.replica).install()
             if getattr(args, "rope_cache", "auto") != "off":
                 StaticRoPECache(dual.replica).install()
+            if regional_compiled:
+                # Same per-block compile on the GPU-2 replica (before its cache hooks wrap the blocks).
+                rep_compiled = compile_blocks_regional(torch_mod, dual.replica, regional_mode)
+                if rep_compiled:
+                    compile_label = f"{compile_label}+gpu2({rep_compiled})"
             if cache_label and step_cal_ctrls:
                 cal_r = CalibratedStepCache(torch_mod, dual.replica, step_cal_ctrls[0].model_key, args.cache_threshold,
                                             run_steps, step_cal_ctrls[0].calibrate)
@@ -4575,6 +4689,12 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if shape_note:
             log(f"Adjusted to valid sizes: {shape_note}")
 
+    step_profiler = None
+    if mode == "ecto" and getattr(args, "profile", False):
+        step_profiler = StepProfiler(torch_mod, pipe, device, start_step=min(3, max(1, run_steps - 2)),
+                                     active=max(1, min(3, run_steps - 2)))
+        if not step_profiler.install():
+            step_profiler = None
     log(f"Stage 3/3: Running inference ({_mem_debug_str(torch_mod)})")
     serve_event("stage", stage="generating")
     if device == "cuda":
@@ -4626,6 +4746,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     log(f"Stage 3/3 complete in {gen_s:.1f}s ({_mem_debug_str(torch_mod)})")
     for cal in step_cal_ctrls:
         cal.finish()
+    profile_result = step_profiler.finish() if step_profiler is not None else None
     if step_cal_ctrls and not step_cal_ctrls[0].calibrate:
         st0 = step_cal_ctrls[0].stats()
         log(f"Calibrated skip: reused {st0['skipped_block_passes']} of "
@@ -4737,6 +4858,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "attn": active_attn,
         "cache": cache_label,
         "step_skip": step_cal_ctrls[0].stats() if step_cal_ctrls else None,
+        "profile": profile_result,
         "cfg_cache": args.cfg_cache if cfg_wrapper else "off",
         "cfg_skipped": cfg_skipped,
         "cfg_steps": state.get("cfg_cut_at"),
@@ -4887,6 +5009,8 @@ def build_parser():
     p.add_argument("--compile", choices=["off", "auto", "default", "reduce-overhead", "max-autotune"], default="auto",
                    help="torch.compile; auto = per-block compile on sm_70+ with Triton when step skipping is on")
     p.add_argument("--fast-steps", action="store_true")
+    p.add_argument("--profile", action="store_true",
+                   help="Profile 3 denoising steps after warm-up: GPU time split into attention / matmul / other / copies")
     p.add_argument("--sync-steps", action="store_true", help="Synchronize CUDA after every step for exact per-step timings")
     p.add_argument("--gpu-target", default="auto")
     p.add_argument("--output", default="ecto_output.mp4")
