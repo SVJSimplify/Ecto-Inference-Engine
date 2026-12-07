@@ -47,7 +47,8 @@ def kernel_names(window: int):
     names = ["sdpa_auto", "sdpa_mem_efficient", "sdpa_flash", "sdpa_cudnn"]
     for tag, _ in TILE_CONFIGS:
         names += [f"flex_dense[{tag}]", f"flex_local+-{window}[{tag}]"]
-    names += ["ecto_sparse_local", "int8_triton", "sageattn_int8", "xformers"]
+    # (A Triton int8 kernel was dropped: on a T4, Triton attention ran at 0.2-2.9 TFLOPS vs 13 for PyTorch's.)
+    names += ["ecto_sparse_local", "ecto_sparse_local_81", "sageattn_int8", "xformers"]
     return names
 
 
@@ -91,18 +92,13 @@ def build_kernel(name, q, k, v, n_tokens, window):
         except Exception:
             mask = create_block_mask(local, None, None, n_tokens, n_tokens, device=q.device.type)
         return lambda: flex(q, k, v, block_mask=mask, kernel_options=opts)
-    if name == "ecto_sparse_local":  # the exact code path Ecto's --sparse-attn uses
+    if name.startswith("ecto_sparse_local"):  # the exact code path Ecto's --sparse-attn local uses
         sys.path.insert(0, str(ENGINE))
         import video_runner as vr
 
         sa = vr.SparseAttention(torch, frame_tokens=FRAME_TOKENS, window=window, anchor_frames=1)
-        sa.prepare(n_tokens, q.device)
+        sa.step, sa.dense_steps = 1, 0
         return lambda: sa.attend(q, k, v)
-    if name == "int8_triton":
-        sys.path.insert(0, str(ENGINE))
-        import ecto_kernels as ek
-
-        return lambda: ek.int8_attention(q, k, v)
     if name == "sageattn_int8":
         from sageattention import sageattn
 
@@ -198,6 +194,7 @@ def main():
           f"each kernel in its own process, {args.timeout}s limit")
     sizes = args.tokens or [tokens_for(33), tokens_for(81)]
     names = [n for n in kernel_names(args.window) if not args.only or n in args.only.split(",")]
+    names = [n for n in names if n != "ecto_sparse_local_81"]  # (alias kept for --only compatibility)
     results = {"gpu": gpu, "cc": cc, "sizes": {}}
     tmp = Path(os.environ.get("TMPDIR", "/tmp")) / f"attn_bench_{os.getpid()}.json"
     for n in sizes:

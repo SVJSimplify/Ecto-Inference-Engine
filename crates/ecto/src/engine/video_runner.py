@@ -1021,6 +1021,396 @@ def fast_attention_context(torch_mod, hw, attn_mode: str):
             F.scaled_dot_product_attention = orig_sdpa
 
 
+class SparseAttention:
+    """Block-sparse video self-attention made of DENSE kernel calls (#3).
+
+    FlexAttention/Triton can't use Turing's tensor cores (T4: 0.9 TFLOPS vs 13 for PyTorch's kernel), so
+    sparsity is done the other way round: queries are cut into latent-frame chunks and each chunk runs
+    PyTorch's own fast kernel against only the key frames it needs. Work shrinks with the kept fraction
+    at full kernel speed.
+
+    mode "local":   key frames within +-window of the query frame, plus the first `anchor_frames`.
+    mode "learned": on the last dense step, measure (with sampled queries) how much attention each query
+                    frame pays to each key frame, per layer; keep the smallest set of key frames holding
+                    `keep_mass` of it, plus the local window and anchors. Reused for all later steps.
+    The first `dense_steps` steps (where the layout forms) always use full attention.
+    """
+
+    def __init__(self, torch_mod, frame_tokens: int = 0, window: int = 1, anchor_frames: int = 1, mode: str = "local",
+                 dense_steps: int = 0, keep_mass: float = 0.9, latent_frames: int = 0):
+        self.torch = torch_mod
+        self.frame_tokens, self.latent_frames = frame_tokens, latent_frames
+        self.window, self.anchor_frames, self.mode = window, anchor_frames, mode
+        self.dense_steps, self.keep_mass = dense_steps, keep_mass
+        self.layer = None  # set by block pre-hooks
+        self.step = 0      # set by the runner (local step of the current generation)
+        self.learned = {}  # (layer, n_tokens) -> list of key-frame index lists
+        self.kept_pairs, self.total_pairs = 0, 0
+        self.sparse_calls, self.dense_calls = 0, 0
+
+    def frames_of(self, n_tokens):
+        if self.latent_frames and n_tokens % self.latent_frames == 0:
+            return self.latent_frames, n_tokens // self.latent_frames
+        if self.frame_tokens and n_tokens % self.frame_tokens == 0:
+            return n_tokens // self.frame_tokens, self.frame_tokens
+        return None, None
+
+    def prepare(self, n_tokens, device=None):
+        f, t = self.frames_of(n_tokens)
+        if f is None:
+            raise ValueError(f"{n_tokens} tokens don't split into latent frames")
+        return f, t
+
+    def local_sets(self, f):
+        anchors = set(range(min(self.anchor_frames, f)))
+        return [sorted(set(range(max(0, i - self.window), min(f, i + self.window + 1))) | anchors) for i in range(f)]
+
+    def _learn(self, q, k, f, t, scale):
+        """Attention mass from each query frame to each key frame (sampled queries, head by head)."""
+        torch_mod = self.torch
+        b, h, n, d = q.shape
+        per = min(t, 64)
+        idx = torch_mod.cat([torch_mod.arange(i * t, (i + 1) * t, max(1, t // per), device=q.device)[:per] for i in range(f)])
+        mass = torch_mod.zeros(f, f, device=q.device, dtype=torch_mod.float32)
+        for hh in range(h):
+            s = (q[0, hh, idx].float() @ k[0, hh].float().T) * scale  # (f*per, n)
+            p = s.softmax(dim=-1).view(f, per, f, t).sum(dim=(1, 3))  # query frame x key frame
+            mass += p
+        mass = mass / mass.sum(dim=1, keepdim=True)
+        local = self.local_sets(f)
+        sets = []
+        for i in range(f):
+            order = mass[i].argsort(descending=True).tolist()
+            keep, acc = set(local[i]), 0.0
+            for j in order:
+                if acc >= self.keep_mass:
+                    break
+                keep.add(j)
+                acc += float(mass[i, j])
+            sets.append(sorted(keep))
+        return sets
+
+    def attend(self, q, k, v, scale=None, sdpa=None):
+        torch_mod = self.torch
+        sdpa = sdpa or torch_mod.nn.functional.scaled_dot_product_attention
+        n = q.shape[-2]
+        f, t = self.frames_of(n)
+        scale = scale if scale is not None else q.shape[-1] ** -0.5
+        if f is None or f < 3 or self.step < self.dense_steps:
+            if f is not None and self.mode == "learned" and self.step == self.dense_steps - 1 and self.layer is not None:
+                self.learned[(self.layer, n)] = self._learn(q, k, f, t, scale)
+            self.dense_calls += 1
+            return sdpa(q, k, v, scale=scale)
+        sets = self.learned.get((self.layer, n)) if self.mode == "learned" else None
+        sets = sets or self.local_sets(f)
+        out = torch_mod.empty_like(q)
+        for i, frames_i in enumerate(sets):
+            qs = q[..., i * t:(i + 1) * t, :]
+            if frames_i == list(range(frames_i[0], frames_i[-1] + 1)):  # contiguous: views, no copies
+                ks = k[..., frames_i[0] * t:(frames_i[-1] + 1) * t, :]
+                vs = v[..., frames_i[0] * t:(frames_i[-1] + 1) * t, :]
+            else:
+                ks = torch_mod.cat([k[..., j * t:(j + 1) * t, :] for j in frames_i], dim=-2)
+                vs = torch_mod.cat([v[..., j * t:(j + 1) * t, :] for j in frames_i], dim=-2)
+            out[..., i * t:(i + 1) * t, :] = sdpa(qs, ks, vs, scale=scale)
+            self.kept_pairs += len(frames_i)
+        self.total_pairs += f * f
+        self.sparse_calls += 1
+        return out
+
+    def stats(self):
+        return {"mode": self.mode, "window": self.window, "anchor_frames": self.anchor_frames, "dense_steps": self.dense_steps,
+                "sparse_calls": self.sparse_calls, "dense_calls": self.dense_calls,
+                "kept_pair_pct": round(100 * self.kept_pairs / self.total_pairs, 1) if self.total_pairs else None,
+                "learned_layers": len(self.learned)}
+
+
+class HeadPruner:
+    """#7: skip the least important attention heads in self-attention.
+
+    Importance of head h in a block = ||W_out[:, h]|| * ||W_v[h, :]|| (how much it can contribute to the
+    block's output; weights only, no data needed). The lowest `fraction` of heads across all blocks get
+    no attention computed (their output is zero), at most half of any one block. Attention cost drops
+    in proportion. Approximate by design: blind-test before trusting it."""
+
+    def __init__(self, torch_mod, denoiser, fraction: float):
+        self.torch = torch_mod
+        self.layer = None
+        self.keep = {}  # layer -> LongTensor of kept head indices
+        self.pruned = 0
+        blocks = getattr(denoiser, "blocks", None) or getattr(denoiser, "transformer_blocks", None) or []
+        scores = []
+        for li, blk in enumerate(blocks):
+            attn = getattr(blk, "attn1", None)
+            heads = getattr(attn, "heads", None)
+            if attn is None or not heads:
+                continue
+            wo, wv = attn.to_out[0], attn.to_v
+            # w8a8 layers keep int8 weights + a per-row scale: dequantize for the importance score
+            wo = wo.weight.float() * (wo.w_scale.float()[:, None] if hasattr(wo, "w_scale") else 1.0)
+            wv = wv.weight.float() * (wv.w_scale.float()[:, None] if hasattr(wv, "w_scale") else 1.0)
+            d = wo.shape[1] // heads
+            for hh in range(heads):
+                imp = wo[:, hh * d:(hh + 1) * d].norm() * wv[hh * d:(hh + 1) * d].norm()
+                scores.append((float(imp), li, hh, heads))
+        if not scores:
+            return
+        scores.sort()
+        budget = int(len(scores) * max(0.0, min(0.5, fraction)))
+        removed = {}
+        for _imp, li, hh, heads in scores:
+            if self.pruned >= budget:
+                break
+            if removed.get(li, 0) >= heads // 2:
+                continue
+            removed[li] = removed.get(li, 0) + 1
+            self.keep.setdefault(li, set(range(heads))).discard(hh)
+            self.pruned += 1
+        self.keep = {li: torch_mod.tensor(sorted(s)) for li, s in self.keep.items()}
+        self.total = len(scores)
+
+    def kept(self, n_heads):
+        idx = self.keep.get(self.layer)
+        if idx is None or len(idx) == n_heads:
+            return None
+        return idx
+
+    def stats(self):
+        return {"pruned_heads": self.pruned, "total_heads": getattr(self, "total", 0)}
+
+
+def install_block_layer_hooks(denoiser, ctrls):
+    """Tell attention controllers which transformer block is running (robust to skipped blocks)."""
+    blocks = getattr(denoiser, "blocks", None) or getattr(denoiser, "transformer_blocks", None) or []
+    handles = []
+    for li, blk in enumerate(blocks):
+        def pre(_m, _a, li=li):
+            for c in ctrls:
+                c.layer = li
+        handles.append(blk.register_forward_pre_hook(pre))
+    return handles
+
+
+@contextmanager
+def ecto_attention_patch(torch_mod, sparse=None, pruner=None):
+    """Route video self-attention (query length == key length, splits into frames) through the sparse
+    and/or head-pruning controllers; everything else (cross-attention, masks) goes to the normal kernel.
+    Wraps whatever F.scaled_dot_product_attention currently is (e.g. SageAttention)."""
+    import torch.nn.functional as F
+
+    if sparse is None and pruner is None:
+        yield
+        return
+    inner = F.scaled_dot_product_attention
+
+    def patched(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
+        if (attn_mask is None and not is_causal and dropout_p == 0.0 and not kw.get("enable_gqa") and query.dim() == 4
+                and query.shape[-2] == key.shape[-2] and query.shape[-2] >= 256):
+            q, k, v = query, key, value
+            idx = pruner.kept(q.shape[1]) if pruner is not None else None
+            if idx is not None:
+                idx = idx.to(q.device)
+                q, k, v = q.index_select(1, idx), k.index_select(1, idx), v.index_select(1, idx)
+            if sparse is not None and getattr(sparse, "base", None) is not None:
+                sparse.step = StepClock.value - sparse.base
+            if sparse is not None and sparse.frames_of(q.shape[-2])[0]:
+                o = sparse.attend(q, k, v, scale=scale, sdpa=inner)
+            else:
+                o = inner(q, k, v, scale=scale)
+            if idx is None:
+                return o
+            out = query.new_zeros(query.shape[:-1] + (value.shape[-1],))
+            out.index_copy_(1, idx, o)
+            return out
+        return inner(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **kw)
+
+    F.scaled_dot_product_attention = patched
+    try:
+        yield
+    finally:
+        F.scaled_dot_product_attention = inner
+
+
+# ---------------------------------------------------------------- multi-phase generation (#1, #2)
+
+
+def _x0_capture(pipe, torch_mod):
+    """Wrap scheduler.step to remember the latest clean-video estimate. For flow matching (Wan) the model
+    predicts v with x_t = (1 - s) x0 + s eps, so x0 = x_t - s * v at the step's sigma s."""
+    sched = pipe.scheduler
+    orig = sched.step
+    box = {"count": 0}
+
+    def step(model_output, timestep, sample, *a, **kw):
+        idx = getattr(sched, "step_index", None)
+        if idx is None:
+            try:
+                idx = sched.index_for_timestep(timestep)
+            except Exception:
+                idx = 0
+        sigma = float(sched.sigmas[idx])
+        box["x0"] = sample.float() - sigma * model_output.float()
+        box["count"] += 1
+        return orig(model_output, timestep, sample, *a, **kw)
+
+    step._ecto_step_clock = getattr(orig, "_ecto_step_clock", False)  # StepClock stays in the chain
+    sched.step = step
+
+    def undo():
+        sched.step = orig
+
+    return box, undo
+
+
+def _start_schedule_at(sched, n_skip: int):
+    """Make the next set_timesteps() drop its first n_skip steps (continue a schedule mid-way)."""
+    base = sched.set_timesteps
+
+    def set_ts(*a, **kw):
+        out = base(*a, **kw)
+        sched.timesteps = sched.timesteps[n_skip:]
+        sched.sigmas = sched.sigmas[n_skip:]
+        if hasattr(sched, "num_inference_steps"):
+            sched.num_inference_steps = len(sched.timesteps)
+        for attr in ("_step_index", "_begin_index"):
+            if hasattr(sched, attr):
+                setattr(sched, attr, None)
+        return out
+
+    sched.set_timesteps = set_ts
+
+    def undo():
+        sched.set_timesteps = base
+
+    return undo
+
+
+def refine_raw_sigmas(strength: float, steps: int, shift: float) -> list:
+    """K steps from noise level `strength` down to 0 on the base model's shifted grid (before the shift;
+    diffusers' FlowMatchEuler applies it)."""
+    t0 = strength / (shift - (shift - 1.0) * strength)  # inverse of the shift warp
+    return [t0 * (1.0 - i / steps) for i in range(steps)]
+
+
+class BaseWeights:
+    """Snapshot of the denoiser before a few-step LoRA/checkpoint changes it, so draft-and-refine can switch
+    back to the original model for the refine steps. ~2.6 GB of RAM for Wan 1.3B."""
+
+    def __init__(self, pipe, weights: bool = True):
+        tr = pipe.transformer
+        self.params = {k: v.detach().to("cpu", copy=True) for k, v in tr.state_dict().items()} if weights else {}
+        self.scheduler = pipe.scheduler
+        proj = getattr(getattr(tr, "condition_embedder", None), "timesteps_proj", None)
+        self.proj = proj
+        self.proj_had_forward = proj is not None and "forward" in proj.__dict__
+
+    def restore(self, pipe, torch_mod):
+        tr = pipe.transformer
+        named = dict(tr.named_parameters())
+        named.update(dict(tr.named_buffers()))
+        with torch_mod.no_grad():
+            for k, src in self.params.items():
+                p = named.get(k)
+                if p is None:
+                    continue
+                p.data.copy_(src)
+                host = getattr(p, "_ecto_host", None)  # low-VRAM streamer keeps a pinned host copy
+                if host is not None and host is not p.data:
+                    host.copy_(src)
+        if self.proj is not None and not self.proj_had_forward:
+            self.proj.__dict__.pop("forward", None)  # back to diffusers' timestep embedding
+        pipe.scheduler = self.scheduler
+
+
+def _resize_latents(x, size_hw, torch_mod):
+    if tuple(x.shape[-2:]) == tuple(size_hw):
+        return x
+    return torch_mod.nn.functional.interpolate(x, size=(x.shape[2], *size_hw), mode="trilinear", align_corners=False)
+
+
+def _renoise(x0, sigma, seed, torch_mod, gen_device):
+    gen = torch_mod.Generator(device=gen_device).manual_seed(seed)
+    eps = torch_mod.randn(x0.shape, generator=gen, device=gen_device, dtype=torch_mod.float32).to(x0.device)
+    return (1.0 - sigma) * x0 + sigma * eps
+
+
+def run_coarse_to_fine(call_pipe, pipe, kw, args, torch_mod, res_mult, gen_device, reset_caches, info):
+    """#1 low resolution first: the first `coarse_steps` steps (where only the layout forms) run at
+    `coarse_scale` x the size; their clean-video estimate is enlarged, re-noised to the next noise level
+    and the remaining steps run at full size."""
+    n = int(args.coarse_steps)
+    full_h, full_w = kw["height"], kw["width"]
+    h, w = snap_dim(int(full_h * args.coarse_scale), res_mult), snap_dim(int(full_w * args.coarse_scale), res_mult)
+    box, undo = _x0_capture(pipe, torch_mod)
+    prev_cb = kw.get("callback_on_step_end")
+
+    def stop_after(p, i, t, cbk):
+        out = prev_cb(p, i, t, cbk) if prev_cb else cbk
+        if i >= n - 1:
+            p._interrupt = True  # remaining steps are skipped by the pipeline loop
+        return out
+
+    t0 = time.perf_counter()
+    try:
+        call_pipe(dict(kw, height=h, width=w, output_type="latent", callback_on_step_end=stop_after))
+        sigma_next = float(pipe.scheduler.sigmas[n])
+    finally:
+        undo()
+    vs = getattr(pipe, "vae_scale_factor_spatial", 8)
+    x0 = _resize_latents(box["x0"], (full_h // vs, full_w // vs), torch_mod)
+    latents = _renoise(x0, sigma_next, args.seed + 7919, torch_mod, gen_device)
+    info.update(coarse={"steps": n, "size": f"{w}x{h}", "s": round(time.perf_counter() - t0, 2), "sigma_switch": round(sigma_next, 4)})
+    reset_caches()
+    undo_start = _start_schedule_at(pipe.scheduler, n)
+    try:
+        return call_pipe(dict(kw, latents=latents))
+    finally:
+        undo_start()
+
+
+def run_draft_and_refine(call_pipe, pipe, kw, args, torch_mod, diffusers_mod, res_mult, gen_device, reset_caches,
+                         base_weights, info):
+    """#2 draft and refine: a few-step draft (optionally at reduced size), then the ORIGINAL model polishes
+    it for `refine_steps` steps starting from noise level `refine_strength`, with full guidance."""
+    full_h, full_w = kw["height"], kw["width"]
+    scale = float(getattr(args, "refine_draft_scale", 1.0) or 1.0)
+    h, w = (snap_dim(int(full_h * scale), res_mult), snap_dim(int(full_w * scale), res_mult)) if scale < 1 else (full_h, full_w)
+    t0 = time.perf_counter()
+    draft = call_pipe(dict(kw, height=h, width=w, output_type="latent"))
+    x0 = draft.frames if hasattr(draft, "frames") else draft[0]
+    x0 = x0.float()
+    info["draft"] = {"size": f"{w}x{h}", "steps": kw.get("num_inference_steps"), "s": round(time.perf_counter() - t0, 2)}
+    vs = getattr(pipe, "vae_scale_factor_spatial", 8)
+    x0 = _resize_latents(x0, (full_h // vs, full_w // vs), torch_mod)
+    if base_weights is not None:
+        base_weights.restore(pipe, torch_mod)
+    cfg = getattr(pipe.scheduler, "config", {}) or {}
+    shift = float(cfg.get("flow_shift") or cfg.get("shift") or 3.0)  # the base model's own schedule shift
+    sched = diffusers_mod.FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=shift)
+    base_set = sched.set_timesteps
+    k_steps, strength = int(args.refine_steps), float(args.refine_strength)
+
+    def set_timesteps(num_inference_steps=None, device=None, **_kw):
+        return base_set(sigmas=refine_raw_sigmas(strength, k_steps, shift), device=device)
+
+    sched.set_timesteps = set_timesteps
+    refine_sched_owner = pipe.scheduler
+    pipe.scheduler = sched
+    sched.set_timesteps(k_steps)
+    sigma0 = float(sched.sigmas[0])
+    latents = _renoise(x0, sigma0, args.seed + 104729, torch_mod, gen_device)
+    reset_caches()
+    t1 = time.perf_counter()
+    try:
+        out = call_pipe(dict(kw, latents=latents, num_inference_steps=k_steps,
+                             guidance_scale=float(args.refine_guidance)))
+    finally:
+        pipe.scheduler = refine_sched_owner
+    info["refine"] = {"steps": k_steps, "strength": strength, "sigma0": round(sigma0, 4), "guidance": float(args.refine_guidance),
+                      "shift": shift, "base_model": base_weights is not None, "s": round(time.perf_counter() - t1, 2)}
+    return out
+
+
 # ---------------------------------------------------------------- memory plan
 
 
@@ -4425,7 +4815,17 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     lora_label = None
     sched_label = None
     vae_label = None
+    base_weights = None
     if mode == "ecto":
+        if int(getattr(args, "refine_steps", 0) or 0) > 0:
+            if getattr(args, "quantize", "off") == "w8a8":
+                log("--refine-steps is not combined with --quantize w8a8 (the base weights can't be restored); refine off.")
+                args.refine_steps = 0
+            else:
+                changes_weights = bool(lora_specs(args)) or bool(getattr(args, "transformer_weights", ""))
+                base_weights = BaseWeights(pipe, weights=changes_weights)
+                if changes_weights:
+                    log("Draft-and-refine: kept a copy of the original weights for the refine steps.")
         lora_label, sched_label = apply_lora_and_scheduler(pipe, diffusers_mod, args)
         vae_label = install_tiny_vae(pipe, args, family, torch_mod) or install_fp16_vae(pipe, args, hw, torch_mod)
 
@@ -4858,6 +5258,30 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if shape_note:
             log(f"Adjusted to valid sizes: {shape_note}")
 
+    # #3 sparse attention / #7 head pruning: video self-attention routed through Ecto's controllers.
+    sparse_ctrl = pruner = None
+    attn_hook_handles = []
+    if mode == "ecto" and denoiser is not None:
+        if getattr(args, "sparse_attn", "off") != "off":
+            tc = int(getattr(pipe, "vae_scale_factor_temporal", 4) or 4)
+            latent_frames = (frames - 1) // tc + 1 if is_video and frames > 0 else 0
+            dense = getattr(args, "sparse_dense_steps", -1)
+            dense = max(1, round(0.1 * run_steps)) if dense is None or dense < 0 else int(dense)
+            dense = min(dense, max(0, run_steps - 1))
+            sparse_ctrl = SparseAttention(torch_mod, window=int(args.sparse_window), anchor_frames=int(args.sparse_anchor),
+                                          mode=args.sparse_attn, dense_steps=dense, keep_mass=float(args.sparse_keep),
+                                          latent_frames=latent_frames)
+            log(f"Sparse attention: {args.sparse_attn}, +-{args.sparse_window} latent frames + {args.sparse_anchor} anchor, "
+                f"first {dense} step(s) dense, {latent_frames} latent frames.")
+        if float(getattr(args, "prune_heads", 0) or 0) > 0:
+            pruner = HeadPruner(torch_mod, denoiser, float(args.prune_heads))
+            log(f"Head pruning: skipping {pruner.pruned} of {getattr(pruner, 'total', 0)} self-attention heads (lowest weight importance).")
+        ctrls = [c for c in (sparse_ctrl, pruner) if c is not None]
+        if ctrls:
+            attn_hook_handles += install_block_layer_hooks(denoiser, ctrls)
+            if dual is not None:
+                attn_hook_handles += install_block_layer_hooks(dual.replica, ctrls)
+
     step_profiler = None
     if mode == "ecto" and getattr(args, "profile", False):
         step_profiler = StepProfiler(torch_mod, pipe, device, start_step=min(3, max(1, run_steps - 2)),
@@ -4872,15 +5296,23 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     timer.sync()
     t_gen0 = time.perf_counter()
     attn_ctx = fast_attention_context(torch_mod, hw, args.attn) if mode == "ecto" else nullcontext("baseline")
+    phase_info = {}
     try:
-        with torch_mod.inference_mode(), attn_ctx as active_attn:
-            if extend_chunks > 0 and getattr(pipe, "encode_prompt", None) is not None:
+        phased = mode == "ecto" and (int(getattr(args, "coarse_steps", 0) or 0) > 0 or int(getattr(args, "refine_steps", 0) or 0) > 0)
+        if phased and extend_chunks > 0:
+            raise SystemExit("[ecto video] --coarse-steps / --refine-steps can't be combined with --extend yet.")
+        with torch_mod.inference_mode(), attn_ctx as active_attn, ecto_attention_patch(torch_mod, sparse_ctrl, pruner):
+            if (extend_chunks > 0 or phased) and getattr(pipe, "encode_prompt", None) is not None:
                 # Same prompt for every chunk: encode once. (Low-VRAM paths free the text encoder after
                 # the first encode, so a second encode would find it gone.)
                 _orig_encode, _memo = pipe.encode_prompt, {}
 
+                need_cfg = phased and float(getattr(args, "refine_guidance", 0) or 0) > 1.0 and int(getattr(args, "refine_steps", 0) or 0) > 0
+
                 def _encode_once(*a, **kw):
                     if "out" not in _memo:
+                        if need_cfg and "do_classifier_free_guidance" in kw:
+                            kw["do_classifier_free_guidance"] = True  # refine needs the negative prompt too
                         _memo["out"] = _orig_encode(*a, **kw)
                     return _memo["out"]
 
@@ -4888,7 +5320,30 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 restore_encode = _orig_encode
             else:
                 restore_encode = None
-            result = pipe(**call_kwargs)
+            def call_pipe(kw):
+                if sparse_ctrl is not None:
+                    sparse_ctrl.base = StepClock.value  # sparse/dense steps count from this generation's start
+                return pipe(**kw)
+
+            def reset_caches():
+                for d in (tr_denoiser, getattr(dual, "replica", None) if dual is not None else None):
+                    fn = getattr(d, "_reset_stateful_cache", None)
+                    if fn is not None:
+                        try:
+                            fn()
+                        except Exception:
+                            pass
+                for cal in step_cal_ctrls:
+                    cal.states, cal._base, cal._step = {}, None, None
+
+            if phased and int(getattr(args, "refine_steps", 0) or 0) > 0:
+                result = run_draft_and_refine(call_pipe, pipe, call_kwargs, args, torch_mod, diffusers_mod,
+                                              spec["res_mult"] if spec else 16, gen_device, reset_caches, base_weights, phase_info)
+            elif phased:
+                result = run_coarse_to_fine(call_pipe, pipe, call_kwargs, args, torch_mod, spec["res_mult"] if spec else 16,
+                                            gen_device, reset_caches, phase_info)
+            else:
+                result = call_pipe(call_kwargs)
             if extend_chunks > 0:
                 # Continue the clip chunk by chunk from its own last frames (long video).
                 all_frames = frames_to_uint8_list(_result_frames(result), np_mod, pil_image_mod)
@@ -4899,7 +5354,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                         call_kwargs.pop(k, None)
                     kept = set_conditioning(pipe, call_kwargs, tail, frames, width, height, pil_image_mod)
                     call_kwargs["generator"] = torch_mod.Generator(device=gen_device).manual_seed(args.seed + chunk)
-                    nxt = frames_to_uint8_list(_result_frames(pipe(**call_kwargs)), np_mod, pil_image_mod)
+                    nxt = frames_to_uint8_list(_result_frames(call_pipe(call_kwargs)), np_mod, pil_image_mod)
                     all_frames.extend(nxt[kept:])  # the first `kept` frames repeat the conditioning frames
                     log(f"Extended chunk {chunk}/{extend_chunks}: {len(all_frames)} frames so far.")
                 result = SimpleNamespace(frames=[all_frames])
@@ -4908,6 +5363,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         raise
     finally:
         timer.restore()
+        for h in attn_hook_handles:
+            h.remove()
         if locals().get("restore_encode") is not None:
             pipe.encode_prompt = restore_encode
     timer.sync()
@@ -5028,6 +5485,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "cache": cache_label,
         "step_skip": step_cal_ctrls[0].stats() if step_cal_ctrls else None,
         "profile": profile_result,
+        "phases": phase_info or None,
+        "sparse_attn": sparse_ctrl.stats() if sparse_ctrl is not None else None,
+        "head_pruning": pruner.stats() if pruner is not None else None,
         "cfg_cache": args.cfg_cache if cfg_wrapper else "off",
         "cfg_skipped": cfg_skipped,
         "cfg_steps": state.get("cfg_cut_at"),
@@ -5183,6 +5643,22 @@ def build_parser():
     p.add_argument("--compile", choices=["off", "auto", "default", "reduce-overhead", "max-autotune"], default="auto",
                    help="torch.compile; auto = per-block compile on sm_70+ with Triton when step skipping is on")
     p.add_argument("--fast-steps", action="store_true")
+    p.add_argument("--coarse-steps", type=int, default=0,
+                   help="#1 low-res first: run the first N steps at --coarse-scale size, then finish at full size")
+    p.add_argument("--coarse-scale", type=float, default=0.5)
+    p.add_argument("--refine-steps", type=int, default=0,
+                   help="#2 draft and refine: after the (few-step) draft, polish with N steps of the ORIGINAL model")
+    p.add_argument("--refine-strength", type=float, default=0.35, help="noise level the refine starts from (0-1)")
+    p.add_argument("--refine-guidance", type=float, default=5.0, help="guidance scale for the refine steps")
+    p.add_argument("--refine-draft-scale", type=float, default=1.0, help="draft at this fraction of the size (e.g. 0.5)")
+    p.add_argument("--sparse-attn", choices=["off", "local", "learned"], default="off",
+                   help="#3 sparse self-attention: local = nearby latent frames + anchor; learned = pattern measured once")
+    p.add_argument("--sparse-window", type=int, default=1, help="attend to +-N latent frames")
+    p.add_argument("--sparse-anchor", type=int, default=1, help="always attend to the first N latent frames")
+    p.add_argument("--sparse-dense-steps", type=int, default=-1, help="first steps with full attention (-1 = 10%%)")
+    p.add_argument("--sparse-keep", type=float, default=0.9, help="learned: keep key frames holding this share of attention")
+    p.add_argument("--prune-heads", type=float, default=0.0,
+                   help="#7 skip this fraction of self-attention heads (lowest weight importance; max 0.5)")
     p.add_argument("--profile", action="store_true",
                    help="Profile 3 denoising steps after warm-up: GPU time split into attention / matmul / other / copies")
     p.add_argument("--sync-steps", action="store_true", help="Synchronize CUDA after every step for exact per-step timings")
