@@ -1573,9 +1573,27 @@ def _stream_text_encoders(pipe, torch_mod, device: str):
     return handles
 
 
+def _pin_execution_device(pipe, torch_mod, device: str):
+    """Make pipe._execution_device report the compute device.
+
+    Diffusers derives it from the first module component, which is the text encoder. When that encoder
+    waits on the CPU (an injected int8 encoder, or one parked until encode_prompt), the pipeline would
+    build its token ids, latents and timesteps on the CPU and fail against a GPU-resident denoiser."""
+    cls = type(pipe)
+    if getattr(cls, "_ecto_pinned_device", None) is not None:
+        return
+    dev = torch_mod.device(device)
+    pipe.__class__ = type(cls.__name__, (cls,), {
+        "_execution_device": property(lambda self: dev),
+        "_ecto_pinned_device": dev,
+    })
+
+
 def _install_resident_hooks(pipe, torch_mod, device: str):
     """Run text encoders on GPU once during encode_prompt, then keep only denoiser + VAE on GPU."""
     _move_attrs(pipe, (*DENOISER_ATTRS, "vae"), device)
+    if torch_mod.device(device).type == "cuda":
+        _pin_execution_device(pipe, torch_mod, device)
     orig_encode = getattr(pipe, "encode_prompt", None)
     if orig_encode is not None:
         def resident_encode(*a, **kw):

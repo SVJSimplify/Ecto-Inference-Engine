@@ -286,6 +286,16 @@ def main():
             for h in hs:
                 h.remove()
         checks["text encoder streamed layer-by-layer: identical output"] = len(hs) == 6 and torch.equal(ref, got)
+        class _FakePipe:
+            @property
+            def _execution_device(self):
+                return torch.device("cpu")  # diffusers: the first component, here a CPU-parked text encoder
+        fp = _FakePipe()
+        vr._pin_execution_device(fp, torch, "cuda")
+        vr._pin_execution_device(fp, torch, "cuda")  # idempotent
+        checks["resident plan pins execution device to the GPU"] = (
+            fp._execution_device == torch.device("cuda") and isinstance(fp, _FakePipe) and type(fp).__mro__.count(_FakePipe) == 1
+        )
         checks["memory plan counts int8 buffers (1 MiB layer)"] = abs(vr.module_gb(q) * vr.GB - (1024 * 1024 + 1024 * 2)) < 1
         up = run(wan, tmp / "wan_up.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--width", "64", "--height", "64",
                  "--upscale", "2", "--upscaler", "lanczos")
