@@ -1462,6 +1462,57 @@ def run_coarse_to_fine(call_pipe, pipe, kw, args, torch_mod, res_mult, gen_devic
         undo_start()
 
 
+def read_video_rgb(path: str, width: int, height: int, max_frames: int, np_mod):
+    """Decode up to max_frames RGB frames, resized to width x height, with ffmpeg."""
+    ffmpeg_bin = resolve_ffmpeg_bin()
+    if not ffmpeg_bin:
+        raise RuntimeError("--init-video needs ffmpeg")
+    cmd = [ffmpeg_bin, "-v", "error", "-i", str(path), "-vf", f"scale={width}:{height}:flags=bicubic",
+           "-frames:v", str(max_frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    raw = subprocess.run(cmd, capture_output=True, check=True).stdout
+    n = len(raw) // (width * height * 3)
+    if n == 0:
+        raise RuntimeError(f"no frames read from {path}")
+    return np_mod.frombuffer(raw[: n * width * height * 3], dtype=np_mod.uint8).reshape(n, height, width, 3)
+
+
+def run_from_init_video(call_pipe, pipe, kw, args, torch_mod, gen_device, info, np_mod):
+    """--init-video: warm start (SDEdit). Encode a previous clip with the VAE, re-noise it to the schedule's
+    noise level nearest --init-strength and run only the remaining steps with the new prompt. A chat edit
+    ("make it slower", "at night") then costs a fraction of a fresh clip and keeps the scene."""
+    t0 = time.perf_counter()
+    w, h, n_frames = int(kw["width"]), int(kw["height"]), int(kw.get("num_frames") or args.frames)
+    frames = read_video_rgb(args.init_video, w, h, n_frames, np_mod)
+    if frames.shape[0] < n_frames:  # hold the last frame
+        frames = np_mod.concatenate([frames, np_mod.repeat(frames[-1:], n_frames - frames.shape[0], axis=0)])
+    vae = pipe.vae
+    p0 = next(vae.parameters())
+    x = torch_mod.from_numpy(frames.copy()).to(p0.device).permute(3, 0, 1, 2).unsqueeze(0)
+    x = x.to(p0.dtype).div(127.5).sub(1.0)
+    with torch_mod.inference_mode():
+        z = vae.encode(x).latent_dist.mode().float()
+    cfg = vae.config
+    mean = torch_mod.tensor(cfg.latents_mean, device=z.device).view(1, -1, 1, 1, 1)
+    std = torch_mod.tensor(cfg.latents_std, device=z.device).view(1, -1, 1, 1, 1)
+    x0 = (z - mean) / std  # the pipeline's normalized latent space
+    steps = int(kw.get("num_inference_steps") or args.steps)
+    pipe.scheduler.set_timesteps(steps, device=z.device)
+    sigmas = [float(v) for v in pipe.scheduler.sigmas[:steps]]
+    strength = float(args.init_strength)
+    n = next((i for i, sg in enumerate(sigmas) if sg <= strength + 1e-6), steps - 1)
+    n = min(max(n, 0), steps - 1)
+    latents = _renoise(x0, sigmas[n], int(args.seed) + 15485863, torch_mod, gen_device)
+    undo = _start_schedule_at(pipe.scheduler, n)
+    try:
+        out = call_pipe(dict(kw, latents=latents))
+    finally:
+        undo()
+    info["init_video"] = {"path": str(args.init_video), "strength": strength, "skipped_steps": n,
+                          "sigma_start": round(sigmas[n], 4), "s": round(time.perf_counter() - t0, 2)}
+    log(f"Warm start from {Path(args.init_video).name}: skipped {n} of {steps} steps (noise {sigmas[n]:.3f}).")
+    return out
+
+
 def pick_best_draft(call_pipe, pipe, kw, args, torch_mod, gen_device, reset_caches, info):
     """--drafts N: render N candidate latents (seeds seed..seed+N-1), preview 3 frames of each with the tiny
     VAE, score them against the prompt with CLIP, and return the winning seed. The caller then renders that
@@ -5695,6 +5746,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             elif phased:
                 result = run_coarse_to_fine(call_pipe, pipe, call_kwargs, args, torch_mod, spec["res_mult"] if spec else 16,
                                             gen_device, reset_caches, phase_info)
+            elif mode == "ecto" and getattr(args, "init_video", ""):
+                result = run_from_init_video(call_pipe, pipe, call_kwargs, args, torch_mod, gen_device, phase_info, np_mod)
             else:
                 result = call_pipe(call_kwargs)
             if extend_chunks > 0:
@@ -5909,6 +5962,10 @@ def build_parser():
     p.add_argument("--model", required=True)
     p.add_argument("--prompt", required=True)
     p.add_argument("--negative-prompt", default="")
+    p.add_argument("--init-video", default="",
+                   help="Warm start: re-noise this clip and run only the remaining steps with the new prompt (chat edits)")
+    p.add_argument("--init-strength", type=float, default=0.6,
+                   help="Noise level to restart from (0-1): lower keeps more of the init clip")
     p.add_argument("--interpolate", type=int, default=1,
                    help="Multiply the frame rate with motion-compensated in-between frames (ffmpeg minterpolate)")
     p.add_argument("--frame-trade", action="store_true",
