@@ -129,7 +129,7 @@ def main():
             "wan frames snapped to 4k+1 (10->9)": e["frames"] == 9,
             "wan video written": Path(e["saved_path"]).suffix == ".mp4" and Path(e["saved_path"]).stat().st_size > 0,
             "wan cache attached": bool(e["cache"]),
-            "wan per-step timings": len(e["step_ms"]) == 7,
+            "wan per-step timings (first step included)": len(e["step_ms"]) == 8,
             "cpu uses fp32": e["dtype"] == "float32",
             "compare metrics": m.get("ssim_pct") is not None and m.get("psnr_db") is not None,
         }

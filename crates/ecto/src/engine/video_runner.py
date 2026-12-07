@@ -4620,12 +4620,18 @@ def apply_lora_and_scheduler(pipe, diffusers_mod, args):
         sched = diffusers_mod.FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=shift)
         base_set = sched.set_timesteps
 
+        explicit = [float(v) for v in str(getattr(args, "flow_sigmas", "") or "").replace(" ", "").split(",") if v]
+
         def set_timesteps(num_inference_steps=None, device=None, **_kw):
+            if explicit and int(num_inference_steps) == len(explicit):
+                # --flow-sigmas: the distilled model's own noise levels (after the shift), first capped at 0.999
+                raw = [min(sg, 0.999) / (shift - (shift - 1.0) * min(sg, 0.999)) for sg in explicit]
+                return base_set(sigmas=raw, device=device)
             return base_set(sigmas=flow_euler_raw_sigmas(int(num_inference_steps), shift), device=device)
 
         sched.set_timesteps = set_timesteps
         pipe.scheduler = sched
-        return lora_label, f"flow-euler(shift={shift})"
+        return lora_label, f"flow-euler(shift={shift}{', sigmas=' + ','.join(map(str, explicit)) if explicit else ''})"
     if req_sched != "auto" and getattr(pipe, "scheduler", None) is not None:
         sched_map = {
             "unipc": "UniPCMultistepScheduler",
@@ -5015,7 +5021,7 @@ def has_nvenc(ffmpeg_bin: str) -> bool:
         return False
 
 
-def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc: bool = True, interpolate: int = 1):
+def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc: bool = True):
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if not frames_u8:
@@ -5039,9 +5045,6 @@ def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc:
             ffmpeg_bin, "-y", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{w_even}x{h_even}", "-r", str(max(1, fps)), "-i", "-",
-            # --interpolate / --frame-trade: motion-compensated in-between frames (ffmpeg minterpolate)
-            *(["-vf", f"minterpolate=fps={max(1, fps) * interpolate}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"]
-              if interpolate > 1 else []),
             *codec_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out),
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -5054,7 +5057,7 @@ def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc:
         if proc.wait() == 0 and out.exists():
             return str(out)
         if use_nvenc:
-            return write_video(frames_u8, out_path, fps, pil_image_mod, prefer_nvenc=False, interpolate=interpolate)
+            return write_video(frames_u8, out_path, fps, pil_image_mod, prefer_nvenc=False)
 
     gif_path = out if out.suffix.lower() == ".gif" else out.with_suffix(".gif")
     if gif_path != out:
@@ -5821,8 +5824,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     if mode == "ecto" and frames_u8 and (int(getattr(args, "interpolate", 1) or 1) > 1 or getattr(args, "grain", 0) > 0 or getattr(args, "sharpen", 0) > 0):
         t_pp0 = time.perf_counter()
         frames_u8, interp_used = interpolate_frames(frames_u8, int(args.interpolate), args.interpolator, np_mod)
-        if interp_used:
-            fps = fps * int(args.interpolate)
+        if interp_used and not getattr(args, "_frame_traded", False):
+            fps = fps * int(args.interpolate)  # (frame trade keeps the fps: the in-betweens restore the length)
         frames_u8 = finish_frames(frames_u8, float(args.grain), float(args.sharpen), np_mod, pil_image_mod, seed=args.seed)
         pp_s = time.perf_counter() - t_pp0
         gen_s += pp_s
@@ -5833,11 +5836,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     out_file = str(base_out.with_name(f"baseline_{base_out.name}")) if mode == "baseline" else str(base_out)
     t_exp0 = time.perf_counter()
     serve_event("stage", stage="saving")
-    interp = max(1, int(getattr(args, "interpolate", 1) or 1)) if mode == "ecto" else 1
-    fps_in = fps
-    if mode == "ecto" and getattr(args, "frame_trade", False):
-        fps_in, interp = max(1, fps // 2), 2  # half the frames were generated: play them at half rate, fill in
-    saved_path = write_video(frames_u8, out_file, fps_in, pil_image_mod, prefer_nvenc=(device == "cuda"), interpolate=interp)
+    saved_path = write_video(frames_u8, out_file, fps, pil_image_mod, prefer_nvenc=(device == "cuda"))
     export_s = time.perf_counter() - t_exp0
     audio_info = None
     if mode == "ecto" and getattr(args, "audio", "off") == "mmaudio" and is_video:
@@ -5966,10 +5965,8 @@ def build_parser():
                    help="Warm start: re-noise this clip and run only the remaining steps with the new prompt (chat edits)")
     p.add_argument("--init-strength", type=float, default=0.6,
                    help="Noise level to restart from (0-1): lower keeps more of the init clip")
-    p.add_argument("--interpolate", type=int, default=1,
-                   help="Multiply the frame rate with motion-compensated in-between frames (ffmpeg minterpolate)")
     p.add_argument("--frame-trade", action="store_true",
-                   help="Generate about half the frames (about 1/4 of the attention cost) and interpolate back to the same length and fps")
+                   help="Generate about half the frames (about 1/4 of the attention cost) and fill in every other frame (--interpolator) at the same length and fps")
     p.add_argument("--drafts", type=int, default=1,
                    help="Best-of-N: render N seeds, score each against the prompt with CLIP, keep the best (N extra denoises)")
     p.add_argument("--draft-judge", default="", help="CLIP model for --drafts (default openai/clip-vit-base-patch32)")
@@ -6029,7 +6026,7 @@ def build_parser():
                    help="Dynamically adjust token/CFG skipping from live latent velocity")
     p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
-    p.add_argument("--preset", choices=["off", "lightning", "lightning4", "turbo", "fast", "balanced", "quality"], default="off",
+    p.add_argument("--preset", choices=["off", "lightning", "lightning4", "fastwan", "turbo", "fast", "balanced", "quality"], default="off",
                    help="fast = CausVid 8 steps; balanced = CausVid 0.6 + CFG on 3 steps; quality = step skip 0.15 + full VAE (the defaults); fast/balanced use the light VAE")
     p.add_argument("--cfg-steps", type=int, default=0,
                    help="Use CFG only for the first N steps, then one pass per step (0 = every step)")
@@ -6069,6 +6066,8 @@ def build_parser():
     p.add_argument("--scheduler", choices=["auto", "unipc", "euler", "lcm", "dpm", "flow-euler"], default="auto",
                    help="Scheduler override; flow-euler = Euler on the few-step distilled sigma grid (see --flow-shift)")
     p.add_argument("--flow-shift", type=float, default=5.0, help="Sigma shift for --scheduler flow-euler")
+    p.add_argument("--flow-sigmas", default="",
+                   help="Explicit noise levels for --scheduler flow-euler, e.g. 1.0,0.757,0.522 (one per step)")
     p.add_argument("--transformer-weights", default="",
                    help="Replace the denoiser's weights with a distilled checkpoint: file or owner/repo::path.safetensors")
     p.add_argument("--timestep-embedding", choices=["diffusers", "wan"], default="diffusers",
@@ -6110,6 +6109,7 @@ def build_parser():
 
 CAUSVID_LORA = "Kijai/WanVideo_comfy::Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank32.safetensors"
 # Measured on a Kaggle T4 (Wan2.1 1.3B, 832x480x33). Times are denoise-only for 1 GPU.
+FASTWAN_13B = "FastVideo/FastWan2.1-T2V-1.3B-Diffusers::transformer/diffusion_pytorch_model.safetensors"
 STEPBRIDGE_2STEP_LORA = "VisualGenMi/StepBridge-2step-LoRA::smd-wan2.1-1.3b-2step/weights.safetensors"
 STEPBRIDGE_4STEP_DMD2 = "VisualGenMi/StepBridge-4step-bridge::dmd2-wan2.1-1.3b-4step/model.safetensors"
 NONCOMMERCIAL_PRESETS = {"lightning": "StepBridge (CC BY-NC-SA 4.0 per its repository)",
@@ -6134,6 +6134,13 @@ PRESETS = {
         "lora": STEPBRIDGE_2STEP_LORA, "lora_scale": 1.0, "steps": 2, "guidance_scale": 1.0, "nag": "on",
         "scheduler": "flow-euler", "flow_shift": 5.0, "cache": "off", "vae": "full", "text_encoder": "int8",
     },
+    # FastVideo's FastWan 3-step DMD student (Apache-2.0). Distilled with 80% sparse attention (VSA);
+    # here it runs dense, and with Euler between its DMD noise levels (1000, 757, 522): to be checked on a T4.
+    "fastwan": {
+        "transformer_weights": FASTWAN_13B, "steps": 3, "guidance_scale": 1.0, "nag": "on",
+        "scheduler": "flow-euler", "flow_shift": 1.0, "flow_sigmas": "1.0,0.757,0.522",
+        "cache": "off", "vae": "full", "text_encoder": "int8",
+    },
     "lightning4": {  # 4 passes: DMD2 four-step distilled weights (original-Wan timestep embedding)
         "transformer_weights": STEPBRIDGE_4STEP_DMD2, "timestep_embedding": "wan", "steps": 4, "guidance_scale": 1.0, "nag": "on",
         "scheduler": "flow-euler", "flow_shift": 5.0, "cache": "off", "vae": "full", "text_encoder": "int8",
@@ -6148,10 +6155,14 @@ def resolve_frame_trade(args):
     """--frame-trade: halve the generated frames (kept at 4k+1 for Wan) before the run."""
     if not getattr(args, "frame_trade", False) or getattr(args, "_frame_traded", False):
         return
-    f = int(args.frames)
+    f = int(args.frames or 0)
+    if f < 9:
+        log("--frame-trade needs --frames (9 or more); ignoring it.")
+        args.frame_trade = False
+        return
     half = max(4, round(((f - 1) / 2) / 4) * 4) + 1
-    log(f"Frame trade: generating {half} frames instead of {f}, then interpolating x2.")
-    args.frames, args._frame_traded = half, True
+    log(f"Frame trade: generating {half} frames instead of {f}, then interpolating x2 ({args.interpolator}).")
+    args.frames, args._frame_traded, args.interpolate = half, True, 2
 
 
 def resolve_nag(args):
