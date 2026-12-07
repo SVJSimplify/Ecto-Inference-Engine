@@ -111,6 +111,36 @@
   .cmp [role="row"] > * { grid-column: auto; }
   .cmp [role="row"] > [role="rowheader"], .cmp__head > :first-child { grid-column: 1 / -1; }
 }
+/* one look for "Get Ecto": the close's button matches the hero's (the nav's stays one size smaller) */
+.closing__cta .btn--primary { height: 64px; padding-inline: var(--s-6); font-size: var(--t-lead); }
+/* short desktop windows (a 1366x607 laptop, browser zoom): every section and the close keep at least their
+   screens but grow past them instead of laying their last rows over the next (the kit does this up to 1279px) */
+@media (min-width: 1280px) {
+  main > :is(section, .section):not(.hero, .section--hero), footer.closing { height: auto; min-height: calc(var(--h, 1) * 100vh); min-height: calc(var(--h, 1) * 100svh); }
+  :where(main > :is(section, .section):not(.hero, .section--hero), footer.closing) { display: flex; flex-direction: column; }
+  main > :is(section, .section):not(.hero, .section--hero) > :is(.wrap, .container), footer.closing > .wrap { flex: 1 0 auto; height: auto; min-height: 0; }
+}
+@media (min-width: 640px) and (max-height: 820px) {
+  main > :is(.hero, .section--hero) { height: auto; min-height: 100vh; min-height: 100svh; }
+  #speed .app.fill { flex: 0 0 auto; height: 520px; }
+}
+/* the table: rows parted by ground, not rules */
+.cmp [role="row"], .cmp [role="row"].cmp__head { border-bottom: 0; }
+.cmp [role="row"]:nth-child(even) { background: var(--surface); }
+.cmp [role="row"] > :first-child { padding-left: var(--s-4); }
+
+/* page transitions: a soft cross-fade and rise between pages and between sections reached from the nav */
+@view-transition { navigation: auto; }
+::view-transition-old(root) { animation: ecto-out .32s cubic-bezier(.4,0,.2,1) both; }
+::view-transition-new(root) { animation: ecto-in .42s cubic-bezier(.2,0,0,1) both; }
+@keyframes ecto-out { to { opacity: 0; transform: translateY(-12px); filter: blur(2px); } }
+@keyframes ecto-in { from { opacity: 0; transform: translateY(16px); filter: blur(2px); } }
+.nav { view-transition-name: ecto-nav; }
+::view-transition-group(ecto-nav) { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  @view-transition { navigation: none; }
+  ::view-transition-old(root), ::view-transition-new(root) { animation: none; }
+}
 </style>
 </head>
 <body>
@@ -200,7 +230,7 @@
   <section class="section" id="speed" aria-labelledby="speed-h" style="--h: 1">
     <div class="wrap">
       <div class="grid">
-        <h2 id="speed-h" class="span-5">Every job timed to the second</h2>
+        <h2 id="speed-h" class="span-5">Ecto&rsquo;s job queue, timed to the second</h2>
         <div class="span-6 start-7 stack-4">
           <p class="muted">Queue prompts from the command line or over HTTP. Ecto reads the prompt, plans the memory, renders and tells you where each second went.</p>
           <a class="link" href="https://github.com/SVJSimplify/Ecto-Inference-Engine#readme">Read the run guide</a>
@@ -277,11 +307,11 @@
     <div class="wrap">
       <div class="group">
         <div class="section-head">
-          <h2 id="work-h">The GPU work, done for you. <span class="muted">No flags to tune before the first clip.</span></h2>
+          <h2 id="work-h">Ecto does the GPU work for you. <span class="muted">No flags to tune before the first clip.</span></h2>
         </div>
         <div class="grid">
           <article class="card card--row card--open span-6">
-            <h3>Plans memory on its own</h3>
+            <h3>Automatic memory plans</h3>
             <p>Ecto measures your card, then streams layers, shrinks the text encoder and skips repeat steps.</p>
             <div class="panel">
               <div class="stage stage--fade-b"><div class="at-corner" style="--ax:32px;--ay:56px" data-ui-loop>
@@ -304,7 +334,7 @@
             </div>
           </article>
           <article class="card card--row card--open span-6">
-            <h3>Tells you when a clip is ready</h3>
+            <h3>Live job events</h3>
             <p>Every stage streams live over server-sent events, so a script or a page can follow along.</p>
             <div class="panel">
               <div class="stage stage--fade-b"><div class="at-rise fit" style="--fit-max:380px;--ax:32px;--ay:calc(100% - 180px);--ay-sm:calc(100% - 180px)">
@@ -322,12 +352,12 @@
       </div>
       <div class="grid">
         <article class="card card--row card--open span-6">
-          <h3>Splits a queue over every GPU</h3>
+          <h3>One queue for every GPU</h3>
           <p>One worker per card. Two Tesla T4s cut one clip from 176 s to 126 s.</p>
           <div class="panel"><div class="dg" data-diagram='{"layout":"lanes","curve":"curve","alt":"Ecto takes jobs from one queue and runs them on two GPUs at once, each saving its own MP4.","input":{"label":"Job queue","icon":"ui:file-code","meta":"HTTP"},"core":{"label":"ecto serve","icon":"ui:cpu"},"lanes":[{"label":"GPU 0","icon":"ui:microchip","meta":"Tesla T4","done":true},{"label":"GPU 1","icon":"ui:microchip","meta":"Tesla T4","done":true},{"label":"Next job","icon":"ui:file-code","meta":"waits"}],"output":{"label":"MP4 files","icon":"ui:film","done":true}}'></div></div>
         </article>
         <article class="card card--row card--open span-6">
-          <h3>Takes jobs over HTTP</h3>
+          <h3>A local HTTP job API</h3>
           <p>Post a prompt, get an id, fetch the MP4. The model stays loaded between jobs.</p>
           <div class="panel">
             <div class="stage stage--fade-b"><div class="at-rise to-edge" style="--w:400px;--ay:48px">
@@ -339,11 +369,11 @@
                 </div>
                 <pre class="ui-code__pre"><code><span class="ui-code__ln" data-n="1"><span class="f">ecto</span> serve --workers auto</span>
 <span class="ui-code__ln" data-n="2"><span class="c"># queue a clip</span></span>
-<span class="ui-code__ln is-mark" data-n="3" data-note="Returns a job id at once."><span class="f">curl</span> localhost:7432/v1/video/jobs \</span>
-<span class="ui-code__ln" data-n="4">  -d <span class="n">'{"prompt": "a red fox in snow",</span></span>
+<span class="ui-code__ln is-mark" data-n="3" data-note="Returns a job id at once."><span class="f">curl</span> :7432/v1/video/jobs \</span>
+<span class="ui-code__ln" data-n="4">  -d <span class="n">'{"prompt": "red fox",</span></span>
 <span class="ui-code__ln" data-n="5"><span class="n">       "preset": "balanced"}'</span></span>
 <span class="ui-code__ln" data-n="6"><span class="c"># follow every step live</span></span>
-<span class="ui-code__ln" data-n="7" data-note="Streams progress as it happens."><span class="f">curl</span> -N localhost:7432/v1/video/events</span></code></pre>
+<span class="ui-code__ln" data-n="7" data-note="Streams progress as it happens."><span class="f">curl</span> -N :7432/v1/video/events</span></code></pre>
                 <div class="ui-code__hint" data-code-hint><span class="ui-dot"></span><span data-code-text>Job queued: fox.mp4, balanced.</span></div>
               </div>
             </div></div>
@@ -357,7 +387,7 @@
     <div class="wrap">
       <div class="grid">
         <div class="span-5 stack-5">
-          <h2 id="memory-h">Runs on 4 GB of video memory</h2>
+          <h2 id="memory-h">Ecto on 4 GB graphics cards</h2>
           <p class="t-lead">When a model does not fit, Ecto moves each layer onto the card just before it is needed. You keep the card you have.</p>
           <div class="stack-2">
             <p>12 GB and 8 GB: 158 seconds a clip</p>
@@ -425,12 +455,12 @@
   <section class="section" id="faq" aria-labelledby="faq-h" style="--h: 1">
     <div class="wrap">
       <div class="grid">
-        <div class="span-4 stack-4">
+        <div class="span-5 stack-4">
           <h2 id="faq-h">Questions</h2>
           <p class="muted">Anything else, open an issue on GitHub.</p>
           <a class="link" href="https://github.com/SVJSimplify/Ecto-Inference-Engine/issues">Ask on GitHub</a>
         </div>
-        <div class="faq span-7 start-6">
+        <div class="faq span-6 start-7">
           <div class="faq__item"><h3>Which GPUs does Ecto run on?</h3><p>NVIDIA cards with 4 GB of video memory or more. Every number here is from a Tesla T4, a 2018 card.</p></div>
           <div class="faq__item"><h3>Which models can it run?</h3><p>Wan 2.1 1.3B, Wan 2.2 TI2V-5B and VACE for editing and extending clips.</p></div>
           <div class="faq__item"><h3>Does the speed cost quality?</h3><p>A little. Defaults keep 80% likeness to a plain run. Turn step skipping off for the exact plain result.</p></div>
@@ -475,5 +505,22 @@
 <script type="module" src="assets/motion/motion.js"></script>
 <script type="module" src="assets/layout/layout.js"></script>
 <script type="module" src="assets/diagrams/mount.js"></script>
+<script>
+/* in-page nav: jump to a section inside a view transition, so a nav link plays the same cross-fade as a page change */
+(() => {
+  if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  document.addEventListener('click', e => {
+    const a = e.target.closest('a[href^="#"]');
+    if (!a || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    const id = a.getAttribute('href').slice(1), el = id ? document.getElementById(id) : null;
+    if (!el) return;
+    e.preventDefault();
+    document.startViewTransition(() => {
+      el.scrollIntoView({ behavior: 'instant', block: 'start' });
+      history.pushState(null, '', '#' + id);
+    });
+  });
+})();
+</script>
 </body>
 </html>
