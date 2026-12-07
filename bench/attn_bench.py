@@ -22,6 +22,8 @@ import time
 import torch
 import torch.nn.functional as F
 
+sys.stdout.reconfigure(line_buffering=True)  # print line by line even when piped (| grep ...)
+
 HEADS, HEAD_DIM = 12, 128
 FRAME_TOKENS = 30 * 52  # 832x480 latent: (480/8/2) x (832/8/2) patches per latent frame
 
@@ -122,11 +124,15 @@ def bench_size(n_tokens, device, dtype, window_frames):
     ref = None
     rows = []
     for name, fn, comparable in candidates(q, k, v, device, n_tokens, window_frames):
+        t0 = time.time()
+        print(f"  timing {name} ...", end="", flush=True)  # Flex variants compile first (~1 min each)
         try:
             ms, out = timed(fn, device)
         except Exception as exc:
+            print(f" unavailable ({time.time() - t0:.0f}s)", flush=True)
             rows.append({"kernel": name, "error": str(exc).splitlines()[0][:110]})
             continue
+        print(f" {ms:.1f} ms ({time.time() - t0:.0f}s incl. compile)", flush=True)
         if name == "sdpa_mem_efficient":
             ref = out.float()
         rows.append({"kernel": name, "ms": round(ms, 2), "tflops": round(flops / ms / 1e9, 1), "_out": out if comparable else None})
