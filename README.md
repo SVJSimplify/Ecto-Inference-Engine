@@ -152,6 +152,10 @@ curl -N localhost:7432/v1/video/events        # live progress (server-sent event
 | `--cache calibrated` | **Experimental, not yet measured on a T4.** Skip rule tuned per model: a calibration run (computes every step) records how much the output really changes for a given first-block change at each point of the schedule; later runs skip until the *estimated* accumulated drift reaches `--cache-threshold`. The first run on a new model calibrates itself; `--cache calibrate` adds more prompts to the calibration |
 | `--quantize w8a8` | **Experimental, not yet measured on a T4.** The video model's matrix multiplies run int8 x int8 on tensor cores (sm_75+), weights per output row, activations per token; halves the model's VRAM. Only speeds up the linear layers; on Wan most of the time is attention, so expect a modest end-to-end gain. Fastest with `--compile` (the quantize steps get fused) |
 | `--profile` | Profiles 3 denoising steps after warm-up and splits GPU time into attention / matmul / other (norms, elementwise) / copies, with the top kernels |
+| `--coarse-steps N` (`--coarse-scale 0.5`) | **Experimental.** Low resolution first: the first N steps (where only the layout forms) run at half size; their clean-video estimate is enlarged, re-noised and the rest runs at full size |
+| `--refine-steps K` (`--refine-strength`, `--refine-guidance`, `--refine-draft-scale`) | **Experimental.** Draft and refine: a few-step draft (optionally at half size), then K steps of the ORIGINAL model (weights restored) from noise level `strength`, with full guidance |
+| `--sparse-attn local\|learned` (`--sparse-window`, `--sparse-anchor`, `--sparse-dense-steps`, `--sparse-keep`) | **Experimental.** Sparse self-attention built from the normal fast kernel on frame chunks (FlexAttention/Triton ran 14x slower than PyTorch's kernel on a T4). `local`: nearby latent frames + the first frame; `learned`: per-layer frame pattern measured on the last dense step |
+| `--prune-heads 0.1` | **Experimental.** Skip the least important 10% of self-attention heads (by weight norms) |
 | `--lora owner/repo::file.safetensors --lora-scale` | Fuse a LoRA (e.g. CausVid) |
 | `--cfg-steps N` | Classifier-free guidance only for the first N steps, one pass per step after |
 | `--upscale 2 --upscaler esrgan\|lanczos` | Generate at half width/height and upscale to the requested size (~4x fewer tokens, much faster, softer detail). `esrgan` = Real-ESRGAN compact (BSD-3, ~5 MB, auto-download) |
@@ -240,3 +244,24 @@ local-window *sparse* FlexAttention as a preview of what sparse attention could 
 > **Licensing note:** the `lightning` / `lightning4` weights come from StepBridge. Their Hugging Face card says
 > Apache-2.0 but the project repository says CC BY-NC-SA 4.0, so Ecto treats them as non-commercial and logs a
 > notice when they are used. Ecto does not include StepBridge code; it only downloads the weights on request.
+
+
+### Is it Ecto or the benchmark? `bench/doctor.py`
+
+`python bench/doctor.py --real --bench /kaggle/working/overnight` checks, bottom-up: GPU memory and leftover
+processes, PyTorch/CUDA/Triton (fp16 matmul TFLOPS, int8 matmul, attention), RAM/disk/temp, a full Ecto run on a
+tiny random model on the GPU, 2 steps of the real model, and the failed overnight rounds, then names the first
+layer that fails. `bench/attn_bench.py` runs every attention kernel in its own process with a time limit and prints
+the stack of any kernel that hangs.
+
+### Serving on several GPUs
+
+`ecto serve --workers auto` starts one video worker per GPU (each pinned with `CUDA_VISIBLE_DEVICES`); queued jobs go
+to whichever worker is free, so two T4s finish two videos at a time. `--workers 1` (default) keeps one worker that can
+use both GPUs for one video.
+
+### int8 attention on Turing
+
+`bash bench/install_sage_sm75.sh` builds a community SM75 port of SageAttention (unverified; its notes say it may not
+beat the stock kernel). Measure with `python bench/attn_bench.py --only sdpa_mem_efficient,sageattn_int8`, use with
+`--attn sage`.

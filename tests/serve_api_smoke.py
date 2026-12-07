@@ -50,7 +50,8 @@ def main():
         env = dict(os.environ, ECTO_HOME=str(tmp / "home"), ECTO_VIDEO_RUNNER=str(ROOT / "crates/ecto/src/engine/video_runner.py"),
                    ECTO_PYTHON=sys.executable)
         binary = ROOT / "target" / "debug" / "ecto"
-        srv = subprocess.Popen([str(binary), "serve", "--port", str(PORT), "--model", str(wan)], env=env,
+        srv = subprocess.Popen([str(binary), "serve", "--port", str(PORT), "--model", str(wan),
+                                "--workers", os.environ.get("ECTO_TEST_WORKERS", "1")], env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
             for _ in range(120):

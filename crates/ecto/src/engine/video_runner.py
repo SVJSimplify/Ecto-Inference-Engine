@@ -1224,6 +1224,10 @@ def ecto_attention_patch(torch_mod, sparse=None, pruner=None):
             return out
         return inner(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **kw)
 
+    try:  # Python control flow (frame chunks, step checks): keep it out of torch.compile graphs
+        patched = torch_mod.compiler.disable(patched)
+    except Exception:
+        pass
     F.scaled_dot_product_attention = patched
     try:
         yield
@@ -1308,15 +1312,26 @@ class BaseWeights:
         tr = pipe.transformer
         named = dict(tr.named_parameters())
         named.update(dict(tr.named_buffers()))
+        restored, missing = 0, []
         with torch_mod.no_grad():
             for k, src in self.params.items():
                 p = named.get(k)
+                if p is None and "." in k:  # a LoRA loaded through peft renames x.weight -> x.base_layer.weight
+                    mod, _, leaf = k.rpartition(".")
+                    p = named.get(f"{mod}.base_layer.{leaf}")
                 if p is None:
+                    missing.append(k)
                     continue
+                restored += 1
                 p.data.copy_(src)
                 host = getattr(p, "_ecto_host", None)  # low-VRAM streamer keeps a pinned host copy
                 if host is not None and host is not p.data:
                     host.copy_(src)
+        if self.params:
+            log(f"Refine: original weights restored ({restored}/{len(self.params)} tensors"
+                f"{'; not found: ' + ', '.join(missing[:3]) if missing else ''}).")
+            if missing:
+                raise RuntimeError(f"refine could not restore {len(missing)} original weights; refusing to refine with a mixed model")
         if self.proj is not None and not self.proj_had_forward:
             self.proj.__dict__.pop("forward", None)  # back to diffusers' timestep embedding
         pipe.scheduler = self.scheduler

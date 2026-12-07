@@ -96,6 +96,18 @@ STAGES = {
         # CUDA graphs (record the model once, replay it): plain and few-step.
         ("plain_cudagraphs", ["--mode", "balanced", "--cache", "off", "--compile", "reduce-overhead"], True),
         ("lightning4_cudagraphs", ["--mode", "balanced", "--preset", "lightning4", "--compile", "reduce-overhead"], True),
+        # New methods (#1 low-res first, #2 draft+refine, #3 sparse attention, #5 static-token skip, #7 head pruning).
+        ("coarse6_defaults", ["--mode", "balanced", "--coarse-steps", "6"], True),
+        ("coarse2_lightning4", ["--mode", "balanced", "--preset", "lightning4", "--coarse-steps", "2"], True),
+        ("refine2_lightning", ["--mode", "balanced", "--preset", "lightning", "--refine-steps", "2"], True),
+        ("refine2_lightning_halfdraft", ["--mode", "balanced", "--preset", "lightning", "--refine-steps", "2",
+                                         "--refine-draft-scale", "0.5"], True),
+        ("sparse_local_defaults", ["--mode", "balanced", "--sparse-attn", "local"], True),
+        ("sparse_learned_defaults", ["--mode", "balanced", "--sparse-attn", "learned"], True),
+        ("sparse_local_81_frames", ["--mode", "balanced", "--frames", "81", "--sparse-attn", "local"], False),
+        ("sparse_local_lightning4", ["--mode", "balanced", "--preset", "lightning4", "--sparse-attn", "local"], True),
+        ("motion_merge_defaults", ["--mode", "balanced", "--motion-merge", "auto"], True),
+        ("prune10_defaults", ["--mode", "balanced", "--prune-heads", "0.1"], True),
         ("profile_81_frames", ["--mode", "balanced", "--frames", "81", "--cache", "off", "--steps", "8", "--profile"], False),
     ]),
     "B": (TI2V5, [
@@ -336,7 +348,8 @@ def summarize(out, final=False):
             m = d.get("ecto") or {}
             sim = ssim_pct(ref, sd / f"{label}.mp4") if compare and ref.is_file() else None
             notes = []
-            for key in ("upscale", "post", "audio", "text_encoder", "vram_limit_gb", "cache", "step_skip", "quantize", "compile", "steps", "lora"):
+            for key in ("upscale", "post", "audio", "text_encoder", "vram_limit_gb", "cache", "step_skip", "quantize", "compile", "steps",
+                        "phases", "sparse_attn", "head_pruning", "motion_merge", "lora"):
                 if m.get(key):
                     v = m[key]
                     if key == "profile" or (isinstance(v, dict) and "attention_pct" in v):

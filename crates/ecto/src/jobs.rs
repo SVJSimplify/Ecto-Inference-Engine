@@ -51,6 +51,31 @@ pub struct JobManager {
     pub outputs_dir: PathBuf,
     jobs_dir: PathBuf,
     default_model: String,
+    /// One worker per entry; Some(i) pins that worker to GPU i (CUDA_VISIBLE_DEVICES).
+    worker_gpus: Vec<Option<usize>>,
+}
+
+/// GPUs visible to this machine (via nvidia-smi); 0 when there is no NVIDIA driver.
+pub fn count_gpus() -> usize {
+    std::process::Command::new("nvidia-smi")
+        .arg("-L")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.starts_with("GPU ")).count())
+        .unwrap_or(0)
+}
+
+/// "1" (default), "auto" (one per GPU) or a number. More than one worker pins each to its own GPU.
+pub fn worker_gpus(spec: &str) -> Vec<Option<usize>> {
+    let gpus = count_gpus();
+    let n = match spec.trim() {
+        "auto" => gpus.max(1),
+        s => s.parse::<usize>().unwrap_or(1).max(1),
+    };
+    if n == 1 {
+        vec![None]
+    } else {
+        (0..n).map(|i| if gpus > 0 { Some(i % gpus) } else { None }).collect()
+    }
 }
 
 /// A parsed worker stdout/stderr line.
@@ -99,6 +124,10 @@ struct Worker {
 
 impl JobManager {
     pub fn new(default_model: &str) -> Arc<Self> {
+        Self::with_workers(default_model, vec![None])
+    }
+
+    pub fn with_workers(default_model: &str, worker_gpus: Vec<Option<usize>>) -> Arc<Self> {
         let home = ecto_home_dir();
         let outputs_dir = home.join("outputs");
         let jobs_dir = home.join("jobs");
@@ -113,6 +142,7 @@ impl JobManager {
             outputs_dir,
             jobs_dir,
             default_model: resolve_model_alias(default_model).to_string(),
+            worker_gpus: if worker_gpus.is_empty() { vec![None] } else { worker_gpus },
         })
     }
 
@@ -207,7 +237,7 @@ impl JobManager {
         self.jobs_dir.join(format!("{}.cancel", id))
     }
 
-    async fn spawn_worker(&self) -> Result<Worker, String> {
+    async fn spawn_worker(&self, gpu: Option<usize>) -> Result<Worker, String> {
         let script = ensure_runner_script()?;
         let python = std::env::var("ECTO_PYTHON").unwrap_or_else(|_| pick_python_bin().to_string());
         let mut cmd = Command::new(&python);
@@ -220,6 +250,10 @@ impl JobManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(g) = gpu {
+            // Each worker owns one GPU: two T4s = two videos at once instead of one split video.
+            cmd.env("CUDA_VISIBLE_DEVICES", g.to_string());
+        }
         if std::env::var_os("PYTORCH_CUDA_ALLOC_CONF").is_none() {
             cmd.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
         }
@@ -282,14 +316,29 @@ impl JobManager {
         }
     }
 
-    /// Runs forever: takes queued jobs and feeds them to the worker, restarting it if it dies.
+    /// Runs forever: one loop per worker (per GPU when several), each taking the next queued job.
     pub async fn run(self: Arc<Self>) {
+        let gpus = self.worker_gpus.clone();
+        if gpus.len() > 1 {
+            println!("[ecto serve] {} workers: {:?}", gpus.len(), gpus);
+        }
+        let mut handles = Vec::new();
+        for gpu in gpus {
+            handles.push(tokio::spawn(self.clone().worker_loop(gpu)));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+
+    /// Takes queued jobs and feeds them to this loop's worker, restarting it if it dies.
+    async fn worker_loop(self: Arc<Self>, gpu: Option<usize>) {
         let mut worker: Option<Worker> = None;
         loop {
             let id = self.next_job().await;
             if worker.is_none() {
                 self.update(&id, "progress", |j| j.stage = Some("starting worker".into())).await;
-                match self.spawn_worker().await {
+                match self.spawn_worker(gpu).await {
                     Ok(w) => worker = Some(w),
                     Err(e) => {
                         self.update(&id, "error", |j| {
@@ -425,5 +474,13 @@ mod tests {
         assert_eq!(parse_worker_line("[ecto video] hello"), WorkerMsg::Log("[ecto video] hello".into()));
         // malformed JSON after a tag is kept as a log line, not dropped
         assert!(matches!(parse_worker_line("ECTO_JOB_DONE {broken"), WorkerMsg::Log(_)));
+    }
+
+    #[test]
+    fn worker_count_spec() {
+        assert_eq!(worker_gpus("1"), vec![None]);
+        assert_eq!(worker_gpus("garbage"), vec![None]);
+        assert_eq!(worker_gpus("2").len(), 2);
+        assert!(!worker_gpus("auto").is_empty());
     }
 }

@@ -29,6 +29,9 @@ enum Commands {
         /// Model the video worker starts with (jobs may pass their own "model")
         #[arg(long, default_value = "wan-1.3b")]
         model: String,
+        /// Video workers: 1, "auto" (one per GPU, each pinned to its GPU) or a number
+        #[arg(long, default_value = "1")]
+        workers: String,
         #[arg(long, default_value_t = true)]
         headless: bool,
         #[arg(long, default_value = "auto")]
@@ -228,13 +231,14 @@ async fn main() {
             port,
             host,
             model,
+            workers,
             headless,
             gpu,
         } => {
             let runtime = Arc::new(
                 EctoRuntime::init(headless, gpu, TierBudget::new(16.0, 32.0, 5.5)).await,
             );
-            server::serve_http_on(runtime, &host, port, &model).await;
+            server::serve_http_on(runtime, &host, port, &model, &workers).await;
         }
         Commands::Pull { source, token, all } => {
             let resolved_token = token.or_else(|| std::env::var("HF_TOKEN").ok());

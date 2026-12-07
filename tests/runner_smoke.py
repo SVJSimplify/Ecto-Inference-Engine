@@ -175,6 +175,33 @@ def main():
             (_iio.imread(tmp / "few_a.mp4") == _iio.imread(tmp / "few_b.mp4")).all())
         checks["plain A/B LoRA fused directly and changes the video"] = bool(fc["ecto"].get("lora")) and not bool(
             (_iio.imread(tmp / "few_a.mp4") == _iio.imread(tmp / "few_c.mp4")).all())
+        nb = ["--frames", "17", "--width", "128", "--height", "128", "--steps", "8", "--cache", "off", "--seed", "3"]
+        n0 = run(wan, tmp / "nm_a.mp4", *nb)
+        n1 = run(wan, tmp / "nm_b.mp4", *nb, "--coarse-steps", "3")
+        checks["#1 low-res first: coarse phase at half size, full-size output"] = (
+            (n1["ecto"].get("phases") or {}).get("coarse", {}).get("size") == "64x64" and n1["ecto"]["width"] == 128)
+        n2 = run(wan, tmp / "nm_c.mp4", *nb, "--sparse-attn", "local")
+        sa2 = n2["ecto"].get("sparse_attn") or {}
+        checks["#3 sparse local: sparse calls after dense warm-up, <100% pairs"] = (
+            sa2.get("sparse_calls", 0) > 0 and sa2.get("dense_calls", 0) > 0 and (sa2.get("kept_pair_pct") or 100) < 100)
+        n3 = run(wan, tmp / "nm_d.mp4", *nb, "--sparse-attn", "local", "--sparse-window", "10")
+        checks["#3 sparse with a window covering all frames == dense (pixel-identical)"] = bool(
+            (_iio.imread(tmp / "nm_a.mp4") == _iio.imread(tmp / "nm_d.mp4")).all())
+        n4 = run(wan, tmp / "nm_e.mp4", *nb, "--sparse-attn", "learned", "--sparse-keep", "0.6")
+        checks["#3 sparse learned: pattern learned per layer"] = (n4["ecto"].get("sparse_attn") or {}).get("learned_layers", 0) > 0
+        n5 = run(wan, tmp / "nm_f.mp4", *nb[:-4], "--cache", "fbc", "--compile", "default", "--sparse-attn", "local")
+        checks["#3 sparse + per-block compile + step cache run together"] = (
+            (n5["ecto"].get("sparse_attn") or {}).get("sparse_calls", 0) > 0 and (n5["ecto"].get("compile") or "").startswith("default"))
+        n6 = run(wan, tmp / "nm_g.mp4", *nb, "--prune-heads", "0.25")
+        checks["#7 head pruning: heads skipped, video changes"] = (
+            (n6["ecto"].get("head_pruning") or {}).get("pruned_heads", 0) > 0
+            and not bool((_iio.imread(tmp / "nm_a.mp4") == _iio.imread(tmp / "nm_g.mp4")).all()))
+        n7 = run(wan, tmp / "nm_h.mp4", *nb, "--steps", "2", "--guidance-scale", "1", "--scheduler", "flow-euler",
+                 "--lora", str(tmp / "plain_lora" / "weights.safetensors"), "--refine-steps", "2", "--refine-draft-scale", "0.5")
+        ph7 = n7["ecto"].get("phases") or {}
+        checks["#2 draft (half size, LoRA) + refine (original weights, CFG): full-size output"] = (
+            ph7.get("draft", {}).get("size") == "64x64" and ph7.get("refine", {}).get("base_model") is True
+            and n7["ecto"]["width"] == 128)
         checks["--profile: time split adds up to ~100%"] = abs(sum(pr["ecto"]["profile"][k] for k in ("attention_pct", "matmul_pct", "other_pct", "copy_pct")) - 100) < 1
         taew = os.environ.get("ECTO_TAEW21", "")
         if taew and Path(taew).is_file():
@@ -236,6 +263,10 @@ def main():
         la, lb = _make_lora(tmp / "lora_a", 1), _make_lora(tmp / "lora_b", 2)
         lm = run(wan, tmp / "wan_lora2.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--lora", f"{la},{lb}", "--lora-scale", "1.0,0.5")
         checks["two LoRAs with separate strengths fused"] = (lm["ecto"].get("lora") or "").count("@") == 2
+        rf = run(wan, tmp / "wan_lora_refine.mp4", "--frames", "9", "--steps", "2", "--cache", "off", "--guidance-scale", "1",
+                 "--lora", str(la), "--refine-steps", "2")
+        checks["#2 refine restores ALL original weights after a peft (diffusers) LoRA"] = (
+            (rf["ecto"].get("phases") or {}).get("refine", {}).get("base_model") is True)
         pp = run(wan, tmp / "wan_pp.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--interpolate", "2", "--grain", "0.3", "--sharpen", "0.5")
         checks["flow interpolation x2: 17 frames at 32 fps"] = (pp["ecto"].get("post") or {}).get("interpolator") == "flow" and pp["ecto"]["fps"] == 32
         t8 = run(wan, tmp / "wan_te8.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--prompt-cache", "off", "--text-encoder", "int8")

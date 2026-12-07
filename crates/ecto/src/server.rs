@@ -86,11 +86,11 @@ pub fn video_router(jobs: Arc<JobManager>) -> Router {
 }
 
 pub async fn serve_http(runtime: Arc<EctoRuntime>, port: u16) {
-    serve_http_on(runtime, "0.0.0.0", port, "Wan-AI/Wan2.1-T2V-1.3B-Diffusers").await
+    serve_http_on(runtime, "0.0.0.0", port, "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "1").await
 }
 
-pub async fn serve_http_on(runtime: Arc<EctoRuntime>, host: &str, port: u16, default_model: &str) {
-    let jobs = JobManager::new(default_model);
+pub async fn serve_http_on(runtime: Arc<EctoRuntime>, host: &str, port: u16, default_model: &str, workers: &str) {
+    let jobs = JobManager::with_workers(default_model, crate::jobs::worker_gpus(workers));
     tokio::spawn(jobs.clone().run());
     let app = Router::new()
         .route("/v1/ecto/health", get(health))
