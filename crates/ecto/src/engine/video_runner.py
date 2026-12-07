@@ -4345,7 +4345,10 @@ class StageTimer:
         self.adaptive_precision = adaptive_precision
         self.throttle = throttle
         self.totals = {}
+        self.ends = {}
         self.step_marks = []
+        # Few-step runs: sync each step so per-step times are exact (2-8 syncs cost nothing).
+        self.sync_steps = sync_steps or total_steps <= 8
         self.orig_fp16_red = getattr(torch_mod.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", True) if self.cuda else True
 
     def sync(self):
@@ -4363,7 +4366,8 @@ class StageTimer:
             t0 = time.perf_counter()
             out = fn(*a, **kw)
             self.sync()
-            self.totals[stage] = self.totals.get(stage, 0.0) + time.perf_counter() - t0
+            self.ends[stage] = time.perf_counter()
+            self.totals[stage] = self.totals.get(stage, 0.0) + self.ends[stage] - t0
             return out
 
         setattr(obj, attr, timed)
@@ -5505,8 +5509,16 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             gen_s += audio_info["seconds"]
 
     step_ms = []
-    if len(timer.step_marks) >= 2:
-        step_ms = [round((b - a) * 1000.0, 1) for a, b in zip(timer.step_marks, timer.step_marks[1:])]
+    if timer.step_marks:
+        # The first step is timed from the end of text encoding, so one-time warm-up costs show up there.
+        t_first = timer.ends.get("text_encode_s")
+        marks = ([t_first] if t_first is not None and t_first < timer.step_marks[0] else []) + timer.step_marks
+        step_ms = [round((b - a) * 1000.0, 1) for a, b in zip(marks, marks[1:])]
+        if len(step_ms) >= 2 and len(step_ms) <= 64:
+            rest = sorted(step_ms[1:])[len(step_ms[1:]) // 2]
+            note = (f" -> step 1 is {step_ms[0] / max(rest, 1.0):.1f}x a normal step: one-time warm-up"
+                    if step_ms[0] > 2.0 * rest else "")
+            log(f"Step times (s): {', '.join(f'{x / 1000:.1f}' for x in step_ms)}{note}")
     encode_s = timer.totals.get("text_encode_s", 0.0)
     decode_s = timer.totals.get("vae_decode_s", 0.0)
     denoise_s = max(0.0, gen_s - encode_s - decode_s)
@@ -5823,6 +5835,12 @@ def main():
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    # Keep torch.compile results on disk so the next run (or the next serve worker) skips recompiling.
+    ecto_home = Path(os.environ.get("ECTO_HOME", Path.home() / ".ecto"))
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(ecto_home / "cache" / "inductor"))
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+    os.environ.setdefault("TRITON_CACHE_DIR", str(ecto_home / "cache" / "triton"))
     import diffusers
     import numpy as np
     import torch
