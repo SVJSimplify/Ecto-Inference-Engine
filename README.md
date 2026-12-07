@@ -99,8 +99,8 @@ python ~/.ecto/repo/crates/ecto/src/engine/video_runner.py \
 
 | Preset | What it sets | Look |
 |---|---|---|
-| `lightning` | **Experimental, not yet measured on a T4. Non-commercial weights.** 2 model passes in total (2 steps, no CFG) with the StepBridge SMD two-step student LoRA on the base model, Euler on the distilled sigma grid, light VAE | fastest drafts; quality to be blind-tested |
-| `lightning4` | **Experimental, not yet measured on a T4. Non-commercial weights.** 4 passes with the StepBridge DMD2 four-step distilled weights (original-Wan timestep embedding) | fast drafts, likely better than `lightning` |
+| `lightning` | **Experimental, not yet measured on a T4. Non-commercial weights.** 2 model passes in total (2 steps, no CFG) with the StepBridge SMD two-step student LoRA on the base model, Euler on the distilled sigma grid, full VAE (T4 test: the full VAE, not a refine pass, gave the quality jump; `--vae tiny` for previews) | fastest; quality to be blind-tested |
+| `lightning4` | **Experimental, not yet measured on a T4. Non-commercial weights.** 4 passes with the StepBridge DMD2 four-step distilled weights (original-Wan timestep embedding), full VAE | fast, likely better prompt-following than `lightning` |
 | `turbo` | `fast` at half width/height, then Real-ESRGAN x2 upscale. T4: 39 s on a new prompt with the full text encoder; ~14 s with a cached prompt | previews/drafts; softer, upscaler look |
 | `fast` | CausVid LoRA 0.95, 8 steps, no CFG, light VAE | sharpest, glossy/CG on natural scenes |
 | `balanced` | CausVid LoRA 0.6, 8 steps, CFG 1.5 on the first 3 steps only, light VAE | natural, recommended |

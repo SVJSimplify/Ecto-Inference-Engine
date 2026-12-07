@@ -5764,11 +5764,11 @@ PRESETS = {
     # project's repository says CC BY-NC-SA 4.0, so Ecto treats them as NON-COMMERCIAL.
     "lightning": {  # 2 model passes total (2 steps, no CFG): SMD student LoRA on the base model
         "lora": STEPBRIDGE_2STEP_LORA, "lora_scale": 1.0, "steps": 2, "guidance_scale": 1.0,
-        "scheduler": "flow-euler", "flow_shift": 5.0, "cache": "off", "vae": "tiny", "text_encoder": "int8",
+        "scheduler": "flow-euler", "flow_shift": 5.0, "cache": "off", "vae": "full", "text_encoder": "int8",
     },
     "lightning4": {  # 4 passes: DMD2 four-step distilled weights (original-Wan timestep embedding)
         "transformer_weights": STEPBRIDGE_4STEP_DMD2, "timestep_embedding": "wan", "steps": 4, "guidance_scale": 1.0,
-        "scheduler": "flow-euler", "flow_shift": 5.0, "cache": "off", "vae": "tiny", "text_encoder": "int8",
+        "scheduler": "flow-euler", "flow_shift": 5.0, "cache": "off", "vae": "full", "text_encoder": "int8",
     },
     "quality": {  # T4, 1 GPU: FBC 0.15 + compile + full fp16 VAE = 169 s at 99.2% SSIM vs plain (= the defaults)
         "cache": "fbc", "cache_threshold": 0.15, "vae": "full", "compile": "auto",
