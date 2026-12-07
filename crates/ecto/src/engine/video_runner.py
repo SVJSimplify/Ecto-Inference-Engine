@@ -3828,7 +3828,14 @@ def _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype):
         if not cache_path.is_file():
             return None
         # Verify the cached prompt tensor file loads cleanly before skipping text_encoder shards.
-        torch_mod.load(str(cache_path), map_location="cpu", weights_only=True)
+        loaded = torch_mod.load(str(cache_path), map_location="cpu", weights_only=True)
+        # A refine pass runs with guidance: it needs negative embeds a no-guidance cache entry lacks.
+        needs_neg = float(getattr(args, "guidance_scale", 0) or 0) > 1.0 or (
+            int(getattr(args, "refine_steps", 0) or 0) > 0 and float(getattr(args, "refine_guidance", 0) or 0) > 1.0)
+        if needs_neg and isinstance(loaded, tuple) and len(loaded) in (2, 4) and loaded[1 if len(loaded) == 2 else 2] is None:
+            neg_path, _ = _neg_prompt_cache_path(args.model, pipe_name, dtype, args)
+            if not neg_path.is_file():
+                return None
         skip = {attr: None for attr in TEXT_ENCODER_ATTRS if attr in cfg}
         return skip or None
     except Exception:
@@ -3852,6 +3859,31 @@ class PromptEmbeddingCache:
         self.neg_cache_path, self.neg_key = _neg_prompt_cache_path(model_ref, pipe_name, dtype, args)
         self.cache_dir = self.cache_path.parent
 
+    def _with_negative(self, loaded, kw):
+        """A cache entry written by a no-guidance run (e.g. a few-step draft) holds no negative embeds.
+        When this call needs them (guidance on, e.g. a refine pass), fill them from the negative cache,
+        or return None so the caller encodes for real."""
+        if not kw.get("do_classifier_free_guidance") or not isinstance(loaded, tuple) or len(loaded) not in (2, 4):
+            return loaded
+        neg_i = 1 if len(loaded) == 2 else 2
+        if loaded[neg_i] is not None:
+            return loaded
+        try:
+            if self.neg_cache_path.is_file():
+                neg = self.torch.load(str(self.neg_cache_path), map_location="cpu", weights_only=True)
+                if isinstance(neg, dict) and neg.get("negative_prompt_embeds") is not None:
+                    out = list(loaded)
+                    out[neg_i] = neg["negative_prompt_embeds"]
+                    if len(out) == 4:
+                        if neg.get("negative_prompt_attention_mask") is None:
+                            return None
+                        out[3] = neg["negative_prompt_attention_mask"]
+                    self.neg_hit = True
+                    return tuple(out)
+        except Exception:
+            pass
+        return None
+
     def install(self):
         orig_encode = getattr(self.pipe, "encode_prompt", None)
         if orig_encode is None:
@@ -3870,6 +3902,9 @@ class PromptEmbeddingCache:
             if cache.cache_path.is_file():
                 try:
                     loaded = cache.torch.load(str(cache.cache_path), map_location="cpu", weights_only=True)
+                    loaded = cache._with_negative(loaded, kw)
+                    if loaded is None:
+                        raise LookupError("cached prompt has no negative embeds and this call needs them")
                     cache.hit = True
                     _update_prompt_index(
                         cache.cache_dir,

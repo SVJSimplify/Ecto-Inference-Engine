@@ -296,6 +296,17 @@ def main():
         checks["resident plan pins execution device to the GPU"] = (
             fp._execution_device == torch.device("cuda") and isinstance(fp, _FakePipe) and type(fp).__mro__.count(_FakePipe) == 1
         )
+        class _NegCache(vr.PromptEmbeddingCache):
+            def __init__(self, path):
+                self.torch, self.neg_hit, self.neg_cache_path = torch, False, path
+        _nc = _NegCache(Path(tempfile.mkdtemp()) / "neg.pt")
+        _pos = torch.ones(1, 4)
+        _miss = _nc._with_negative((_pos, None), {"do_classifier_free_guidance": True})
+        torch.save({"negative_prompt_embeds": torch.zeros(1, 4)}, _nc.neg_cache_path)
+        _fill = _nc._with_negative((_pos, None), {"do_classifier_free_guidance": True})
+        checks["prompt cache: a guidance call never gets a draft entry without negative embeds"] = (
+            _miss is None and _fill is not None and _fill[1] is not None
+        )
         checks["memory plan counts int8 buffers (1 MiB layer)"] = abs(vr.module_gb(q) * vr.GB - (1024 * 1024 + 1024 * 2)) < 1
         up = run(wan, tmp / "wan_up.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--width", "64", "--height", "64",
                  "--upscale", "2", "--upscaler", "lanczos")
