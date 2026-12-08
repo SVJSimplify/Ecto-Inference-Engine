@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
-import { api, type Job, type JobRequest } from "./engine";
+import { useCallback, useMemo, useState } from "react";
+import { api, engineUrl, type Job, type JobRequest } from "./engine";
 import { useEngine } from "./useEngine";
 import { useUpdater, restartNow } from "./updater";
+import { useKaggleLink } from "./kaggleLink";
 import { TitleBar } from "./components/TitleBar";
 import { Create } from "./screens/Create";
 import { Library } from "./screens/Library";
@@ -21,6 +22,10 @@ export function App() {
   const [prompt, setPrompt] = useState("");
   const { status, profile, jobs, upsert } = useEngine(String(engineKey));
   const { state: update, checkNow } = useUpdater();
+  const [linkKey, setLinkKey] = useState(0);
+  const onKaggle = useCallback(() => setEngineKey((k) => k + 1), []);
+  useKaggleLink(onKaggle, linkKey);
+  const onKaggleEngine = /trycloudflare\.com/.test(engineUrl());
 
   const list = useMemo(() => [...jobs.values()].sort((a, b) => b.created_ms - a.created_ms), [jobs]);
 
@@ -32,7 +37,11 @@ export function App() {
   };
 
   const statusText =
-    status === "ready" ? (profile?.gpu ? profile.gpu : "Engine ready") : status === "connecting" ? "Starting engine…" : "Engine stopped";
+    status === "ready"
+      ? `${onKaggleEngine ? "Kaggle · " : ""}${profile?.gpu ?? "Engine ready"}`
+      : status === "connecting"
+        ? onKaggleEngine ? "Connecting to Kaggle…" : "Starting engine…"
+        : onKaggleEngine ? "Kaggle session ended" : "Engine stopped";
 
   return (
     <div className="app">
@@ -81,7 +90,13 @@ export function App() {
           />
         )}
         {tab === "settings" && (
-          <Settings profile={profile} update={update} checkNow={checkNow} onEngineChange={() => setEngineKey((k) => k + 1)} />
+          <Settings
+            profile={profile}
+            update={update}
+            checkNow={checkNow}
+            onEngineChange={() => setEngineKey((k) => k + 1)}
+            onLinkChange={() => setLinkKey((k) => k + 1)}
+          />
         )}
       </main>
     </div>

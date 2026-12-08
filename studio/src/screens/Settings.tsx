@@ -2,15 +2,19 @@ import { useEffect, useState } from "react";
 import { engineUrl, isDesktop, setEngineUrl, type Profile } from "../engine";
 import type { UpdateState } from "../updater";
 import { restartNow } from "../updater";
+import { kaggleCell, linkCode, newLinkCode, unlink } from "../kaggleLink";
 
 interface Props {
   profile: Profile | null;
   update: UpdateState;
   checkNow: () => void;
   onEngineChange: () => void;
+  onLinkChange: () => void;
 }
 
-export function Settings({ profile, update, checkNow, onEngineChange }: Props) {
+export function Settings({ profile, update, checkNow, onEngineChange, onLinkChange }: Props) {
+  const [code, setCode] = useState(linkCode());
+  const [copied, setCopied] = useState(false);
   const [url, setUrl] = useState(engineUrl());
   const [version, setVersion] = useState("");
   const [saved, setSaved] = useState(false);
@@ -55,6 +59,59 @@ export function Settings({ profile, update, checkNow, onEngineChange }: Props) {
           <input className="input" value={url} placeholder="http://127.0.0.1:7432" onChange={(e) => setUrl(e.target.value)} />
           <button className="btn btn--ghost" type="submit">{saved ? "Saved" : "Use this"}</button>
         </form>
+      </section>
+
+      <section className="set">
+        <h2>Kaggle</h2>
+        {code ? (
+          <>
+            <p className="hint">
+              Linked. Run this cell in your Kaggle notebook (Internet on). Each time it runs, Studio switches to it by
+              itself within about 20 seconds. Keep this cell private: it works like a password.
+            </p>
+            <pre className="cell mono">{kaggleCell(code)}</pre>
+            <div className="row">
+              <button
+                className="btn btn--ghost"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(kaggleCell(code));
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1400);
+                }}
+              >
+                {copied ? "Copied" : "Copy cell"}
+              </button>
+              <button
+                className="btn btn--ghost"
+                onClick={() => {
+                  unlink();
+                  setCode(null);
+                  setEngineUrl("");
+                  setUrl(engineUrl());
+                  onLinkChange();
+                  onEngineChange();
+                }}
+              >
+                Unlink and use this computer
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <p className="hint">Make clips on Kaggle's free GPUs. Link once; every new Kaggle session connects by itself.</p>
+            <div className="row">
+              <button
+                className="btn btn--ghost"
+                onClick={() => {
+                  setCode(newLinkCode());
+                  onLinkChange();
+                }}
+              >
+                Link Kaggle
+              </button>
+            </div>
+          </>
+        )}
       </section>
 
       {isDesktop && (

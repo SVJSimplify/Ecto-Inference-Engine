@@ -245,6 +245,10 @@ h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
 .set h2 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
 .set .row { margin-top: 12px; }
 .set__v { color: var(--ink); margin: 0; }
+.cell {
+  margin: 12px 0 0; padding: 12px 14px; border-radius: var(--r); background: var(--bg-2); border: 1px solid var(--line);
+  white-space: pre-wrap; word-break: break-all; color: var(--ink); line-height: 1.55;
+}
 
 @media (max-width: 900px) {
   .create { grid-template-columns: 1fr; overflow-y: auto; }

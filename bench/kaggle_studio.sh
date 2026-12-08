@@ -17,7 +17,17 @@ nohup ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7432 > ~/tunne
 for i in $(seq 1 40); do url=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' ~/tunnel.log | head -1); [ -n "$url" ] && break; sleep 1; done
 if [ -z "${url:-}" ]; then echo "Tunnel did not start:"; tail -20 ~/tunnel.log; exit 1; fi
 echo
-echo "Paste this into Ecto Studio > Settings > Where clips are made:"
-echo "   $url"
+if [ -n "${ECTO_LINK:-}" ]; then
+  # Hand the address to the linked desktop app (it checks this private channel every 20 s).
+  if curl -sf -m 15 -d "$url" "https://ntfy.sh/ecto-${ECTO_LINK}" >/dev/null; then
+    echo "Sent to your Ecto Studio. It switches to this Kaggle GPU within about 20 seconds."
+  else
+    echo "Could not reach the link service. Paste this into Studio > Settings > Where clips are made:"
+    echo "   $url"
+  fi
+else
+  echo "Paste this into Ecto Studio > Settings > Where clips are made:"
+  echo "   $url"
+fi
 echo
 echo "Keep this notebook running while you make clips. Engine log: ~/ecto_serve.log"
