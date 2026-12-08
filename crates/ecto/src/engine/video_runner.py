@@ -1550,54 +1550,130 @@ def run_from_init_video(call_pipe, pipe, kw, args, torch_mod, gen_device, info, 
     return out
 
 
+# ---------------------------------------------------------------- judges
+
+DEFAULT_JUDGE = "google/siglip-so400m-patch14-384"  # Apache-2.0; much stronger zero-shot than CLIP B/32
+
+
+class Judge:
+    """Scores frames against the prompt and against unwanted concepts with a SigLIP (or CLIP) model.
+    SigLIP gives an absolute match probability per image-text pair (sigmoid), so "is there a person?" is a
+    yes/no reading rather than a ranking. score = prompt match - strongest unwanted concept."""
+
+    def __init__(self, torch_mod, model_id: str, local_only: bool = False):
+        from transformers import AutoModel, AutoProcessor
+
+        self.torch = torch_mod
+        self.dev = "cuda" if torch_mod.cuda.is_available() else "cpu"
+        self.dtype = torch_mod.float16 if self.dev == "cuda" else torch_mod.float32
+        self.proc = AutoProcessor.from_pretrained(model_id, local_files_only=local_only)
+        self.model = AutoModel.from_pretrained(model_id, torch_dtype=self.dtype, local_files_only=local_only).to(self.dev).eval()
+        self.siglip = "siglip" in str(getattr(self.model.config, "model_type", "")).lower()
+        self._text = {}
+
+    def _text_feats(self, texts):
+        key = tuple(texts)
+        if key not in self._text:
+            kw = dict(padding="max_length", max_length=64) if self.siglip else dict(padding=True, max_length=77)
+            tok = self.proc(text=list(texts), return_tensors="pt", truncation=True, **kw).to(self.dev)
+            with self.torch.inference_mode():
+                f = self.model.get_text_features(**tok).float()
+            self._text[key] = f / f.norm(dim=-1, keepdim=True)
+        return self._text[key]
+
+    def probs(self, images_u8, texts):
+        """(n_images, n_texts) match readings in [0, 1]."""
+        pix = self.proc(images=list(images_u8), return_tensors="pt")["pixel_values"].to(self.dev, self.dtype)
+        with self.torch.inference_mode():
+            f = self.model.get_image_features(pixel_values=pix).float()
+        f = f / f.norm(dim=-1, keepdim=True)
+        cos = f @ self._text_feats(texts).T
+        if self.siglip:
+            return self.torch.sigmoid(cos * self.model.logit_scale.exp().float() + self.model.logit_bias.float())
+        return (cos * 100.0).softmax(dim=-1) if len(texts) > 1 else cos  # CLIP: relative only
+
+    def judge(self, images_u8, prompt: str, unwanted):
+        texts = [str(prompt)] + [f"a photo of {u}" for u in unwanted]
+        p = self.probs(images_u8, texts)
+        match = float(p[:, 0].mean())
+        worst = float(p[:, 1:].mean(0).max()) if len(unwanted) else 0.0
+        worst_name = unwanted[int(p[:, 1:].mean(0).argmax())] if len(unwanted) else ""
+        return {"match": round(match, 4), "unwanted": round(worst, 4), "unwanted_what": worst_name,
+                "score": round(match - worst, 4)}
+
+    def close(self):
+        del self.model
+        if self.torch.cuda.is_available():
+            self.torch.cuda.empty_cache()
+
+
+def unwanted_concepts(negative_prompt: str):
+    """Things to keep out (from the negative prompt), minus pure quality words like 'blurry'."""
+    quality_words = {w.strip() for w in NAG_BASE_NEGATIVE.split(",")}
+    out = []
+    for w in str(negative_prompt or "").split(","):
+        w = w.strip()
+        if w and w not in quality_words and w not in out:
+            out.append(w)
+    return out[:8]
+
+
+def _preview_frames(x0, decode_ntchw, dec, torch_mod, n=3):
+    """A few RGB frames (uint8 HWC) from a clean-latent estimate, via the tiny VAE."""
+    t = x0.shape[2]
+    pick = sorted({0, t // 2, t - 1})[:n]
+    with torch_mod.inference_mode():
+        dec.to(x0.device, torch_mod.float16 if x0.is_cuda else torch_mod.float32)
+        z = x0[:, :, pick].to(next(dec.parameters()).dtype).transpose(1, 2)  # NTCHW, normalized latents
+        rgb = decode_ntchw(z)  # [0,1]
+        frames = rgb.reshape(-1, *rgb.shape[2:]).float().clamp(0, 1)
+    return [(f.permute(1, 2, 0).cpu().numpy() * 255).astype("uint8") for f in frames]
+
+
 def pick_best_draft(call_pipe, pipe, kw, args, torch_mod, gen_device, reset_caches, info):
-    """--drafts N: render N candidate latents (seeds seed..seed+N-1), preview 3 frames of each with the tiny
-    VAE, score them against the prompt with CLIP, and return the winning seed. The caller then renders that
-    seed normally, so the output equals a plain run with that seed. Worth it when the denoise is cheap
-    (few-step presets); costs N extra denoises."""
+    """--drafts N with early rejection: run each seed only for its first k steps, preview the model's
+    clean-video estimate with the tiny VAE, judge it (prompt match minus unwanted concepts) and return the
+    winner's seed plus its latents at step k, so the final render resumes from there instead of restarting.
+    Rejecting a seed costs k steps, not a whole clip."""
     n = int(args.drafts)
+    steps = int(kw.get("num_inference_steps") or args.steps)
+    k = int(getattr(args, "draft_steps", 0) or 0) or max(1, min(3, round(steps * 0.1)))
+    k = max(1, min(k, steps - 1)) if steps > 1 else 1
     t0 = time.perf_counter()
     dec, decode_ntchw = build_taew21_decoder(torch_mod, _taew21_path(args, getattr(args, "local_files_only", False)))
-    from transformers import CLIPModel, CLIPProcessor
-
-    clip_id = getattr(args, "draft_judge", "") or "openai/clip-vit-base-patch32"
-    proc = CLIPProcessor.from_pretrained(clip_id)
-    dev = "cuda" if torch_mod.cuda.is_available() else "cpu"
-    dt = torch_mod.float16 if dev == "cuda" else torch_mod.float32
-    clip = CLIPModel.from_pretrained(clip_id, torch_dtype=dt).to(dev).eval()
-    with torch_mod.inference_mode():
-        txt = proc(text=[str(args.prompt)], return_tensors="pt", padding=True, truncation=True, max_length=77).to(dev)
-        tfeat = clip.get_text_features(**txt)
-        tfeat = tfeat / tfeat.norm(dim=-1, keepdim=True)
-    scores = []
+    judge = Judge(torch_mod, getattr(args, "draft_judge", "") or DEFAULT_JUDGE, getattr(args, "local_files_only", False))
+    unwanted = unwanted_concepts(getattr(args, "negative_prompt", ""))
+    prev_cb = kw.get("callback_on_step_end")
+    cands = []
     for i in range(n):
         seed = int(args.seed) + i
         reset_caches()
-        out = call_pipe(dict(kw, output_type="latent", generator=torch_mod.Generator(device=gen_device).manual_seed(seed)))
-        lat = out.frames if hasattr(out, "frames") else out[0]
-        t = lat.shape[2]
-        pick = sorted({0, t // 2, t - 1})
-        with torch_mod.inference_mode():
-            dec.to(lat.device, torch_mod.float16 if lat.is_cuda else torch_mod.float32)
-            z = lat[:, :, pick].to(next(dec.parameters()).dtype).transpose(1, 2)  # NTCHW, normalized latents
-            rgb = decode_ntchw(z)  # [0,1]
-            frames = rgb.reshape(-1, *rgb.shape[2:]).float().clamp(0, 1)
-            imgs = [(f.permute(1, 2, 0).cpu().numpy() * 255).astype("uint8") for f in frames]
-            pix = proc(images=imgs, return_tensors="pt").to(dev)
-            ifeat = clip.get_image_features(pixel_values=pix["pixel_values"].to(dt))
-            ifeat = ifeat / ifeat.norm(dim=-1, keepdim=True)
-            score = float((ifeat @ tfeat.T).float().mean())
-        scores.append(round(score, 4))
-        log(f"Draft {i + 1}/{n}: seed {seed}, prompt match {score:.4f}")
-    del clip, dec
-    if torch_mod.cuda.is_available():
-        torch_mod.cuda.empty_cache()
-    best = int(args.seed) + max(range(n), key=lambda i: scores[i])
-    info["drafts"] = {"n": n, "scores": scores, "picked_seed": best, "s": round(time.perf_counter() - t0, 2)}
-    log(f"Best draft: seed {best} (scores {scores}); rendering it.")
-    reset_caches()
-    return best
+        box, undo = _x0_capture(pipe, torch_mod)
 
+        def stop_after(p, j, t, cbk):
+            out = prev_cb(p, j, t, cbk) if prev_cb else cbk
+            if j >= k - 1:
+                p._interrupt = True
+            return out
+
+        try:
+            out = call_pipe(dict(kw, output_type="latent", callback_on_step_end=stop_after,
+                                 generator=torch_mod.Generator(device=gen_device).manual_seed(seed)))
+        finally:
+            undo()
+        lat = out.frames if hasattr(out, "frames") else out[0]
+        verdict = judge.judge(_preview_frames(box["x0"], decode_ntchw, dec, torch_mod), args.prompt, unwanted)
+        cands.append((verdict["score"], seed, lat, verdict))
+        extra = f", unwanted '{verdict['unwanted_what']}' {verdict['unwanted']:.2f}" if unwanted else ""
+        log(f"Draft {i + 1}/{n}: seed {seed}, prompt match {verdict['match']:.3f}{extra} (after {k} of {steps} steps)")
+    judge.close()
+    del dec
+    best = max(cands, key=lambda c: c[0])
+    info["drafts"] = {"n": n, "judged_after_steps": k, "picked_seed": best[1], "judge": getattr(args, "draft_judge", "") or DEFAULT_JUDGE,
+                      "verdicts": [dict(c[3], seed=c[1]) for c in cands], "s": round(time.perf_counter() - t0, 2)}
+    log(f"Best draft: seed {best[1]} (score {best[0]:.3f}); finishing it from step {k}.")
+    reset_caches()
+    return best[1], best[2], k
 
 def run_draft_and_refine(call_pipe, pipe, kw, args, torch_mod, diffusers_mod, res_mult, gen_device, reset_caches,
                          base_weights, info):
@@ -4828,6 +4904,38 @@ def set_conditioning(pipe, call_kwargs, cond_frames, total_frames: int, width: i
 # ---------------------------------------------------------------- post-processing
 
 
+def quality_report(frames_u8, np_mod, max_frames: int = 17):
+    """Cheap, model-free checks on the finished frames: sharpness (variance of the Laplacian), burnt or
+    crushed pixels, colour saturation, and frame-to-frame jumps (flicker or cuts). Returns numbers plus
+    plain-language warnings; thresholds are conservative so a warning means something is likely wrong."""
+    if not frames_u8:
+        return None
+    idx = np_mod.linspace(0, len(frames_u8) - 1, min(max_frames, len(frames_u8))).round().astype(int)
+    fr = np_mod.stack([frames_u8[i] for i in idx]).astype(np_mod.float32)
+    gray = fr @ np_mod.array([0.299, 0.587, 0.114], dtype=np_mod.float32)
+    lap = (-4 * gray[:, 1:-1, 1:-1] + gray[:, :-2, 1:-1] + gray[:, 2:, 1:-1] + gray[:, 1:-1, :-2] + gray[:, 1:-1, 2:])
+    sharp = float(lap.reshape(len(fr), -1).var(axis=1).mean())
+    clipped = float(((fr >= 254) | (fr <= 1)).all(axis=-1).mean())
+    mx, mn = fr.max(axis=-1), fr.min(axis=-1)
+    sat = float(np_mod.where(mx > 0, (mx - mn) / np_mod.maximum(mx, 1e-6), 0).mean())
+    diffs = np_mod.abs(np_mod.diff(np_mod.stack([f.astype(np_mod.float32) for f in frames_u8]).mean(axis=-1), axis=0)).mean(axis=(1, 2))
+    med = float(np_mod.median(diffs)) if len(diffs) else 0.0
+    jumps = [int(i) + 1 for i, d in enumerate(diffs) if med > 0 and d > 4.0 * med and d > 8.0]
+    warn = []
+    if clipped > 0.05:
+        warn.append(f"{100 * clipped:.0f}% of pixels are pure white or black (burnt or crushed)")
+    if sat > 0.75:
+        warn.append(f"very saturated colours (mean saturation {sat:.2f})")
+    if sharp < 15.0:
+        warn.append(f"soft image (sharpness {sharp:.0f}); try --vae full or light, or a higher-step preset")
+    if jumps:
+        warn.append(f"sudden change at frame {', '.join(map(str, jumps[:5]))} (flicker or a cut)")
+    if med < 0.3 and len(frames_u8) > 8:
+        warn.append("almost no motion")
+    return {"sharpness": round(sharp, 1), "clipped_pct": round(100 * clipped, 2), "saturation": round(sat, 3),
+            "motion": round(med, 2), "jumps": jumps, "warnings": warn}
+
+
 def interpolate_frames(frames_u8, factor: int, method: str, np_mod):
     """Insert factor-1 frames between each pair. 'flow' warps both neighbours along OpenCV DIS optical
     flow and blends them (motion-aware); 'blend' cross-fades (cheap, ghosts on fast motion)."""
@@ -5777,8 +5885,10 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 for cal in step_cal_ctrls:
                     cal.states, cal._base, cal._step = {}, None, None
 
+            draft_resume, draft_k = None, 0
             if mode == "ecto" and int(getattr(args, "drafts", 1) or 1) > 1 and extend_chunks == 0:
-                best_seed = pick_best_draft(call_pipe, pipe, call_kwargs, args, torch_mod, gen_device, reset_caches, phase_info)
+                best_seed, draft_resume, draft_k = pick_best_draft(call_pipe, pipe, call_kwargs, args, torch_mod,
+                                                                   gen_device, reset_caches, phase_info)
                 call_kwargs["generator"] = torch_mod.Generator(device=gen_device).manual_seed(best_seed)
             if phased and int(getattr(args, "refine_steps", 0) or 0) > 0:
                 result = run_draft_and_refine(call_pipe, pipe, call_kwargs, args, torch_mod, diffusers_mod,
@@ -5788,6 +5898,12 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                                             gen_device, reset_caches, phase_info)
             elif mode == "ecto" and getattr(args, "init_video", ""):
                 result = run_from_init_video(call_pipe, pipe, call_kwargs, args, torch_mod, gen_device, phase_info, np_mod)
+            elif draft_resume is not None:
+                undo_start = _start_schedule_at(pipe.scheduler, draft_k)
+                try:
+                    result = call_pipe(dict(call_kwargs, latents=draft_resume))
+                finally:
+                    undo_start()
             else:
                 result = call_pipe(call_kwargs)
             if extend_chunks > 0:
@@ -5858,6 +5974,25 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         upscale_info = {"factor": up_factor, "method": up_method, "generated": f"{gen_hw[0]}x{gen_hw[1]}", "upscale_s": round(upscale_s, 2)}
 
     post_info = None
+    quality_info = None
+    if mode == "ecto" and frames_u8 and getattr(args, "quality_check", "on") != "off":
+        try:
+            quality_info = quality_report(frames_u8, np_mod)
+            if getattr(args, "judge", "off") == "final":
+                pick = [frames_u8[0], frames_u8[len(frames_u8) // 2], frames_u8[-1]]
+                jd = Judge(torch_mod, getattr(args, "draft_judge", "") or DEFAULT_JUDGE, getattr(args, "local_files_only", False))
+                quality_info["judge"] = jd.judge(pick, args.prompt, unwanted_concepts(getattr(args, "negative_prompt", "")))
+                jd.close()
+                j = quality_info["judge"]
+                if j.get("unwanted_what") and j["unwanted"] >= 0.5:
+                    quality_info["warnings"].append(f"'{j['unwanted_what']}' appears although it was not wanted ({j['unwanted']:.2f})")
+            q = quality_info
+            log(f"Quality check: sharpness {q['sharpness']}, burnt/crushed {q['clipped_pct']}%, saturation {q['saturation']}, "
+                f"motion {q['motion']}" + (f", prompt match {q['judge']['match']:.3f}" if "judge" in q else ""))
+            for w in q["warnings"]:
+                log(f"Quality warning: {w}")
+        except Exception as exc:
+            log(f"Quality check skipped ({str(exc).splitlines()[0][:120]})")
     if mode == "ecto" and frames_u8 and (int(getattr(args, "interpolate", 1) or 1) > 1 or getattr(args, "grain", 0) > 0 or getattr(args, "sharpen", 0) > 0):
         t_pp0 = time.perf_counter()
         frames_u8, interp_used = interpolate_frames(frames_u8, int(args.interpolate), args.interpolator, np_mod)
@@ -5950,6 +6085,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "vram_limit_gb": getattr(args, "vram_limit", 0.0) or None,
         "upscale": upscale_info,
         "post": post_info,
+        "quality": quality_info,
         "audio": audio_info,
         "cache_predicted_steps": sum(x.predicted for x in extrap_ctrls) if extrap_ctrls else None,
         "asymmetric_cfg": args.asymmetric_cfg if asym_wrapper else "off",
@@ -6006,7 +6142,13 @@ def build_parser():
                    help="Generate about half the frames (about 1/4 of the attention cost) and fill in every other frame (--interpolator) at the same length and fps")
     p.add_argument("--drafts", type=int, default=1,
                    help="Best-of-N: render N seeds, score each against the prompt with CLIP, keep the best (N extra denoises)")
-    p.add_argument("--draft-judge", default="", help="CLIP model for --drafts (default openai/clip-vit-base-patch32)")
+    p.add_argument("--draft-judge", default="", help=f"Judge model for --drafts (SigLIP or CLIP; default {DEFAULT_JUDGE})")
+    p.add_argument("--quality-check", choices=["on", "off"], default="on",
+                   help="Model-free checks on the finished frames (sharpness, burnt pixels, saturation, jumps)")
+    p.add_argument("--judge", choices=["off", "final"], default="off",
+                   help="final: also score the finished clip against the prompt and unwanted concepts (SigLIP)")
+    p.add_argument("--draft-steps", type=int, default=0,
+                   help="Steps each draft runs before it is judged (0 = about 10%% of the steps, 1-3)")
     p.add_argument("--nag", choices=["off", "on"], default="off",
                    help="Normalized Attention Guidance: negative prompts for few-step runs (guidance 1) at ~+12%%/step")
     p.add_argument("--nag-scale", type=float, default=5.0, help="NAG extrapolation (1 = off)")
