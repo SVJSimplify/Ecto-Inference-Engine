@@ -91,16 +91,15 @@ Windows (native) is not supported yet.
 ## Usage
 
 ```bash
-# Generate with the CLI
-ecto pull Wan-AI/Wan2.1-T2V-1.3B-Diffusers
-ecto run wan-1.3b --prompt "A sailboat crossing calm fjord waters at dawn" --output out.mp4
-
-# Or call the runtime directly (presets, newest options)
-python ~/.ecto/repo/crates/ecto/src/engine/video_runner.py \
-  --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
-  --prompt "A sailboat crossing calm fjord waters at dawn" \
-  --preset balanced --output out.mp4
+ecto doctor                                   # once: measures this PC, writes ~/.ecto/profile.json
+ecto run "A sailboat crossing calm fjord waters at dawn" --preset fast --size 720p --seconds 3 --output out.mp4
+ecto run ltx "A red fox in snow"              # another model: MODEL PROMPT
+ecto edit out.mp4 "the same fjord at night"   # warm-start edit (--strength 0.6)
+ecto run "A red fox in snow" -- --drafts 4 --nag-scale 4   # any runner option after --
+ecto run "A red fox in snow" --explain        # show the plan, don't generate
 ```
+
+Presets for people: `draft` (= `lightning`), `fast`, `balanced`, `best` (= `quality`); the runner's own names work too. Only options you set are passed to the runner, so presets fill in the rest. The old form `ecto run wan-1.3b --prompt "..."` still works, and the runner can be called directly (`python ~/.ecto/repo/crates/ecto/src/engine/video_runner.py --model ... --prompt ...`).
 
 ### Presets (Wan2.1 T2V 1.3B)
 

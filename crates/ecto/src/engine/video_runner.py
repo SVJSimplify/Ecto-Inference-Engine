@@ -920,6 +920,18 @@ def resolve_shape(args, spec):
     if spec is None:
         return args.frames, args.height, args.width, None
     h, w = spec["default_hw"]
+    size = str(getattr(args, "size", "") or "").lower()
+    if size and args.height <= 0 and args.width <= 0:
+        # Human sizes keep the model's aspect; 1080p renders at half size and upscales x2 (Wan was trained small).
+        target = {"360p": 360, "480p": 480, "540p": 544, "720p": 720, "1080p": 1088}.get(size)
+        if target:
+            if target >= 1080 and int(getattr(args, "upscale", 1) or 1) <= 1:
+                args.upscale = 2
+            args.height = target
+            args.width = int(round(target * w / h))
+    if float(getattr(args, "seconds", 0) or 0) > 0 and args.frames <= 0:
+        fps = args.fps if args.fps > 0 else spec["fps"]
+        args.frames = int(round(float(args.seconds) * fps)) + 1
     height = snap_dim(args.height, spec["res_mult"]) if args.height > 0 else h
     width = snap_dim(args.width, spec["res_mult"]) if args.width > 0 else w
     frames = snap_frames(args.frames, spec["frame_mult"]) if args.frames > 0 else spec["default_frames"]
@@ -1026,6 +1038,121 @@ def supports_sage_auto(hw) -> bool:
     return hw.get("device") == "cuda" and cc is not None and cc[0] >= 8
 
 
+# ---------------------------------------------------------------- doctor: per-PC profile
+
+GPU_FAMILIES = [  # (min compute capability, family, notes)
+    ((12, 0), "blackwell", "bf16, FP8/FP4; FlashAttention via SDPA"),
+    ((9, 0), "hopper", "bf16, FP8; FlashAttention-3 class kernels"),
+    ((8, 9), "ada", "bf16, FP8 weights; SageAttention 2"),
+    ((8, 0), "ampere", "bf16; FlashAttention-2 via SDPA; SageAttention INT8"),
+    ((7, 5), "turing", "fp16 tensor cores, no bf16; memory-efficient SDPA; optional fa-turing; int8 matmul"),
+    ((7, 0), "volta", "fp16 tensor cores; needs PyTorch <= 2.14 (CUDA 12.6 wheels)"),
+    ((6, 0), "pascal", "slow fp16 on consumer cards: fp32 maths; needs PyTorch <= 2.14 (CUDA 12.6 wheels)"),
+    ((0, 0), "maxwell-or-older", "fp32 maths; needs PyTorch <= 2.14 (CUDA 12.6 wheels); draft preset at low resolution"),
+]
+
+
+def _bench_ms(torch_mod, fn, reps: int = 5) -> float:
+    fn()
+    torch_mod.cuda.synchronize()
+    t = time.perf_counter()
+    for _ in range(reps):
+        fn()
+    torch_mod.cuda.synchronize()
+    return (time.perf_counter() - t) / reps * 1000.0
+
+
+def run_doctor(torch_mod, out_path: Path) -> dict:
+    """`ecto doctor`: what this PC is and what is fast on it, measured in about a minute. Writes
+    ~/.ecto/profile.json, which `--attn auto` reads to pick the fastest working attention kernel."""
+    import platform
+
+    prof = {"created": time.strftime("%Y-%m-%d %H:%M:%S"), "torch": torch_mod.__version__,
+            "python": platform.python_version(), "os": platform.platform()}
+    try:
+        import psutil
+
+        prof["ram_gb"] = round(psutil.virtual_memory().total / 1e9, 1)
+    except Exception:
+        pass
+    if not torch_mod.cuda.is_available():
+        mps = getattr(torch_mod.backends, "mps", None)
+        prof["device"] = "mps" if (mps and mps.is_available()) else "cpu"
+        prof["advice"] = ["No CUDA GPU found: expect minutes per clip; use --preset draft --size 360p."]
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(prof, indent=2))
+        return prof
+    F = torch_mod.nn.functional
+    cc = torch_mod.cuda.get_device_capability(0)
+    fam = next(f for f in GPU_FAMILIES if cc >= f[0])
+    props = torch_mod.cuda.get_device_properties(0)
+    prof.update(device="cuda", gpu=props.name, gpus=torch_mod.cuda.device_count(), cc=f"{cc[0]}.{cc[1]}",
+                family=fam[1], family_notes=fam[2], vram_gb=round(props.total_memory / 1e9, 1),
+                bf16=bool(torch_mod.cuda.is_bf16_supported()) and cc >= (8, 0))
+    bench = {}
+    n = 4096
+    for name, dt in [("fp32", torch_mod.float32), ("fp16", torch_mod.float16)] + ([("bf16", torch_mod.bfloat16)] if prof["bf16"] else []):
+        a = torch_mod.randn(n, n, device="cuda", dtype=dt)
+        ms = _bench_ms(torch_mod, lambda: a @ a)
+        bench[f"matmul_{name}_tflops"] = round(2 * n ** 3 / (ms / 1000) / 1e12, 1)
+    try:
+        a8 = torch_mod.randint(-8, 8, (n, n), device="cuda", dtype=torch_mod.int8)
+        ms = _bench_ms(torch_mod, lambda: torch_mod._int_mm(a8, a8))
+        bench["matmul_int8_tops"] = round(2 * n ** 3 / (ms / 1000) / 1e12, 1)
+    except Exception:
+        bench["matmul_int8_tops"] = None
+    # attention at Wan 1.3B's real shape: 33 frames at 832x480 = 14,040 tokens, 12 heads of 128
+    dt = torch_mod.float16
+    q = torch_mod.randn(1, 12, 14040, 128, device="cuda", dtype=dt)
+    attn = {"sdpa": _bench_ms(torch_mod, lambda: F.scaled_dot_product_attention(q, q, q), reps=3)}
+    ref = F.scaled_dot_product_attention(q, q, q).float()
+    try:
+        from sageattention import sageattn
+
+        o = sageattn(q, q, q, tensor_layout="HND", is_causal=False)
+        if float((o.float() - ref).norm() / ref.norm()) < 0.05:
+            attn["sage"] = _bench_ms(torch_mod, lambda: sageattn(q, q, q, tensor_layout="HND", is_causal=False), reps=3)
+    except Exception:
+        pass
+    try:
+        sys.path.insert(0, str(Path(os.environ.get("ECTO_HOME", Path.home() / ".ecto")) / "tools" / "flash-attention-turing"))
+        from flash_attention_interface import flash_attn_func
+
+        qt = q.transpose(1, 2).contiguous()
+        o = flash_attn_func(qt, qt, qt).transpose(1, 2)
+        if float((o.float() - ref).norm() / ref.norm()) < 0.01:
+            attn["fa-turing"] = _bench_ms(torch_mod, lambda: flash_attn_func(qt, qt, qt), reps=3)
+    except Exception:
+        pass
+    bench["attention_ms_14k_tokens"] = {k: round(v, 1) for k, v in attn.items()}
+    best = min(attn, key=attn.get)
+    prof["best_attn"] = best
+    prof["bench"] = bench
+    vram = prof["vram_gb"]
+    advice = [f"Attention: {best} is fastest here ({attn[best]:.0f} ms per call at 14k tokens)."]
+    if vram < 6:
+        advice.append("Under 6 GB: use --preset draft (or fast) at 480p or lower; Ecto streams the model from RAM.")
+    elif vram < 12:
+        advice.append("6-12 GB: all presets fit at 480p; 720p works with streaming.")
+    else:
+        advice.append("12 GB or more: all presets; 720p and 1080p (upscaled) are fine.")
+    if fam[1] in ("volta", "pascal", "maxwell-or-older"):
+        advice.append("This GPU needs PyTorch 2.14 or older: newer PyTorch wheels no longer support it.")
+    if prof["gpus"] > 1:
+        advice.append(f"{prof['gpus']} GPUs: use `ecto serve --workers auto` to run one clip per GPU.")
+    prof["advice"] = advice
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(prof, indent=2))
+    return prof
+
+
+def load_profile() -> dict:
+    try:
+        return json.loads((Path(os.environ.get("ECTO_HOME", Path.home() / ".ecto")) / "profile.json").read_text())
+    except Exception:
+        return {}
+
+
 @contextmanager
 def fast_attention_context(torch_mod, hw, attn_mode: str):
     """Prefer SageAttention INT8 (Ampere+ sm_80+, or explicit --attn sage) with safe CUDA SDPA fallback."""
@@ -1039,6 +1166,11 @@ def fast_attention_context(torch_mod, hw, attn_mode: str):
     orig_sdpa = F.scaled_dot_product_attention
     active_label = "sdpa"
 
+    if attn_mode == "auto":
+        prof = load_profile()
+        if prof.get("best_attn") in ("fa-turing", "sage") and prof.get("gpu") == hw.get("name"):
+            attn_mode = prof["best_attn"]  # measured fastest by `ecto doctor` on this GPU
+            log(f"Attention: {attn_mode} (fastest in this PC's ecto doctor profile).")
     if attn_mode == "auto" and not supports_sage_auto(hw):
         cc = hw.get("cc")
         if cc is not None:
@@ -6160,6 +6292,9 @@ def build_parser():
     p.add_argument("--width", type=int, default=0)
     p.add_argument("--height", type=int, default=0)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--doctor", action="store_true", help="Measure this PC and write ~/.ecto/profile.json, then exit")
+    p.add_argument("--size", default="", help="360p | 480p | 540p | 720p | 1080p (keeps the model's aspect; 1080p upscales x2)")
+    p.add_argument("--seconds", type=float, default=0.0, help="Clip length; sets --frames from the model's fps")
     p.add_argument("--guidance-scale", type=float, default=0.0, help="0 = model default")
     p.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
     p.add_argument("--baseline-precision", choices=["same", "fp32", "fp16", "bf16"], default="same")
@@ -6398,7 +6533,19 @@ def apply_vram_limit(args, hw, torch_mod):
 
 
 def main():
+    if "--doctor" in sys.argv[1:]:
+        sys.argv += [a for a in ("--model", "-", "--prompt", "-") if a not in sys.argv] if "--model" not in sys.argv else []
     args = build_parser().parse_args()
+    if getattr(args, "doctor", False):
+        import torch as _torch
+
+        out = Path(os.environ.get("ECTO_HOME", Path.home() / ".ecto")) / "profile.json"
+        prof = run_doctor(_torch, out)
+        print(json.dumps(prof, indent=2))
+        for line in prof.get("advice", []):
+            log(line)
+        log(f"Profile saved to {out}")
+        return
     apply_preset(args, sys.argv[1:])
     resolve_nag(args)
     resolve_frame_trade(args)

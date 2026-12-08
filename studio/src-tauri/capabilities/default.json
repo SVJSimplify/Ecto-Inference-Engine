@@ -1,0 +1,10 @@
+{
+  "identifier": "default",
+  "description": "Start and stop the bundled ecto engine",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    { "identifier": "shell:allow-spawn", "allow": [{ "name": "binaries/ecto", "sidecar": true, "args": true }] },
+    "shell:allow-kill"
+  ]
+}

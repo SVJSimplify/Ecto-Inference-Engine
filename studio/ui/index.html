@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ecto Studio</title>
+<style>
+  :root {
+    --bg: #12151d; --surface: #1b2030; --surface-2: #232a3d; --line: #2c3448;
+    --ink: #f2ebe3; --muted: #a9a29a; --accent: #ff8a3d; --accent-ink: #12151d;
+    --ok: #8fd18a; --bad: #ff6b6b; --r: 6px;
+    font-family: "Host Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); height: 100vh; display: grid; grid-template-rows: auto 1fr; }
+  header { display: flex; align-items: center; gap: 16px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+  .mark { width: 18px; height: 18px; border-radius: 50%; background: radial-gradient(circle at 50% 40%, #ffcf9a, var(--accent) 60%); }
+  header h1 { font-size: 16px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+  #hw { margin-left: auto; color: var(--muted); font-size: 13px; }
+  main { display: grid; grid-template-columns: minmax(360px, 440px) 1fr; min-height: 0; }
+  aside { border-right: 1px solid var(--line); display: grid; grid-template-rows: 1fr auto; min-height: 0; }
+  #chat { overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+  .msg { padding: 10px 12px; border-radius: var(--r); max-width: 92%; line-height: 1.45; font-size: 14px; }
+  .msg.you { background: var(--surface-2); align-self: flex-end; }
+  .msg.ecto { background: var(--surface); border: 1px solid var(--line); }
+  .msg .meta { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .bar { height: 4px; background: var(--line); border-radius: 2px; margin-top: 8px; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+  form { padding: 16px; border-top: 1px solid var(--line); display: grid; gap: 10px; }
+  textarea { width: 100%; min-height: 72px; resize: vertical; background: var(--surface); color: var(--ink);
+             border: 1px solid var(--line); border-radius: var(--r); padding: 10px; font: inherit; font-size: 14px; }
+  textarea:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .chip { border: 1px solid var(--line); background: transparent; color: var(--ink); border-radius: 999px;
+          padding: 6px 12px; font: inherit; font-size: 13px; cursor: pointer; min-height: 32px; }
+  .chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .chip small { color: inherit; opacity: .75; margin-left: 4px; }
+  select { background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: var(--r); padding: 6px 8px; font: inherit; font-size: 13px; }
+  .go { margin-left: auto; background: var(--accent); color: var(--accent-ink); border: 0; border-radius: var(--r);
+        padding: 10px 18px; font: inherit; font-weight: 600; cursor: pointer; min-height: 40px; }
+  .go:disabled { opacity: .5; cursor: default; }
+  label.check { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; }
+  section { overflow-y: auto; padding: 20px; }
+  section h2 { font-size: 14px; color: var(--muted); font-weight: 500; margin: 0 0 12px; }
+  #gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+  .card video { width: 100%; display: block; background: #000; aspect-ratio: 16/9; }
+  .card .body { padding: 10px 12px; font-size: 13px; display: grid; gap: 6px; }
+  .card .p { line-height: 1.4; }
+  .card .row button { border: 1px solid var(--line); background: transparent; color: var(--ink); border-radius: var(--r);
+                      padding: 5px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  .card details { color: var(--muted); font-size: 12px; }
+  .card pre { white-space: pre-wrap; word-break: break-all; margin: 6px 0 0; font-size: 11px; }
+  .warn { color: #ffcf7a; }
+  .empty { color: var(--muted); font-size: 14px; padding: 40px 0; text-align: center; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } aside { border-right: 0; border-bottom: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<header>
+  <span class="mark" aria-hidden="true"></span><h1>Ecto Studio</h1>
+  <span id="hw">Connecting...</span>
+</header>
+<main>
+  <aside>
+    <div id="chat" aria-live="polite">
+      <div class="msg ecto">Describe a clip. Then reply to change it: "slower", "at night", "closer on the boat". Replies edit the last clip, so the scene stays.</div>
+    </div>
+    <form id="f">
+      <label for="prompt" class="check" style="color:var(--ink)">Prompt</label>
+      <textarea id="prompt" placeholder="A sailboat crossing a calm fjord at dawn, cinematic" required></textarea>
+      <div class="row" role="group" aria-label="Preset">
+        <button type="button" class="chip" data-preset="lightning" aria-pressed="false">Draft<small id="t-lightning"></small></button>
+        <button type="button" class="chip" data-preset="fast" aria-pressed="false">Fast<small id="t-fast"></small></button>
+        <button type="button" class="chip" data-preset="balanced" aria-pressed="true">Balanced<small id="t-balanced"></small></button>
+        <button type="button" class="chip" data-preset="quality" aria-pressed="false">Best<small id="t-quality"></small></button>
+      </div>
+      <div class="row">
+        <label class="check" for="size">Size</label>
+        <select id="size"><option>480p</option><option>720p</option><option>1080p</option></select>
+        <label class="check" for="secs">Length</label>
+        <select id="secs"><option value="2">2 s</option><option value="3">3 s</option><option value="5">5 s</option></select>
+        <label class="check"><input type="checkbox" id="edit" checked> Edit last clip</label>
+        <label class="check"><input type="checkbox" id="four"> Pick best of 4</label>
+        <button class="go" id="go" type="submit">Make it</button>
+      </div>
+    </form>
+  </aside>
+  <section>
+    <h2>Clips</h2>
+    <div id="gallery"><div class="empty">Your clips will appear here.</div></div>
+  </section>
+</main>
+<script>
+const $ = (s) => document.querySelector(s);
+const state = { preset: "balanced", last: null, jobs: new Map() };
+
+document.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll(".chip").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+  state.preset = b.dataset.preset;
+}));
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  const body = await r.text();
+  if (!r.ok) throw new Error(body || r.statusText);
+  return body ? JSON.parse(body) : null;
+}
+
+async function loadProfile() {
+  try {
+    const p = await api("/v1/ecto/profile");
+    if (p && p.gpu) $("#hw").textContent = `${p.gpu} · ${p.vram_gb} GB · ${p.family}`;
+    else if (p && p.device) $("#hw").textContent = p.device.toUpperCase() + " (no CUDA GPU)";
+    else $("#hw").textContent = "Run `ecto doctor` once to see expected times";
+  } catch { $("#hw").textContent = "Engine ready"; }
+}
+
+function say(text, who = "ecto") {
+  const d = document.createElement("div");
+  d.className = `msg ${who}`;
+  d.textContent = text;
+  $("#chat").appendChild(d);
+  $("#chat").scrollTop = $("#chat").scrollHeight;
+  return d;
+}
+
+function progressMsg(job) {
+  const d = say(`Queued: ${job.request.prompt}`);
+  const meta = document.createElement("div"); meta.className = "meta"; d.appendChild(meta);
+  const bar = document.createElement("div"); bar.className = "bar"; bar.innerHTML = "<i></i>"; d.appendChild(bar);
+  state.jobs.set(job.id, { el: d, meta, bar: bar.firstChild, t0: Date.now() });
+}
+
+function command(job) {
+  const r = job.request, parts = [`ecto run ${JSON.stringify(r.prompt)}`];
+  if (r.preset) parts.push(`--preset ${r.preset}`);
+  if (r.size) parts.push(`--size ${r.size}`);
+  if (r.seconds) parts.push(`--seconds ${r.seconds}`);
+  const extra = [];
+  if (r.init_video) extra.push(`--init-video ${r.init_video} --init-strength ${r.init_strength}`);
+  if (r.drafts) extra.push(`--drafts ${r.drafts}`);
+  if (r.seed != null) parts.push(`--seed ${r.seed}`);
+  return parts.join(" ") + (extra.length ? " -- " + extra.join(" ") : "");
+}
+
+function addCard(job) {
+  if (!job.output) return;
+  const g = $("#gallery"); g.querySelector(".empty")?.remove();
+  const name = job.output.split(/[\\/]/).pop(), m = job.metrics || {}, q = m.quality || {};
+  const secs = job.finished_ms && job.created_ms ? ((job.finished_ms - job.created_ms) / 1000).toFixed(0) : "?";
+  const c = document.createElement("article"); c.className = "card";
+  c.innerHTML = `<video controls loop muted playsinline src="/v1/video/outputs/${encodeURIComponent(name)}"></video>
+    <div class="body"><div class="p"></div>
+    <div class="row"><span style="color:var(--muted)">${secs} s · ${job.request.preset || "default"}</span>
+      <span style="margin-left:auto"></span>
+      <button type="button" data-a="edit">Edit this</button><button type="button" data-a="cmd">Copy as command</button></div>
+    ${(q.warnings || []).map((w) => `<div class="warn">⚠ ${w}</div>`).join("")}
+    <details><summary>Details</summary><pre></pre></details></div>`;
+  c.querySelector(".p").textContent = job.request.prompt;
+  c.querySelector("pre").textContent = JSON.stringify({ request: job.request, quality: q, timing: m.timing || m.timings || null }, null, 2);
+  c.querySelector('[data-a="edit"]').onclick = () => { state.last = job; $("#edit").checked = true; $("#prompt").focus(); say("Editing that clip next.", "ecto"); };
+  c.querySelector('[data-a="cmd"]').onclick = async (e) => { await navigator.clipboard.writeText(command(job)); e.target.textContent = "Copied"; };
+  g.prepend(c);
+}
+
+function onEvent(ev) {
+  const job = ev.job, s = state.jobs.get(job.id);
+  if (!s) return;
+  const took = ((Date.now() - s.t0) / 1000).toFixed(0);
+  if (job.status === "running") {
+    const pct = job.total_steps ? Math.round(100 * (job.step || 0) / job.total_steps) : 5;
+    s.bar.style.width = pct + "%";
+    s.meta.textContent = `${job.stage || "working"}${job.total_steps ? ` · step ${job.step || 0} of ${job.total_steps}` : ""} · ${took} s`;
+  } else if (job.status === "done") {
+    s.bar.style.width = "100%"; s.meta.textContent = `Done in ${took} s`;
+    s.el.firstChild.textContent = `Made: ${job.request.prompt}`;
+    state.last = job; addCard(job); $("#go").disabled = false;
+  } else if (job.status === "error" || job.status === "cancelled") {
+    s.meta.textContent = job.status === "error" ? `Failed: ${(job.error || "").slice(0, 300)}` : "Cancelled";
+    s.meta.style.color = "var(--bad)"; $("#go").disabled = false;
+  }
+}
+
+$("#f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const prompt = $("#prompt").value.trim();
+  if (!prompt) return;
+  const req = { prompt, preset: state.preset, size: $("#size").value, seconds: Number($("#secs").value) };
+  if ($("#edit").checked && state.last && state.last.output) { req.init_video = state.last.output; req.init_strength = 0.6; }
+  if ($("#four").checked) req.drafts = 4;
+  say(prompt, "you");
+  $("#go").disabled = true;
+  try {
+    const job = await api("/v1/video/jobs", { method: "POST", body: JSON.stringify(req) });
+    progressMsg({ ...job, request: job.request || req });
+    $("#prompt").value = "";
+  } catch (err) { say("Could not start: " + err.message); $("#go").disabled = false; }
+});
+
+const es = new EventSource("/v1/video/events");
+es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch {} };
+es.onerror = () => { $("#hw").textContent = "Engine disconnected: is `ecto serve` running?"; };
+
+(async () => {
+  await loadProfile();
+  try {
+    const jobs = await api("/v1/video/jobs");
+    (Array.isArray(jobs) ? jobs : jobs.jobs || []).filter((j) => j.status === "done").reverse().forEach(addCard);
+  } catch {}
+})();
+</script>
+</body>
+</html>

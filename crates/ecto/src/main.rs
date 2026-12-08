@@ -59,9 +59,26 @@ enum Commands {
     },
     /// Generate video (.mp4/.gif) with a real video model (aliases: wan-1.3b, wan2.2-5b, ltx, cogvideox-2b)
     Run {
-        model: String,
-        #[arg(long, default_value = "A wooden sailboat crossing calm fjord waters at dawn, cinematic")]
-        prompt: String,
+        /// PROMPT, or MODEL PROMPT (model defaults to wan-1.3b). `ecto run wan-1.3b --prompt "..."` still works.
+        #[arg(num_args = 1..=2, required = true)]
+        inputs: Vec<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        /// draft | fast | balanced | best (or a runner preset: lightning, lightning4, fastwan, turbo, quality)
+        #[arg(long, default_value = "")]
+        preset: String,
+        /// 360p | 480p | 540p | 720p | 1080p (keeps the model's aspect; 1080p renders at half size and upscales)
+        #[arg(long, default_value = "")]
+        size: String,
+        /// Clip length in seconds (sets the frame count from the model's fps)
+        #[arg(long, default_value_t = 0.0)]
+        seconds: f32,
+        /// Show the plan (memory, presets, shape) without generating
+        #[arg(long, default_value_t = false)]
+        explain: bool,
+        /// Any runner option, after `--`: ecto run "a fox" -- --nag-scale 4 --drafts 3
+        #[arg(last = true)]
+        extra: Vec<String>,
         #[arg(long, default_value = "")]
         negative_prompt: String,
         #[arg(long, default_value_t = 30)]
@@ -155,8 +172,8 @@ enum Commands {
         /// torch.compile denoiser mode: off | auto | default | reduce-overhead | max-autotune
         #[arg(long, default_value = "auto")]
         compile: String,
-        /// balanced | max (max: 2-GPU guidance/sequence + VAE split, all CPU threads, more VRAM)
-        #[arg(long, default_value = "max")]
+        /// auto | balanced | max (auto: max on 2+ GPUs, balanced on 1)
+        #[arg(long, default_value = "auto")]
         mode: String,
         #[arg(long, default_value = "auto")]
         gpu: GpuTargetArg,
@@ -174,6 +191,28 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         plan_only: bool,
     },
+    /// Edit a clip with a new prompt: re-noises it and runs only the last steps (warm start)
+    Edit {
+        /// The clip to edit (.mp4)
+        clip: PathBuf,
+        /// What should change, e.g. "the same beach at night"
+        prompt: String,
+        /// 0-1: lower keeps more of the original clip
+        #[arg(long, default_value_t = 0.6)]
+        strength: f32,
+        /// draft | fast | balanced | best (default: the runner's)
+        #[arg(long, default_value = "")]
+        preset: String,
+        #[arg(long, default_value = "wan-1.3b")]
+        model: String,
+        #[arg(long, default_value = "ecto_edit.mp4")]
+        output: PathBuf,
+        /// Any runner option, after `--`
+        #[arg(last = true)]
+        extra: Vec<String>,
+    },
+    /// Measure this PC (GPU family, number formats, attention kernels) and save ~/.ecto/profile.json
+    Doctor,
     /// Fast-patch Python video runner & benchmarks in ~1s without rebuilding Rust
     Patch {
         /// Optional local video_runner.py path or URL; defaults to syncing from GitHub
@@ -302,8 +341,13 @@ async fn main() {
             }
         }
         Commands::Run {
-            model,
+            inputs,
             prompt,
+            preset,
+            size,
+            seconds,
+            explain,
+            extra,
             negative_prompt,
             steps,
             frames,
@@ -346,7 +390,21 @@ async fn main() {
             offline,
             plan_only,
         } => {
+            let (model, prompt) = resolve_run_inputs(&inputs, prompt);
+            let mut extra = extra;
+            let preset = map_preset(&preset);
+            if !preset.is_empty() {
+                extra.splice(0..0, ["--preset".to_string(), preset]);
+            }
+            if !size.is_empty() {
+                extra.splice(0..0, ["--size".to_string(), size]);
+            }
+            if seconds > 0.0 {
+                extra.splice(0..0, ["--seconds".to_string(), seconds.to_string()]);
+            }
+            let plan_only = plan_only || explain;
             let tuning = RunnerTuning {
+                extra,
                 negative_prompt,
                 guidance_scale,
                 precision,
@@ -397,6 +455,31 @@ async fn main() {
                 )
                 .await;
         }
+        Commands::Edit { clip, prompt, strength, preset, model, output, extra } => {
+            let mut runner_extra = vec![
+                "--init-video".to_string(),
+                clip.to_string_lossy().to_string(),
+                "--init-strength".to_string(),
+                strength.to_string(),
+            ];
+            let preset = map_preset(&preset);
+            if !preset.is_empty() {
+                runner_extra.extend(["--preset".to_string(), preset]);
+            }
+            runner_extra.extend(extra);
+            let tuning = RunnerTuning { extra: runner_extra, ..RunnerTuning::default() };
+            let runtime = EctoRuntime::init(true, GpuTargetArg::Auto, TierBudget::default()).await;
+            runtime
+                .run_cli_inference(&model, &prompt, 30, 0, 0, 0, 0, 42, 0.15, false, false, GpuTargetArg::Auto,
+                                   &output, false, false, &tuning)
+                .await;
+        }
+        Commands::Doctor => {
+            if let Err(err) = ecto::engine::video_engine::run_doctor() {
+                eprintln!("[ecto doctor] {}", err);
+                std::process::exit(1);
+            }
+        }
         Commands::Patch { from } => {
             if let Err(err) = run_fast_patch_update(from.as_deref()) {
                 eprintln!("[ecto patch] Patch error: {}", err);
@@ -438,5 +521,56 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+
+/// `ecto run PROMPT`, `ecto run MODEL PROMPT` and the old `ecto run MODEL --prompt "..."` all work.
+fn resolve_run_inputs(inputs: &[String], prompt_flag: Option<String>) -> (String, String) {
+    const DEFAULT_MODEL: &str = "wan-1.3b";
+    const DEFAULT_PROMPT: &str = "A wooden sailboat crossing calm fjord waters at dawn, cinematic";
+    match (inputs, prompt_flag) {
+        ([m, p], _) => (m.clone(), p.clone()),
+        ([one], Some(p)) => (one.clone(), p),
+        ([one], None) if looks_like_model(one) => (one.clone(), DEFAULT_PROMPT.to_string()),
+        ([one], None) => (DEFAULT_MODEL.to_string(), one.clone()),
+        _ => (DEFAULT_MODEL.to_string(), DEFAULT_PROMPT.to_string()),
+    }
+}
+
+fn looks_like_model(s: &str) -> bool {
+    let t = s.trim();
+    if t.contains(char::is_whitespace) {
+        return false;
+    }
+    ecto::engine::video_engine::resolve_model_alias(t) != t
+        || t.contains('/')
+        || t.ends_with(".safetensors")
+        || t.ends_with(".gguf")
+}
+
+/// Plain preset names for people; runner names pass through unchanged.
+fn map_preset(p: &str) -> String {
+    match p.trim().to_ascii_lowercase().as_str() {
+        "" => String::new(),
+        "draft" => "lightning".into(),
+        "best" => "quality".into(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn run_inputs_forms() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(resolve_run_inputs(&v(&["a fox in snow"]), None), ("wan-1.3b".into(), "a fox in snow".into()));
+        assert_eq!(resolve_run_inputs(&v(&["ltx", "a fox"]), None), ("ltx".into(), "a fox".into()));
+        assert_eq!(resolve_run_inputs(&v(&["wan-1.3b"]), Some("x".into())), ("wan-1.3b".into(), "x".into()));
+        assert_eq!(resolve_run_inputs(&v(&["Wan-AI/Wan2.1-T2V-1.3B-Diffusers"]), None).0, "Wan-AI/Wan2.1-T2V-1.3B-Diffusers");
+        assert_eq!(map_preset("Draft"), "lightning");
+        assert_eq!(map_preset("fast"), "fast");
     }
 }

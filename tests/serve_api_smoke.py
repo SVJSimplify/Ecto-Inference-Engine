@@ -93,6 +93,13 @@ def main():
             st_out, vid = call("GET", f"/v1/video/outputs/{Path(ja['output']).name}")
             st_trav, _ = call("GET", "/v1/video/outputs/..%2F..%2Fetc%2Fpasswd")
             checks["output served as mp4, path traversal refused"] = st_out == 200 and len(vid) > 1000 and st_trav == 404
+            st_ui, ui = call("GET", "/")
+            st_prof, prof = call("GET", "/v1/ecto/profile")
+            checks["studio page and profile endpoint served"] = st_ui == 200 and b"Ecto Studio" in ui and st_prof == 200 and json.loads(prof) is not None
+            _, body = call("POST", "/v1/video/jobs", {"prompt": "a fox, studio style", "seconds": 0.5,
+                                                    **{k: v for k, v in small.items() if k != "frames"}})
+            js = wait_done(json.loads(body)["id"])
+            checks["studio-style job (--seconds) runs"] = js["status"] == "done" and js["metrics"] is not None
             kinds = {e["kind"] for e in events}
             checks["SSE stream carried queued/progress/done events"] = {"queued", "progress", "done"} <= kinds
             steps = [e["job"].get("step") for e in events if e["job"]["id"] == a["id"] and e["job"].get("step")]

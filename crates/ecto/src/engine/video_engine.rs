@@ -17,6 +17,8 @@ const MODEL_ALIASES: &[(&str, &str)] = &[
 /// Runner settings that pass straight through to video_runner.py.
 #[derive(Debug, Clone)]
 pub struct RunnerTuning {
+    /// Extra runner options passed through verbatim, after the ones below (last one wins in the runner).
+    pub extra: Vec<String>,
     pub negative_prompt: String,
     pub guidance_scale: f32,
     pub precision: String,
@@ -49,6 +51,7 @@ pub struct RunnerTuning {
 impl Default for RunnerTuning {
     fn default() -> Self {
         Self {
+            extra: Vec::new(),
             negative_prompt: String::new(),
             guidance_scale: 0.0,
             precision: "auto".to_string(),
@@ -75,7 +78,7 @@ impl Default for RunnerTuning {
             quantize: "off".to_string(),
             compile: "auto".to_string(),
             sync_steps: false,
-            mode: "max".to_string(),
+            mode: "auto".to_string(),
         }
     }
 }
@@ -397,85 +400,74 @@ fn resolve_runner_model_arg(opts: &VideoRunOptions<'_>) -> String {
 }
 
 pub fn build_runner_args(opts: &VideoRunOptions<'_>, script: &Path) -> Vec<String> {
+    // Only options the user changed are forwarded, so runner presets (--preset) can set the rest.
     let t = opts.tuning;
+    let d = RunnerTuning::default();
     let mut args: Vec<String> = vec![
         script.to_string_lossy().to_string(),
         "--model".into(),
         resolve_runner_model_arg(opts),
         "--prompt".into(),
         opts.prompt.into(),
-        "--steps".into(),
-        opts.steps.to_string(),
-        "--frames".into(),
-        opts.frames.to_string(),
-        "--fps".into(),
-        opts.fps.to_string(),
-        "--width".into(),
-        opts.width.to_string(),
-        "--height".into(),
-        opts.height.to_string(),
-        "--seed".into(),
-        opts.seed.to_string(),
-        "--attn".into(),
-        t.attn.clone(),
-        "--cache".into(),
-        t.cache.clone(),
-        "--cache-threshold".into(),
-        opts.cache_threshold.to_string(),
-        "--cfg-cache".into(),
-        t.cfg_cache.clone(),
-        "--asymmetric-cfg".into(),
-        t.asymmetric_cfg.clone(),
-        "--motion-merge".into(),
-        t.motion_merge.clone(),
-        "--adaptive-precision".into(),
-        t.adaptive_precision.clone(),
-        "--split-vae".into(),
-        t.split_vae.clone(),
-        "--parallel-mode".into(),
-        t.parallel_mode.clone(),
-        "--init-multi-cuda".into(),
-        t.init_multi_cuda.clone(),
-        "--prompt-cache".into(),
-        t.prompt_cache.clone(),
-        "--kv-cache".into(),
-        t.kv_cache.clone(),
-        "--rope-cache".into(),
-        t.rope_cache.clone(),
-        "--schedule-cache".into(),
-        t.schedule_cache.clone(),
-        "--fast-shards".into(),
-        t.fast_shards.clone(),
-        "--scheduler".into(),
-        t.scheduler.clone(),
-        "--quantize".into(),
-        t.quantize.clone(),
-        "--compile".into(),
-        t.compile.clone(),
-        "--precision".into(),
-        t.precision.clone(),
-        "--offload".into(),
-        t.offload.clone(),
-        "--mode".into(),
-        t.mode.clone(),
-        "--gpu-target".into(),
-        opts.gpu_target.into(),
         "--output".into(),
         opts.output.to_string_lossy().to_string(),
     ];
+    let mut push = |flag: &str, value: String| {
+        args.push(flag.into());
+        args.push(value);
+    };
+    if opts.steps != 30 {
+        push("--steps", opts.steps.to_string());
+    }
+    for (flag, v) in [("--frames", opts.frames), ("--fps", opts.fps), ("--width", opts.width), ("--height", opts.height)] {
+        if v > 0 {
+            push(flag, v.to_string());
+        }
+    }
+    if opts.seed != 42 {
+        push("--seed", opts.seed.to_string());
+    }
+    if (opts.cache_threshold - 0.15).abs() > 1e-6 {
+        push("--cache-threshold", opts.cache_threshold.to_string());
+    }
+    if opts.gpu_target != "auto" {
+        push("--gpu-target", opts.gpu_target.into());
+    }
+    for (flag, v, dv) in [
+        ("--attn", &t.attn, &d.attn),
+        ("--cache", &t.cache, &d.cache),
+        ("--cfg-cache", &t.cfg_cache, &d.cfg_cache),
+        ("--asymmetric-cfg", &t.asymmetric_cfg, &d.asymmetric_cfg),
+        ("--motion-merge", &t.motion_merge, &d.motion_merge),
+        ("--adaptive-precision", &t.adaptive_precision, &d.adaptive_precision),
+        ("--split-vae", &t.split_vae, &d.split_vae),
+        ("--parallel-mode", &t.parallel_mode, &d.parallel_mode),
+        ("--init-multi-cuda", &t.init_multi_cuda, &d.init_multi_cuda),
+        ("--prompt-cache", &t.prompt_cache, &d.prompt_cache),
+        ("--kv-cache", &t.kv_cache, &d.kv_cache),
+        ("--rope-cache", &t.rope_cache, &d.rope_cache),
+        ("--schedule-cache", &t.schedule_cache, &d.schedule_cache),
+        ("--fast-shards", &t.fast_shards, &d.fast_shards),
+        ("--scheduler", &t.scheduler, &d.scheduler),
+        ("--quantize", &t.quantize, &d.quantize),
+        ("--compile", &t.compile, &d.compile),
+        ("--precision", &t.precision, &d.precision),
+        ("--offload", &t.offload, &d.offload),
+        ("--mode", &t.mode, &d.mode),
+    ] {
+        if v != dv {
+            push(flag, v.clone());
+        }
+    }
     if !t.lora.is_empty() {
-        args.push("--lora".into());
-        args.push(t.lora.clone());
-        args.push("--lora-scale".into());
-        args.push(t.lora_scale.to_string());
+        push("--lora", t.lora.clone());
+        push("--lora-scale", t.lora_scale.to_string());
     }
     if t.guidance_scale > 0.0 {
-        args.push("--guidance-scale".into());
-        args.push(t.guidance_scale.to_string());
+        push("--guidance-scale", t.guidance_scale.to_string());
     }
     if !t.negative_prompt.is_empty() {
-        args.push("--negative-prompt".into());
-        args.push(t.negative_prompt.clone());
+        push("--negative-prompt", t.negative_prompt.clone());
     }
     if t.auto_throttle {
         args.push("--auto-throttle".into());
@@ -492,6 +484,7 @@ pub fn build_runner_args(opts: &VideoRunOptions<'_>, script: &Path) -> Vec<Strin
     if opts.compare {
         args.push("--compare".into());
     }
+    args.extend(t.extra.iter().cloned());
     args
 }
 
@@ -573,6 +566,24 @@ pub fn manage_prompt_cache(action: &str, max_gb: f64) -> Result<(), String> {
     }
 }
 
+/// `ecto doctor`: run the runner's one-minute hardware profile (writes ~/.ecto/profile.json).
+pub fn run_doctor() -> Result<(), String> {
+    let script = ensure_runner_script()?;
+    let python = pick_python_bin();
+    let status = Command::new(python)
+        .arg(&script)
+        .arg("--doctor")
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("Failed to launch {}: {}", python, e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("doctor exited with status {:?}", status.code()))
+    }
+}
+
 pub async fn execute_real_video_pipeline(opts: &VideoRunOptions<'_>) -> Result<(), String> {
     let script = ensure_runner_script()?;
     let python = pick_python_bin();
@@ -648,26 +659,39 @@ mod tests {
         assert!(joined.contains("--model Wan-AI/Wan2.1-T2V-1.3B-Diffusers"));
         assert!(joined.contains("--guidance-scale 5"));
         assert!(joined.contains("--negative-prompt blurry"));
-        assert!(joined.contains("--cache fbc"));
         assert!(joined.contains("--asymmetric-cfg auto"));
         assert!(joined.contains("--motion-merge auto"));
         assert!(joined.contains("--auto-throttle"));
         assert!(joined.contains("--parallel-mode sequence"));
-        assert!(joined.contains("--init-multi-cuda auto"));
         assert!(joined.contains("--prompt-cache on"));
-        assert!(joined.contains("--kv-cache auto"));
-        assert!(joined.contains("--rope-cache auto"));
-        assert!(joined.contains("--schedule-cache auto"));
-        assert!(joined.contains("--fast-shards auto"));
         assert!(joined.contains("--lora causvid-lora"));
         assert!(joined.contains("--scheduler lcm"));
+        assert!(joined.contains("--seed 1"));
+        assert!(joined.contains("--cache-threshold 0.1"));
+        // Unchanged defaults stay with the runner, so its presets can set them.
+        for absent in ["--cache ", "--kv-cache", "--rope-cache", "--mode ", "--steps", "--fps", "--init-multi-cuda"] {
+            assert!(!joined.contains(absent), "{absent} should not be forwarded");
+        }
         assert!(joined.ends_with("--compare"));
+    }
+
+    #[test]
+    fn extra_runner_options_come_last() {
+        let tuning = RunnerTuning { extra: vec!["--preset".into(), "lightning".into(), "--nag-scale".into(), "4".into()], ..RunnerTuning::default() };
+        let out = PathBuf::from("o.mp4");
+        let opts = VideoRunOptions {
+            model_ref: "wan-1.3b", resolved_record: None, prompt: "p", steps: 30, frames: 0, fps: 0, width: 0, height: 0,
+            seed: 42, cache_threshold: 0.15, fast_steps: false, gpu_target: "auto", output: &out, compare: false, tuning: &tuning,
+        };
+        let args = build_runner_args(&opts, Path::new("runner.py"));
+        assert_eq!(&args[args.len() - 4..], &["--preset", "lightning", "--nag-scale", "4"]);
+        assert_eq!(args.len(), 7 + 4);
     }
 
     #[test]
     fn default_tuning_enables_speed_stack() {
         let t = RunnerTuning::default();
-        assert_eq!(t.mode, "max");
+        assert_eq!(t.mode, "auto");
         assert_eq!(t.offload, "auto");
         assert_eq!(t.attn, "auto");
         assert_eq!(t.cache, "fbc");

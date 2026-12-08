@@ -85,6 +85,23 @@ pub fn video_router(jobs: Arc<JobManager>) -> Router {
         .with_state(jobs)
 }
 
+/// Ecto Studio (studio/ui/index.html), built into the binary: open http://127.0.0.1:PORT/ in a browser.
+async fn studio_page() -> axum::response::Html<&'static str> {
+    axum::response::Html(include_str!("../../../studio/ui/index.html"))
+}
+
+/// This PC's `ecto doctor` profile (~/.ecto/profile.json), or {} before the first run.
+async fn profile() -> Json<serde_json::Value> {
+    let home = std::env::var_os("ECTO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".ecto"));
+    let v = std::fs::read_to_string(home.join("profile.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    Json(v)
+}
+
 pub async fn serve_http(runtime: Arc<EctoRuntime>, port: u16) {
     serve_http_on(runtime, "0.0.0.0", port, "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "1").await
 }
@@ -93,6 +110,9 @@ pub async fn serve_http_on(runtime: Arc<EctoRuntime>, host: &str, port: u16, def
     let jobs = JobManager::with_workers(default_model, crate::jobs::worker_gpus(workers));
     tokio::spawn(jobs.clone().run());
     let app = Router::new()
+        .route("/", get(studio_page))
+        .route("/studio", get(studio_page))
+        .route("/v1/ecto/profile", get(profile))
         .route("/v1/ecto/health", get(health))
         .route("/v1/ecto/models", get(list_models))
         .route("/v1/ecto/models/pull", post(pull_model_route))
