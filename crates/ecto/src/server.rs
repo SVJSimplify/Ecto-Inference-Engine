@@ -153,7 +153,18 @@ pub async fn serve_http_on(runtime: Arc<EctoRuntime>, host: &str, port: u16, def
         .layer(axum::middleware::from_fn(studio_cors));
 
     let addr = format!("{}:{}", host, port);
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            eprintln!("[ecto serve] Port {} is already in use: another `ecto serve` is probably running.", port);
+            eprintln!("[ecto serve] Stop it, or pick another port with --port.");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("[ecto serve] Could not listen on {}: {}", addr, e);
+            std::process::exit(1);
+        }
+    };
     println!("Ecto daemon listening on http://{}", addr);
     axum::serve(listener, app).await.unwrap();
 }

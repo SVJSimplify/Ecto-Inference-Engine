@@ -101,7 +101,7 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
     }
     const req: JobRequest = { prompt: text, preset: style, seconds, ...shapeRequest(shape, size) };
     if (editing?.output) {
-      req.init_video = editing.output;
+      req.init_video = editing.remote_output ?? editing.output;
       req.init_strength = 0.6;
     }
     submit(req).then((ok) => {

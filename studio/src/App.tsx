@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, engineUrl, type Job, type JobRequest } from "./engine";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api, type Job, type JobRequest } from "./engine";
 import { useEngine } from "./useEngine";
 import { useUpdater, restartNow } from "./updater";
-import { useKaggleLink } from "./kaggleLink";
+import { setTarget, target, type Target } from "./kaggleLink";
+import { relayCancel, relaySubmit, useRelay } from "./relay";
 import { TitleBar } from "./components/TitleBar";
 import { Create } from "./screens/Create";
 import { Library } from "./screens/Library";
@@ -20,19 +21,20 @@ export function App() {
   const [engineKey, setEngineKey] = useState(0);
   const [editing, setEditing] = useState<Job | null>(null);
   const [prompt, setPrompt] = useState("");
-  const { status, profile, jobs, upsert } = useEngine(String(engineKey));
-  const { state: update, checkNow } = useUpdater();
+  const [where, setWhere] = useState<Target>(target());
   const [linkKey, setLinkKey] = useState(0);
-  const onKaggle = useCallback(() => setEngineKey((k) => k + 1), []);
-  const link = useKaggleLink(onKaggle, linkKey);
+  const local = useEngine(String(engineKey));
+  const relay = useRelay(where === "kaggle", linkKey);
+  const onKaggle = where === "kaggle";
+  const { status, profile, jobs, upsert } = onKaggle ? relay : local;
+  const { state: update, checkNow } = useUpdater();
   const [toast, setToast] = useState("");
   useEffect(() => {
-    if (link.kind !== "connected") return;
+    if (!onKaggle || relay.status !== "ready") return;
     setToast("Connected to your Kaggle GPU");
     const t = setTimeout(() => setToast(""), 3500);
     return () => clearTimeout(t);
-  }, [link.kind === "connected" ? link.url : ""]);
-  const onKaggleEngine = /trycloudflare\.com|lhr\.life|pinggy\.link/.test(engineUrl());
+  }, [onKaggle, relay.status]);
 
   const navRef = useRef<HTMLSpanElement>(null);
   const [ind, setInd] = useState<{ x: number; w: number } | null>(null);
@@ -50,7 +52,7 @@ export function App() {
   const list = useMemo(() => [...jobs.values()].sort((a, b) => b.created_ms - a.created_ms), [jobs]);
 
   const submit = async (req: JobRequest) => {
-    const job = await api.submit(req);
+    const job = onKaggle ? await relaySubmit(req) : await api.submit(req);
     upsert({ ...job, request: job.request ?? req });
     setTab("create");
     return job;
@@ -58,10 +60,10 @@ export function App() {
 
   const statusText =
     status === "ready"
-      ? `${onKaggleEngine ? "Kaggle · " : ""}${profile?.gpu ?? "Engine ready"}`
+      ? `${onKaggle ? "Kaggle · " : ""}${profile?.gpu ?? "Engine ready"}`
       : status === "connecting"
-        ? onKaggleEngine ? "Connecting to Kaggle…" : "Starting engine…"
-        : onKaggleEngine ? "Kaggle session ended" : "Engine stopped";
+        ? onKaggle ? "Waiting for Kaggle…" : "Starting engine…"
+        : onKaggle ? "Kaggle is offline" : "Engine stopped";
 
   return (
     <div className="app">
@@ -99,7 +101,7 @@ export function App() {
             profile={profile}
             ready={status === "ready"}
             onSubmit={submit}
-            onCancel={(id) => api.cancel(id).then(upsert).catch(() => {})}
+            onCancel={(id) => (onKaggle ? relayCancel(id) : api.cancel(id).then(upsert)).catch(() => {})}
             editing={editing}
             setEditing={setEditing}
             prompt={prompt}
@@ -122,8 +124,17 @@ export function App() {
             update={update}
             checkNow={checkNow}
             onEngineChange={() => setEngineKey((k) => k + 1)}
-            onLinkChange={() => setLinkKey((k) => k + 1)}
-            link={link}
+            onLinkChange={() => {
+              setLinkKey((k) => k + 1);
+              setWhere(target());
+            }}
+            where={where}
+            onWhere={(t) => {
+              setTarget(t);
+              setWhere(t);
+            }}
+            kaggleSeen={relay.lastHello}
+            kaggleStatus={relay.status}
           />
         )}
       </main>

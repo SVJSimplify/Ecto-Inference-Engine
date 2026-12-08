@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { engineUrl, isDesktop, setEngineUrl, type Profile } from "../engine";
 import type { UpdateState } from "../updater";
 import { restartNow } from "../updater";
-import { kaggleCell, linkCode, newLinkCode, unlink, type LinkStatus } from "../kaggleLink";
+import { kaggleCell, linkCode, newLinkCode, unlink, type Target } from "../kaggleLink";
+import type { EngineStatus } from "../useEngine";
+import { Seg } from "../components/Seg";
 
 interface Props {
   profile: Profile | null;
@@ -10,33 +12,33 @@ interface Props {
   checkNow: () => void;
   onEngineChange: () => void;
   onLinkChange: () => void;
-  link: LinkStatus;
+  where: Target;
+  onWhere: (t: Target) => void;
+  kaggleSeen: number;
+  kaggleStatus: EngineStatus;
 }
 
 function ago(at: number) {
   const s = Math.max(1, Math.round((Date.now() - at) / 1000));
-  return s < 60 ? `${s} s ago` : `${Math.round(s / 60)} min ago`;
+  return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`;
 }
 
-function LinkLine({ link }: { link: LinkStatus }) {
-  if (link.kind === "off") return null;
+function KaggleLine({ status, seen }: { status: EngineStatus; seen: number }) {
   const [dot, text] =
-    link.kind === "connected"
-      ? ["ok", "Connected. Clips are being made on Kaggle."]
-      : link.kind === "found"
-        ? ["wait", "Found your notebook, but it isn't answering yet. Is the cell still running?"]
-        : link.kind === "relay-down"
-          ? ["bad", "Can't reach the link service (ntfy.sh). Check your internet, or paste the address above by hand."]
-          : ["wait", "Waiting for your notebook. Run the cell in Kaggle."];
+    status === "ready"
+      ? ["ok", "Your notebook is online and ready."]
+      : seen
+        ? ["bad", `Your notebook stopped answering (last seen ${ago(seen)}). Is the cell still running?`]
+        : ["wait", "Waiting for your notebook. Run the cell in Kaggle and leave it running."];
   return (
     <p className={`linkline linkline--${dot}`}>
       <i aria-hidden="true" />
-      {text} <span className="linkline__t">Checked {ago(link.at)}</span>
+      {text}
     </p>
   );
 }
 
-export function Settings({ profile, update, checkNow, onEngineChange, onLinkChange, link }: Props) {
+export function Settings({ profile, update, checkNow, onEngineChange, onLinkChange, where, onWhere, kaggleSeen, kaggleStatus }: Props) {
   const [code, setCode] = useState(linkCode());
   const [copied, setCopied] = useState(false);
   const [url, setUrl] = useState(engineUrl());
@@ -89,12 +91,23 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
         <h2>Kaggle</h2>
         {code ? (
           <>
+            <div className="row">
+              <Seg
+                label="Make clips on"
+                value={where}
+                options={[
+                  { value: "local", label: "This computer" },
+                  { value: "kaggle", label: "Kaggle" },
+                ]}
+                onChange={onWhere}
+              />
+            </div>
             <p className="hint">
-              Linked. Run this cell in your Kaggle notebook (Internet on). Each time it runs, Studio switches to it by
-              itself within about 10 seconds. Keep this cell private: it works like a password.
+              Run this cell in your Kaggle notebook (Internet on) and leave it running. It picks up the clips you ask for
+              here, makes them on Kaggle's GPU and sends them back. Keep the cell private: the code in it works like a password.
             </p>
             <pre className="cell mono">{kaggleCell(code)}</pre>
-            <LinkLine link={link} />
+            {where === "kaggle" && <KaggleLine status={kaggleStatus} seen={kaggleSeen} />}
             <div className="row">
               <button
                 className="btn btn--ghost"
@@ -111,19 +124,20 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
                 onClick={() => {
                   unlink();
                   setCode(null);
-                  setEngineUrl("");
-                  setUrl(engineUrl());
                   onLinkChange();
-                  onEngineChange();
                 }}
               >
-                Unlink and use this computer
+                Unlink Kaggle
               </button>
             </div>
+            <p className="hint small">
+              Clips travel through ntfy.sh, a free relay, on a private channel. Files up to 15 MB; finished clips are saved on
+              this computer.
+            </p>
           </>
         ) : (
           <>
-            <p className="hint">Make clips on Kaggle's free GPUs. Link once; every new Kaggle session connects by itself.</p>
+            <p className="hint">Make clips on Kaggle's free GPUs. Link once, then run one cell in each new Kaggle session.</p>
             <div className="row">
               <button
                 className="btn btn--ghost"

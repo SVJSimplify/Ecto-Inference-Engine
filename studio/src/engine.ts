@@ -53,6 +53,8 @@ export interface Job {
   total_steps?: number | null;
   preview?: string | null;
   output?: string | null;
+  /** For Kaggle clips: the file's path on the Kaggle machine (edits and Sharpen run there). */
+  remote_output?: string | null;
   metrics?: { ecto?: Metrics } & Metrics | null;
   error?: string | null;
   created_ms: number;
@@ -107,7 +109,11 @@ export const api = {
 
 export const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path;
 export const outputUrl = (path: string, bust?: string | number) =>
-  `${engineUrl()}/v1/video/outputs/${encodeURIComponent(fileName(path))}${bust != null ? `?v=${bust}` : ""}`;
+  /^blob:/.test(path)
+    ? path
+    : /^https?:/.test(path)
+      ? path // a clip from the Kaggle relay
+      : `${engineUrl()}/v1/video/outputs/${encodeURIComponent(fileName(path))}${bust != null ? `?v=${bust}` : ""}`;
 
 export function metricsOf(job: Job): Metrics {
   const m = job.metrics ?? {};

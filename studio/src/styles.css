@@ -336,3 +336,5 @@ h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
 textarea::placeholder { color: rgba(242, 235, 227, 0.32); }
 .shake { animation: shake 0.4s var(--ease); }
 @keyframes shake { 20% { transform: translateX(-6px); } 40% { transform: translateX(5px); } 60% { transform: translateX(-3px); } 80% { transform: translateX(2px); } }
+.hint.small { font-size: 12px; margin-top: 12px; }
+.set .seg { min-width: 260px; }
