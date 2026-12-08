@@ -33,10 +33,12 @@ run nonag   --mode balanced --vae tiny --attn sdpa --nag off
 run max     --mode max      --vae tiny --attn sdpa
 run maxfull --mode max      --vae full --attn sdpa
 run best    --mode max      --vae tiny --attn sage
+run fwbest  --preset fastwan --mode max --vae tiny --attn sage
+run fwfull  --preset fastwan --mode max --vae full --attn sage
 
 echo
 echo "===== SUMMARY: time per clip (excluding model load)"
-for n in base sage nonag max maxfull best; do
+for n in base sage nonag max maxfull best fwbest fwfull; do
   printf "%-8s %s\n" "$n" "$(grep -o 'Done in [0-9.]*s' "t3_$n.log" 2>/dev/null | head -1 || true)"
 done
 echo
