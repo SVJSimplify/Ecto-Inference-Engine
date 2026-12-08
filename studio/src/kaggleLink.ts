@@ -13,7 +13,8 @@ import { engineUrl, setEngineUrl } from "./engine";
 
 const KEY = "ecto.kaggleLink";
 const RELAY = "https://ntfy.sh";
-const TUNNEL = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
+// Addresses from the tunnel services the Kaggle script uses (Cloudflare, then localhost.run, then Pinggy).
+const TUNNEL = /^https:\/\/[a-z0-9-]+\.(trycloudflare\.com|lhr\.life|a\.free\.pinggy\.link)$/;
 
 export function linkCode(): string | null {
   try {

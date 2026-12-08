@@ -26,13 +26,49 @@ if [ ! -x ./cloudflared ]; then
   wget -q -O cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
   chmod +x cloudflared
 fi
-pkill -f "ecto serve" 2>/dev/null; pkill -f "cloudflared tunnel" 2>/dev/null; sleep 1
+pkill -f "ecto serve" 2>/dev/null; pkill -f "cloudflared tunnel" 2>/dev/null; pkill -f "localhost.run|pinggy.io" 2>/dev/null; sleep 1
 nohup ecto serve --host 127.0.0.1 --port 7432 --workers auto > ~/ecto_serve.log 2>&1 &
 for i in $(seq 1 30); do curl -sf http://127.0.0.1:7432/v1/ecto/health >/dev/null && break; sleep 1; done
 curl -sf http://127.0.0.1:7432/v1/ecto/health >/dev/null || { echo "Engine did not start:"; tail -20 ~/ecto_serve.log; exit 1; }
-nohup ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7432 > ~/tunnel.log 2>&1 &
-for i in $(seq 1 40); do url=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' ~/tunnel.log | head -1); [ -n "$url" ] && break; sleep 1; done
-if [ -z "${url:-}" ]; then echo "Tunnel did not start:"; tail -20 ~/tunnel.log; exit 1; fi
+# Open a public address for the engine. Cloudflare's free tunnels are rate limited (Kaggle machines share IPs,
+# so "429" is common): retry a few times, then fall back to localhost.run and Pinggy (plain SSH, no account).
+url=""
+try_cloudflare() {
+  pkill -f "cloudflared tunnel" 2>/dev/null
+  nohup ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7432 > ~/tunnel.log 2>&1 &
+  for i in $(seq 1 30); do
+    url=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' ~/tunnel.log | head -1)
+    [ -n "$url" ] && return 0
+    grep -q "provisioning failed" ~/tunnel.log && return 1
+    sleep 1
+  done
+  return 1
+}
+try_ssh() {  # $1 = log name, rest = ssh arguments; $PATTERN = address regex
+  nohup ssh -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 \
+    -o ExitOnForwardFailure=yes "${@:2}" > ~/"$1".log 2>&1 &
+  for i in $(seq 1 25); do
+    url=$(grep -oE "$PATTERN" ~/"$1".log | head -1)
+    [ -n "$url" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+for wait in 0 8 20; do
+  [ "$wait" -gt 0 ] && { echo "Cloudflare is busy, trying again in ${wait} s..."; sleep "$wait"; }
+  try_cloudflare && break
+done
+if [ -z "$url" ]; then
+  echo "Cloudflare refused. Trying localhost.run..."
+  PATTERN='https://[a-z0-9]+\.lhr\.life' try_ssh tunnel_lhr -R 80:127.0.0.1:7432 nokey@localhost.run
+fi
+if [ -z "$url" ]; then
+  echo "Trying Pinggy (free tunnels last 60 minutes)..."
+  PATTERN='https://[a-z0-9-]+\.a\.free\.pinggy\.link' try_ssh tunnel_pinggy -p 443 -R0:127.0.0.1:7432 a.pinggy.io
+fi
+if [ -z "$url" ]; then
+  echo "No tunnel service answered. Last messages:"; tail -5 ~/tunnel.log ~/tunnel_lhr.log ~/tunnel_pinggy.log 2>/dev/null; exit 1
+fi
 echo
 if [ -n "${ECTO_LINK:-}" ]; then
   # Hand the address to the linked desktop app (it checks this private channel every 20 s).

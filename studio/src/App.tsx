@@ -32,7 +32,7 @@ export function App() {
     const t = setTimeout(() => setToast(""), 3500);
     return () => clearTimeout(t);
   }, [link.kind === "connected" ? link.url : ""]);
-  const onKaggleEngine = /trycloudflare\.com/.test(engineUrl());
+  const onKaggleEngine = /trycloudflare\.com|lhr\.life|pinggy\.link/.test(engineUrl());
 
   const navRef = useRef<HTMLSpanElement>(null);
   const [ind, setInd] = useState<{ x: number; w: number } | null>(null);
