@@ -156,6 +156,7 @@
     <nav class="nav__links" aria-label="Main">
       <div class="nav__item"><a class="nav__link" href="#speed">Speed</a></div>
       <div class="nav__item"><a class="nav__link" href="#work">Features</a></div>
+      <div class="nav__item"><a class="nav__link" href="#studio">Studio</a></div>
       <div class="nav__item"><a class="nav__link" href="#memory">Memory</a></div>
       <div class="nav__item"><a class="nav__link" href="#benchmarks">Benchmarks</a></div>
       <div class="nav__item"><a class="nav__link" href="#faq">Questions</a></div>
@@ -283,7 +284,7 @@
             </div>
             <div class="ui-term__screen" data-term-screen>
               <div class="ui-term__track" data-term-track>
-                <div class="ui-term__ln ui-term__cmd"><span class="ui-term__cwd">~/<span class="ui-term__up">clips/</span>pier</span><span class="ui-term__sig">$</span><span class="ui-term__typed" data-term-cmd>ecto run --preset balanced "lantern pier at dusk"</span></div>
+                <div class="ui-term__ln ui-term__cmd"><span class="ui-term__cwd">~/<span class="ui-term__up">clips/</span>pier</span><span class="ui-term__sig">$</span><span class="ui-term__typed" data-term-cmd>ecto run "lantern pier at dusk" --preset balanced</span></div>
                 <div class="ui-term__ln ui-term__meter" data-term-out data-term-meter><span class="ui-term__bar" style="--p:1"><i></i></span><span class="ui-term__count" data-term-count>5 of 5 stages</span></div>
                 <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">memory plan</span><span class="ui-term__n">fits on the card</span><span class="ui-term__t">auto</span></div>
                 <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">prompt, int8 encoder</span><span class="ui-term__n">umT5</span><span class="ui-term__t">3.7s</span></div>
@@ -383,6 +384,61 @@
     </div>
   </section>
 
+  <section class="section" id="studio" aria-labelledby="studio-h" style="--h: 1">
+    <div class="wrap">
+      <div class="section-head">
+        <h2 id="studio-h">Ecto Studio and checked clips. <span class="muted">Built, now in testing on a T4.</span></h2>
+      </div>
+      <div class="grid">
+        <article class="card card--row card--open span-6">
+          <h3>Type a prompt, get a clip</h3>
+          <p>ecto serve opens a studio in your browser: four presets, size and length, edit the last clip, pick the best of four. Every clip copies as a command.</p>
+          <div class="panel">
+            <div class="stage stage--fade-b"><div class="at-rise to-edge" style="--w:420px;--ay:48px">
+              <div class="ui ui-panel ui-code" data-ui="code">
+                <div class="ui-code__tabs">
+                  <span class="ui-code__tab is-on"><i class="ui-code__lang">SH</i>first-clip.sh</span>
+                  <span class="ui-spacer"></span>
+                  <span class="ui-chip ui-chip--plain ui-code__chip" data-code-chip>127.0.0.1:7432</span>
+                </div>
+                <pre class="ui-code__pre"><code><span class="ui-code__ln" data-n="1" data-note="Measures your card once."><span class="f">ecto</span> doctor</span>
+<span class="ui-code__ln is-mark" data-n="2" data-note="Plain words: draft, fast, balanced, best."><span class="f">ecto</span> run <span class="n">"red fox in snow"</span> --preset draft</span>
+<span class="ui-code__ln" data-n="3"><span class="c">#   --size 720p --seconds 3</span></span>
+<span class="ui-code__ln" data-n="4" data-note="Re-uses the clip, runs a third of the steps."><span class="f">ecto</span> edit fox.mp4 <span class="n">"the same fox at night"</span></span>
+<span class="ui-code__ln" data-n="5"><span class="c"># or the studio in your browser</span></span>
+<span class="ui-code__ln" data-n="6"><span class="f">ecto</span> serve --workers auto</span></code></pre>
+                <div class="ui-code__hint" data-code-hint><span class="ui-dot"></span><span data-code-text>Studio open on port 7432.</span></div>
+              </div>
+            </div></div>
+          </div>
+        </article>
+        <article class="card card--row card--open span-6">
+          <h3>Checks on every clip</h3>
+          <p>Ecto looks at each finished clip and warns in plain words. An optional judge scores drafts after a few steps and keeps the best seed.</p>
+          <div class="panel">
+            <div class="stage stage--fade-b"><div class="at-corner" style="--ax:32px;--ay:56px" data-ui-loop>
+              <div class="ui ui-panel ui-toggles" data-ui="toggles">
+                <div class="ui-head">
+                  <svg class="ui-icon ui-toggles__ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13 4v3.6c0 3-2.1 5.4-5 6.6-2.9-1.2-5-3.6-5-6.6V4z"/><path d="m5.8 8 1.6 1.6 3-3.2"/></svg>
+                  <div class="ui-title">Clip checks · fox.mp4</div>
+                  <span class="ui-spacer"></span>
+                  <div class="ui-meta" data-tg-count>4 of 5 on</div>
+                </div>
+                <ul class="ui-toggles__list">
+                  <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Sharpness</span><span class="ui-tg__sub">Soft frames flagged</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Sharpness"><i></i></button></li>
+                  <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Burnt or crushed pixels</span><span class="ui-tg__sub">Share of clipped pixels</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Burnt or crushed pixels"><i></i></button></li>
+                  <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Motion and sudden jumps</span><span class="ui-tg__sub">Frozen or flickering clips</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Motion and sudden jumps"><i></i></button></li>
+                  <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Unwanted guests</span><span class="ui-tg__sub">People nobody asked for</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Unwanted guests"><i></i></button></li>
+                  <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Best of four drafts</span><span class="ui-tg__sub">Judged after a few steps</span></span><button class="ui-switch" type="button" role="switch" aria-checked="false" aria-label="Best of four drafts"><i></i></button></li>
+                </ul>
+              </div>
+            </div></div>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
   <section class="section ground-surface" id="memory" aria-labelledby="memory-h" style="--h: 1">
     <div class="wrap">
       <div class="grid">
@@ -465,6 +521,7 @@
           <div class="faq__item"><h3>Which models can it run?</h3><p>Wan 2.1 1.3B, Wan 2.2 TI2V-5B and VACE for editing and extending clips.</p></div>
           <div class="faq__item"><h3>Does the speed cost quality?</h3><p>A little. Defaults keep 80% likeness to a plain run. Turn step skipping off for the exact plain result.</p></div>
           <div class="faq__item"><h3>Can a team share one machine?</h3><p>Yes. ecto serve takes jobs over HTTP and runs one worker on each GPU.</p></div>
+          <div class="faq__item"><h3>Is there an app?</h3><p>Ecto Studio runs in your browser from ecto serve. A desktop app that installs everything for you comes next.</p></div>
           <div class="faq__item"><h3>Does it run on Windows?</h3><p>Linux today. Windows is next.</p></div>
           <div class="faq__item"><h3>What does it cost?</h3><p>Nothing. The source is on GitHub; the licence is still being chosen.</p></div>
         </div>
@@ -488,7 +545,7 @@
           <a class="nav__logo" href="#top"><span class="mark" data-mark="ring" aria-hidden="true"></span>Ecto</a>
           <p class="footer__lede">Fast video generation on the GPUs people already own.</p>
         </div>
-        <div class="span-2 footer__col"><h3>Product</h3><ul><li><a href="#speed">Speed</a></li><li><a href="#work">Features</a></li></ul></div>
+        <div class="span-2 footer__col"><h3>Product</h3><ul><li><a href="#speed">Speed</a></li><li><a href="#work">Features</a></li><li><a href="#studio">Studio</a></li></ul></div>
         <div class="span-2 footer__col"><h3>Memory</h3><ul><li><a href="#memory">4 GB cards</a></li><li><a href="#benchmarks">Benchmarks</a></li></ul></div>
         <div class="span-2 footer__col"><h3>Source</h3><ul><li><a href="https://github.com/SVJSimplify/Ecto-Inference-Engine">GitHub</a></li><li><a href="https://github.com/SVJSimplify/Ecto-Inference-Engine#readme">Run guide</a></li></ul></div>
         <div class="span-2 footer__col"><h3>Help</h3><ul><li><a href="#faq">Questions</a></li><li><a href="https://github.com/SVJSimplify/Ecto-Inference-Engine/issues">Issues</a></li></ul></div>
