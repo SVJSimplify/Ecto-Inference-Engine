@@ -4200,7 +4200,32 @@ class WanSequenceParallel:
         for i, blk in enumerate(blocks):
             blk.forward = self._make_forward(i, blk, last)
             self.installed_blocks += 1
+        self._warm_up()
         return True
+
+    def _warm_up(self, tokens: int = 7040):
+        """Run each GPU-2 block once on dummy data during load: GPU 2's first real step otherwise pays its
+        one-time set-up (kernel loading, cuBLAS handles, memory pool growth), measured at +3 s on a T4."""
+        t0 = time.perf_counter()
+        try:
+            rep = self.replicas[0]
+            p = next(rep.parameters())
+            dim = int(rep.scale_shift_table.shape[-1])
+            head = dim // int(rep.attn1.heads)
+            dev, dt = self.dev2, p.dtype
+            with self.torch.inference_mode():
+                h = self.torch.zeros(1, tokens, dim, device=dev, dtype=dt)
+                enc = self.torch.zeros(1, 64, dim, device=dev, dtype=dt)
+                temb = self.torch.zeros(1, 6, dim, device=dev, dtype=self.torch.float32)
+                cos = self.torch.ones(1, tokens, 1, head, device=dev, dtype=self.torch.float32)
+                sin = self.torch.zeros(1, tokens, 1, head, device=dev, dtype=self.torch.float32)
+                for r in self.replicas:
+                    h = type(r).forward(r, h, enc, temb, (cos, sin))
+            if dev.type == "cuda":
+                self.torch.cuda.synchronize(dev)
+            log(f"Two-GPU attention: {self.dev2} warmed up in {time.perf_counter() - t0:.1f}s.")
+        except Exception as exc:
+            log(f"Two-GPU attention: warm-up skipped ({str(exc).splitlines()[0][:100]}).")
 
     def _make_forward(self, i, blk, last):
         ctrl = self
