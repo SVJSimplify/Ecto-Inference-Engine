@@ -37,7 +37,7 @@ echo
 if [ -n "${ECTO_LINK:-}" ]; then
   # Hand the address to the linked desktop app (it checks this private channel every 20 s).
   if curl -sf -m 15 -d "$url" "https://ntfy.sh/ecto-${ECTO_LINK}" >/dev/null; then
-    echo "Sent to your Ecto Studio. It switches to this Kaggle GPU within about 20 seconds."
+    echo "Sent to your Ecto Studio. It switches to this Kaggle GPU within about 10 seconds."
   else
     echo "Could not reach the link service. Paste this into Studio > Settings > Where clips are made:"
     echo "   $url"

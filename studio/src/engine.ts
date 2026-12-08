@@ -32,6 +32,9 @@ export interface JobRequest {
   preset?: Style;
   size?: string;
   seconds?: number;
+  width?: number;
+  height?: number;
+  upscale?: number;
   seed?: number;
   negative_prompt?: string;
   init_video?: string;
@@ -129,12 +132,15 @@ export function watchJobs(onJob: (job: Job) => void, onDown: () => void): () => 
 /** The same clip as a terminal command, so people can script what they made. */
 export function asCommand(r: JobRequest): string {
   const parts = [`ecto run ${JSON.stringify(r.prompt)}`];
+  const extra: string[] = [];
   if (r.preset) parts.push(`--preset ${r.preset}`);
   if (r.size) parts.push(`--size ${r.size}`);
+  if (r.width && r.height) parts.push(`--width ${r.width} --height ${r.height}`);
   if (r.seconds) parts.push(`--seconds ${r.seconds}`);
   if (r.seed != null) parts.push(`--seed ${r.seed}`);
-  if (r.init_video) parts.push(`-- --init-video ${r.init_video} --init-strength ${r.init_strength ?? 0.6}`);
-  return parts.join(" ");
+  if (r.upscale && r.upscale > 1) extra.push(`--upscale ${r.upscale}`);
+  if (r.init_video) extra.push(`--init-video ${r.init_video} --init-strength ${r.init_strength ?? 0.6}`);
+  return parts.join(" ") + (extra.length ? ` -- ${extra.join(" ")}` : "");
 }
 
 /** Turn a clip plus one of its suggested fixes into the next request. */

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { engineUrl, isDesktop, setEngineUrl, type Profile } from "../engine";
 import type { UpdateState } from "../updater";
 import { restartNow } from "../updater";
-import { kaggleCell, linkCode, newLinkCode, unlink } from "../kaggleLink";
+import { kaggleCell, linkCode, newLinkCode, unlink, type LinkStatus } from "../kaggleLink";
 
 interface Props {
   profile: Profile | null;
@@ -10,9 +10,33 @@ interface Props {
   checkNow: () => void;
   onEngineChange: () => void;
   onLinkChange: () => void;
+  link: LinkStatus;
 }
 
-export function Settings({ profile, update, checkNow, onEngineChange, onLinkChange }: Props) {
+function ago(at: number) {
+  const s = Math.max(1, Math.round((Date.now() - at) / 1000));
+  return s < 60 ? `${s} s ago` : `${Math.round(s / 60)} min ago`;
+}
+
+function LinkLine({ link }: { link: LinkStatus }) {
+  if (link.kind === "off") return null;
+  const [dot, text] =
+    link.kind === "connected"
+      ? ["ok", "Connected. Clips are being made on Kaggle."]
+      : link.kind === "found"
+        ? ["wait", "Found your notebook, but it isn't answering yet. Is the cell still running?"]
+        : link.kind === "relay-down"
+          ? ["bad", "Can't reach the link service (ntfy.sh). Check your internet, or paste the address above by hand."]
+          : ["wait", "Waiting for your notebook. Run the cell in Kaggle."];
+  return (
+    <p className={`linkline linkline--${dot}`}>
+      <i aria-hidden="true" />
+      {text} <span className="linkline__t">Checked {ago(link.at)}</span>
+    </p>
+  );
+}
+
+export function Settings({ profile, update, checkNow, onEngineChange, onLinkChange, link }: Props) {
   const [code, setCode] = useState(linkCode());
   const [copied, setCopied] = useState(false);
   const [url, setUrl] = useState(engineUrl());
@@ -67,9 +91,10 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
           <>
             <p className="hint">
               Linked. Run this cell in your Kaggle notebook (Internet on). Each time it runs, Studio switches to it by
-              itself within about 20 seconds. Keep this cell private: it works like a password.
+              itself within about 10 seconds. Keep this cell private: it works like a password.
             </p>
             <pre className="cell mono">{kaggleCell(code)}</pre>
+            <LinkLine link={link} />
             <div className="row">
               <button
                 className="btn btn--ghost"

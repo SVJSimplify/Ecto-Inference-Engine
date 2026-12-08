@@ -23,8 +23,8 @@ export function Library({ jobs, onSubmit, onEdit }: { jobs: Job[]; onSubmit: (r:
         <p className="hint">{q ? "No clip matches that." : "Nothing here yet. Make a clip on the Create tab."}</p>
       ) : (
         <div className="grid">
-          {clips.map((j) => (
-            <button key={j.id} className="card" onClick={() => setOpen(j)}>
+          {clips.map((j, i) => (
+            <button key={j.id} className="card" style={{ ["--i" as string]: Math.min(i, 12) }} onClick={() => setOpen(j)}>
               <video
                 src={outputUrl(j.output!)}
                 muted

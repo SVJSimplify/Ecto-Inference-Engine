@@ -1,7 +1,14 @@
 // Kaggle auto-connect. Each Kaggle session gets a new tunnel address, so the notebook posts it to a private
 // channel (an ntfy.sh topic named after a secret link code) and the app picks it up by itself.
 // The code is 24 random characters: only this app and the notebook it was given to know it.
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+
+export type LinkStatus =
+  | { kind: "off" }
+  | { kind: "waiting"; at: number }
+  | { kind: "found"; url: string; at: number }
+  | { kind: "connected"; url: string; at: number }
+  | { kind: "relay-down"; at: number };
 import { engineUrl, setEngineUrl } from "./engine";
 
 const KEY = "ecto.kaggleLink";
@@ -64,35 +71,48 @@ async function alive(url: string): Promise<boolean> {
   }
 }
 
-/** While linked, checks every 20 s for a new Kaggle address and switches to it once it answers. */
-export function useKaggleLink(onSwitch: (url: string) => void, linkKey: number) {
+/** While linked, checks every 10 s for a new Kaggle address and switches to it once it answers. */
+export function useKaggleLink(onSwitch: (url: string) => void, linkKey: number): LinkStatus {
   const last = useRef<string | null>(null);
+  const [status, setStatus] = useState<LinkStatus>({ kind: linkCode() ? "waiting" : "off", at: Date.now() } as LinkStatus);
   useEffect(() => {
     const code = linkCode();
-    if (!code) return;
+    if (!code) {
+      setStatus({ kind: "off" });
+      return;
+    }
     let stop = false;
     const tick = async () => {
+      const at = Date.now();
+      let url: string | null;
       try {
-        const url = await latestAddress(code);
-        if (stop || !url || url === last.current) return;
-        if (url === engineUrl()) {
-          last.current = url;
-          return;
-        }
-        if (await alive(url)) {
-          last.current = url;
-          setEngineUrl(url);
-          onSwitch(url);
-        }
+        url = await latestAddress(code);
       } catch {
-        /* offline: try again next tick */
+        if (!stop) setStatus({ kind: "relay-down", at });
+        return;
+      }
+      if (stop) return;
+      if (!url) return setStatus({ kind: "waiting", at });
+      if (url === engineUrl()) {
+        last.current = url;
+        return setStatus({ kind: "connected", url, at });
+      }
+      if (await alive(url)) {
+        if (stop) return;
+        last.current = url;
+        setEngineUrl(url);
+        setStatus({ kind: "connected", url, at });
+        onSwitch(url);
+      } else if (!stop) {
+        setStatus({ kind: "found", url, at });
       }
     };
     tick();
-    const t = setInterval(tick, 20000);
+    const t = setInterval(tick, 10000);
     return () => {
       stop = true;
       clearInterval(t);
     };
   }, [onSwitch, linkKey]);
+  return status;
 }

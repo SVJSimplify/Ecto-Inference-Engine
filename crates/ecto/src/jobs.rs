@@ -381,7 +381,26 @@ impl JobManager {
                 continue;
             }
             let mut finished = false;
-            while let Some(msg) = w.rx.recv().await {
+            let mut hard_stopped = false;
+            let mut cancel_seen: Option<std::time::Instant> = None;
+            let cancel_path = self.cancel_file(&id);
+            loop {
+                // Stop must always work: if the worker hasn't stopped 10 s after Stop (stuck in a download or a
+                // GPU call), end it. The next job starts a fresh worker.
+                let msg = tokio::select! {
+                    m = w.rx.recv() => m,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                        if cancel_path.exists() {
+                            let t = *cancel_seen.get_or_insert_with(std::time::Instant::now);
+                            if t.elapsed() > std::time::Duration::from_secs(10) {
+                                hard_stopped = true;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let Some(msg) = msg else { break };
                 match msg {
                     WorkerMsg::Progress(v) => {
                         let kind = v.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
@@ -447,6 +466,18 @@ impl JobManager {
                 }
             }
             let _ = std::fs::remove_file(self.cancel_file(&id));
+            if hard_stopped {
+                if let Some(mut dead) = worker.take() {
+                    let _ = dead.child.kill().await;
+                }
+                self.update(&id, "cancelled", |j| {
+                    j.status = "cancelled".into();
+                    j.stage = None;
+                    j.finished_ms = Some(now_ms());
+                })
+                .await;
+                continue;
+            }
             if !finished {
                 self.finish_crashed(&id).await;
                 if let Some(mut dead) = worker.take() {

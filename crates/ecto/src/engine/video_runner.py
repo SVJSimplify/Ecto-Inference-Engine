@@ -843,6 +843,41 @@ def emit_step_preview(latents, step: int, torch_mod):
             log(f"Live preview off ({str(exc).splitlines()[0][:100]})")
 
 
+def _start_cancel_watch(job):
+    """Stop works at any moment, not only between steps: while loading or downloading, a watcher thread sees the
+    cancel file and interrupts the main thread (KeyboardInterrupt), which the serve loop reports as cancelled."""
+    import threading
+    import _thread
+
+    done = threading.Event()
+
+    def watch():
+        while not done.wait(0.3):
+            path = job.get("cancel_file")
+            if path and os.path.exists(path):
+                job["cancelled"] = True
+                if not done.wait(1.5):  # give the step callback a moment to stop cleanly first
+                    _thread.interrupt_main()
+                return
+
+    t = threading.Thread(target=watch, daemon=True, name="ecto-cancel-watch")
+    t.start()
+    return (done, t)
+
+
+def _stop_cancel_watch(watch):
+    if not watch:
+        return
+    done, t = watch
+    done.set()
+    t.join(timeout=2)
+    try:  # swallow an interrupt that was raised just as the job finished
+        for _ in range(1000):
+            pass
+    except KeyboardInterrupt:
+        pass
+
+
 def serve_cancel_requested() -> bool:
     job = SERVE_STATE.get("job")
     path = job.get("cancel_file") if job else None
@@ -7090,6 +7125,7 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
             job["cancel_file"] = req.pop("cancel_file", None)
             job["preview"] = bool(req.pop("preview", False))
             SERVE_STATE["job"] = job
+            watch = _start_cancel_watch(job)
             unknown = sorted(k for k in req if k.replace("-", "_") not in valid)
             if unknown:
                 raise ValueError(f"unknown argument(s): {', '.join(unknown)}")
@@ -7125,12 +7161,22 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 pass
             print("ECTO_JOB_CANCELLED " + json.dumps({"job": job["id"]}), flush=True)
         except KeyboardInterrupt:
-            raise
+            if not job.get("cancelled"):
+                raise
+            try:
+                Path(job_args.output).unlink()
+            except Exception:
+                pass
+            print("ECTO_JOB_CANCELLED " + json.dumps({"job": job["id"]}), flush=True)
         except BaseException as exc:  # SystemExit from validation must not kill the server
+            if job.get("cancelled"):  # stopped mid-download or mid-load: whatever broke, the user asked to stop
+                print("ECTO_JOB_CANCELLED " + json.dumps({"job": job["id"]}), flush=True)
+                continue
             if isinstance(exc, Exception):
                 dump_debug(exc)
             print("ECTO_JOB_ERROR " + json.dumps({"job": job["id"], "error": f"{type(exc).__name__}: {exc}"}), flush=True)
         finally:
+            _stop_cancel_watch(locals().get("watch"))
             SERVE_STATE["job"] = None
             park_serve_components(torch)
 

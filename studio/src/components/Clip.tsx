@@ -69,9 +69,14 @@ export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r:
   );
 }
 
-export function ClipThumb({ job, active, onClick }: { job: Job; active?: boolean; onClick: () => void }) {
+export function ClipThumb({ job, active, index = 0, onClick }: { job: Job; active?: boolean; index?: number; onClick: () => void }) {
   return (
-    <button className={`thumb${active ? " is-active" : ""}`} onClick={onClick} title={job.request.prompt}>
+    <button
+      className={`thumb${active ? " is-active" : ""}`}
+      style={{ ["--i" as string]: index }}
+      onClick={onClick}
+      title={job.request.prompt}
+    >
       <video
         src={outputUrl(job.output!)}
         muted

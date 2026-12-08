@@ -39,7 +39,11 @@ async function runUpdate(set: (s: UpdateState) => void, manual: boolean) {
     set({ kind: "ready", version: update.version, notes: update.body ?? undefined });
   } catch (e) {
     // A failed background check stays quiet; the next one retries.
-    if (manual) set({ kind: "error", message: e instanceof Error ? e.message : String(e) });
+    const msg = e instanceof Error ? e.message : String(e);
+    // No release has been published yet (or the feed is between releases): nothing to install.
+    if (/release JSON|404|not found/i.test(msg)) {
+      if (manual) set({ kind: "current" });
+    } else if (manual) set({ kind: "error", message: "No internet connection, or the update server didn't answer. Try again later." });
   } finally {
     running = false;
   }

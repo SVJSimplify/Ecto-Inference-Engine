@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, engineUrl, type Job, type JobRequest } from "./engine";
 import { useEngine } from "./useEngine";
 import { useUpdater, restartNow } from "./updater";
@@ -24,8 +24,28 @@ export function App() {
   const { state: update, checkNow } = useUpdater();
   const [linkKey, setLinkKey] = useState(0);
   const onKaggle = useCallback(() => setEngineKey((k) => k + 1), []);
-  useKaggleLink(onKaggle, linkKey);
+  const link = useKaggleLink(onKaggle, linkKey);
+  const [toast, setToast] = useState("");
+  useEffect(() => {
+    if (link.kind !== "connected") return;
+    setToast("Connected to your Kaggle GPU");
+    const t = setTimeout(() => setToast(""), 3500);
+    return () => clearTimeout(t);
+  }, [link.kind === "connected" ? link.url : ""]);
   const onKaggleEngine = /trycloudflare\.com/.test(engineUrl());
+
+  const navRef = useRef<HTMLSpanElement>(null);
+  const [ind, setInd] = useState<{ x: number; w: number } | null>(null);
+  useLayoutEffect(() => {
+    const place = () => {
+      const el = navRef.current?.parentElement?.querySelector<HTMLElement>('.tab[aria-current="page"]');
+      if (el) setInd({ x: el.offsetLeft + 12, w: el.offsetWidth - 24 });
+    };
+    place();
+    document.fonts?.ready.then(place);
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [tab]);
 
   const list = useMemo(() => [...jobs.values()].sort((a, b) => b.created_ms - a.created_ms), [jobs]);
 
@@ -58,6 +78,7 @@ export function App() {
           </>
         }
       >
+        <span ref={navRef} className="tab__ind" style={ind ? { transform: `translateX(${ind.x}px)`, width: ind.w } : { width: 0 }} aria-hidden="true" />
         {TABS.map((t) => (
           <button key={t.id} className="tab" aria-current={tab === t.id ? "page" : undefined} onClick={() => setTab(t.id)}>
             {t.label}
@@ -65,7 +86,13 @@ export function App() {
         ))}
       </TitleBar>
 
-      <main className="main">
+      {toast && (
+        <div className="toast" role="status">
+          <i aria-hidden="true" />
+          {toast}
+        </div>
+      )}
+      <main className="main" key={tab}>
         {tab === "create" && (
           <Create
             jobs={list}
@@ -96,6 +123,7 @@ export function App() {
             checkNow={checkNow}
             onEngineChange={() => setEngineKey((k) => k + 1)}
             onLinkChange={() => setLinkKey((k) => k + 1)}
+            link={link}
           />
         )}
       </main>
