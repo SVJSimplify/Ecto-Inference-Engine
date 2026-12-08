@@ -3,6 +3,7 @@
 // only the space for them is reserved.
 import { useEffect, useState, type ReactNode } from "react";
 import { isDesktop } from "../engine";
+import wordmark from "../assets/ecto-wordmark-tight.svg";
 
 const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
 
@@ -14,8 +15,7 @@ async function win() {
 export function Mark({ size = 18 }: { size?: number }) {
   return (
     <svg className="mark" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
-      <circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" strokeWidth="3.2" />
-      <circle cx="12" cy="12" r="2.6" fill="currentColor" />
+      <rect x="3.6" y="3.6" width="16.8" height="16.8" rx="5" fill="none" stroke="currentColor" strokeWidth="3.4" />
     </svg>
   );
 }
@@ -38,8 +38,8 @@ export function TitleBar({ children, right }: { children?: ReactNode; right?: Re
   return (
     <header className={`titlebar${isMac && isDesktop ? " titlebar--mac" : ""}`} data-tauri-drag-region>
       <div className="titlebar__brand" data-tauri-drag-region>
-        <Mark />
-        <span data-tauri-drag-region>Ecto Studio</span>
+        <img className="titlebar__wm" src={wordmark} alt="Ecto" draggable={false} data-tauri-drag-region />
+        <span className="titlebar__sub" data-tauri-drag-region>Studio</span>
       </div>
       <nav className="titlebar__nav">{children}</nav>
       <div className="titlebar__fill" data-tauri-drag-region />

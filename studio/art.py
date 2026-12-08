@@ -18,9 +18,9 @@ def glow(size, center, radius, color, alpha):
 
 
 def ring(d, cx, cy, r, w, color):
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=w)
-    dot = r * 0.31
-    d.ellipse([cx - dot, cy - dot, cx + dot, cy + dot], fill=color)
+    """The Ecto mark: the frame-shaped o from the wordmark (a rounded square frame)."""
+    rad = r * 0.48
+    d.rounded_rectangle([cx - r, cy - r, cx + r, cy + r], radius=rad, outline=color, width=int(w * 1.15))
 
 
 def icon(px: int) -> Image.Image:
@@ -36,7 +36,7 @@ def icon(px: int) -> Image.Image:
     img.paste(tile, (0, 0), mask)
     d = ImageDraw.Draw(img)
     d.rounded_rectangle([m, m, s - m, s - m], radius=int(s * 0.22), outline=(255, 255, 255, 22), width=max(SS, s // 160))
-    ring(d, s // 2, s // 2, int(s * 0.25), int(s * 0.085), ACC + (255,))
+    ring(d, s // 2, s // 2, int(s * 0.264), int(s * 0.08), ACC + (255,))
     return img.resize((px, px), Image.LANCZOS)
 
 
@@ -44,14 +44,22 @@ def text(d, xy, t, size, font, fill, anchor="la"):
     d.text(xy, t, font=ImageFont.truetype(font, size), fill=fill, anchor=anchor)
 
 
+def wordmark(width_px: int) -> Image.Image:
+    """The ecto wordmark (assets/brand/ecto-wordmark.svg), rasterised with rsvg-convert."""
+    import subprocess, io
+    svg = Path(__file__).resolve().parent.parent / "assets" / "brand" / "ecto-wordmark.svg"
+    png = subprocess.run(["rsvg-convert", "-w", str(width_px), str(svg)], capture_output=True, check=True).stdout
+    return Image.open(io.BytesIO(png)).convert("RGBA")
+
+
 def installer_sidebar():  # NSIS welcome/finish: 164x314
     w, h = 164 * SS, 314 * SS
     im = Image.new("RGBA", (w, h), BG + (255,))
     im.alpha_composite(glow((w, h), (w // 2, int(h * 1.02)), int(w * 0.75), ACC, 90))
+    wm = wordmark(150 * SS)
+    im.alpha_composite(wm, (int(8 * SS), int(206 * SS)))
     d = ImageDraw.Draw(im)
-    ring(d, 34 * SS, 44 * SS, 13 * SS, 5 * SS, ACC)
-    text(d, (24 * SS, 236 * SS), "Ecto", 30 * SS, SEMI, INK)
-    text(d, (24 * SS, 272 * SS), "Studio", 30 * SS, SEMI, ACC)
+    text(d, (24 * SS, 276 * SS), "Studio", 22 * SS, REG, MUTED)
     return im.resize((164, 314), Image.LANCZOS).convert("RGB")
 
 
@@ -80,9 +88,9 @@ def wix_dialog():  # WiX welcome: 493x312
     im.alpha_composite(glow((w, h), (82 * SS, h), int(150 * SS), ACC, 90))
     d = ImageDraw.Draw(im)
     d.rectangle([164 * SS, 0, w, h], fill=(250, 248, 245, 255))  # WiX draws its text on the right part
-    ring(d, 34 * SS, 44 * SS, 13 * SS, 5 * SS, ACC)
-    text(d, (24 * SS, 234 * SS), "Ecto", 30 * SS, SEMI, INK)
-    text(d, (24 * SS, 270 * SS), "Studio", 30 * SS, SEMI, ACC)
+    im.alpha_composite(wordmark(150 * SS), (int(8 * SS), int(204 * SS)))
+    d = ImageDraw.Draw(im)
+    text(d, (24 * SS, 274 * SS), "Studio", 22 * SS, REG, MUTED)
     return im.resize((493, 312), Image.LANCZOS).convert("RGB")
 
 

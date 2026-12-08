@@ -51,7 +51,9 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 }
 .titlebar--mac { padding-left: 84px; }
 .titlebar button, .titlebar a, .titlebar input { -webkit-app-region: no-drag; }
-.titlebar__brand { display: flex; align-items: center; gap: 8px; font-weight: 600; letter-spacing: -0.01em; }
+.titlebar__brand { display: flex; align-items: center; gap: 7px; }
+.titlebar__wm { height: 17px; width: auto; display: block; }
+.titlebar__sub { color: var(--muted); font-size: 13px; padding-top: 1px; }
 .mark { color: var(--accent); flex: none; }
 .titlebar__nav { display: flex; gap: 2px; }
 .titlebar__fill { flex: 1; align-self: stretch; }
