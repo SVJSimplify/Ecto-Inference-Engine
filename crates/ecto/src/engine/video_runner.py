@@ -1662,8 +1662,30 @@ def run_from_init_video(call_pipe, pipe, kw, args, torch_mod, gen_device, info, 
     p0 = next(vae.parameters())
     x = torch_mod.from_numpy(frames.copy()).to(p0.device).permute(3, 0, 1, 2).unsqueeze(0)
     x = x.to(p0.dtype).div(127.5).sub(1.0)
-    with torch_mod.inference_mode():
-        z = vae.encode(x).latent_dist.mode().float()
+    try:
+        with torch_mod.inference_mode():
+            z = vae.encode(x).latent_dist.mode().float()
+    except torch_mod.OutOfMemoryError:
+        log("VAE encode ran out of video memory; retrying in tiles with the text encoder moved to RAM.")
+        parked = []
+        for name in TEXT_ENCODER_ATTRS:
+            te = getattr(pipe, name, None)
+            if te is not None and getattr(next(te.parameters(), None), "is_cuda", False):
+                parked.append((te, next(te.parameters()).device))
+                te.to("cpu")
+        torch_mod.cuda.empty_cache()
+        tiled = hasattr(vae, "enable_tiling")
+        if tiled:
+            vae.enable_tiling()
+        try:
+            with torch_mod.inference_mode():
+                z = vae.encode(x).latent_dist.mode().float()
+        finally:
+            if tiled and hasattr(vae, "disable_tiling"):
+                vae.disable_tiling()
+            for te, dev in parked:
+                te.to(dev)
+    del x
     cfg = vae.config
     mean = torch_mod.tensor(cfg.latents_mean, device=z.device).view(1, -1, 1, 1, 1)
     std = torch_mod.tensor(cfg.latents_std, device=z.device).view(1, -1, 1, 1, 1)
@@ -1707,13 +1729,23 @@ class Judge:
         self.siglip = "siglip" in str(getattr(self.model.config, "model_type", "")).lower()
         self._text = {}
 
+    def _vec(self, out):
+        """get_*_features returns a tensor in older transformers and a model output (pooler_output) in newer ones."""
+        if hasattr(out, "float"):
+            return out.float()
+        for name in ("pooler_output", "image_embeds", "text_embeds"):
+            v = getattr(out, name, None)
+            if v is not None:
+                return v.float()
+        return out[1].float() if isinstance(out, (tuple, list)) and len(out) > 1 else out[0].float()
+
     def _text_feats(self, texts):
         key = tuple(texts)
         if key not in self._text:
             kw = dict(padding="max_length", max_length=64) if self.siglip else dict(padding=True, max_length=77)
             tok = self.proc(text=list(texts), return_tensors="pt", truncation=True, **kw).to(self.dev)
             with self.torch.inference_mode():
-                f = self.model.get_text_features(**tok).float()
+                f = self._vec(self.model.get_text_features(**tok))
             self._text[key] = f / f.norm(dim=-1, keepdim=True)
         return self._text[key]
 
@@ -1721,7 +1753,7 @@ class Judge:
         """(n_images, n_texts) match readings in [0, 1]."""
         pix = self.proc(images=list(images_u8), return_tensors="pt")["pixel_values"].to(self.dev, self.dtype)
         with self.torch.inference_mode():
-            f = self.model.get_image_features(pixel_values=pix).float()
+            f = self._vec(self.model.get_image_features(pixel_values=pix))
         f = f / f.norm(dim=-1, keepdim=True)
         cos = f @ self._text_feats(texts).T
         if self.siglip:
@@ -4751,6 +4783,12 @@ def load_transformer_weights(transformer, ref: str, torch_mod, local_only: bool 
     own = transformer.state_dict()
     missing = [k for k in own if k not in sd]
     unexpected = [k for k in sd if k not in own]
+    # FastWan was trained with video sparse attention; its gate weights have no use in dense attention.
+    unused = [k for k in unexpected if ".to_gate_compress." in k]
+    if unused:
+        log(f"Ignoring {len(unused)} sparse-attention gate weights (Ecto runs attention dense).")
+        unexpected = [k for k in unexpected if k not in unused]
+        sd = {k: v for k, v in sd.items() if k not in unused}
     bad_shape = [k for k in sd if k in own and tuple(sd[k].shape) != tuple(own[k].shape)]
     if missing or unexpected or bad_shape:
         raise RuntimeError(
