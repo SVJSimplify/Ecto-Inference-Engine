@@ -99,6 +99,14 @@ def on_engine_job(j):
         return
     app = st["app"]
     status = j.get("status")
+    # Show the engine's own messages in the cell, so loading, downloads and errors are visible here.
+    tail = j.get("log_tail") or []
+    last = st.get("last_log")
+    start = (len(tail) - 1 - tail[::-1].index(last)) + 1 if last in tail else 0
+    for line in tail[start:]:
+        print("   " + line[:220], flush=True)
+    if tail:
+        st["last_log"] = tail[-1]
     if status == "running":
         step, total = j.get("step"), j.get("total_steps")
         if step != st.get("step") or j.get("stage") != st.get("stage"):
@@ -196,9 +204,26 @@ def hello():
     send({"t": "hello", "gpu": prof.get("gpu"), "gpus": prof.get("gpus"), "vram_gb": prof.get("vram_gb"), "busy": busy})
 
 
+def gpu_line():
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+        return " | ".join(f"GPU{p[0]} {p[1].strip()}% {int(p[2]) / 1024:.1f} GB" for p in (l.split(",") for l in out.splitlines()))
+    except Exception:
+        return "nvidia-smi not available: is a GPU accelerator turned on for this notebook?"
+
+
 def heartbeat():
+    n = 0
     while True:
         hello()
+        with lock:
+            busy = bool(jobs)
+        if busy and n % 2 == 0:
+            say("GPUs: " + gpu_line())
+        n += 1
         time.sleep(20)
 
 
@@ -241,6 +266,7 @@ def main():
             sys.exit("The engine did not start. See ~/ecto_serve.log")
     for fn in (watch_engine, heartbeat):
         threading.Thread(target=fn, daemon=True).start()
+    say("GPUs: " + gpu_line())
     say("Linked to your Ecto Studio. Make clips in the app; they are made here and sent back.")
     say("Leave this cell running. Stop it with the stop button.")
     listen()
