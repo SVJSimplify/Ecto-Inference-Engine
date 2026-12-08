@@ -1,0 +1,15 @@
+/* GitHub star button: the only link to the repository on the site. */
+.gh-star {
+  display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 14px 0 12px;
+  border-radius: 10px; background: #0d1017; border: 1px solid rgb(255 255 255 / .14); color: #fff;
+  font: 600 15px/1 var(--font-text, system-ui, sans-serif); letter-spacing: -.01em; text-decoration: none;
+  white-space: nowrap; transition: background .16s ease, border-color .16s ease, transform .12s ease;
+}
+.gh-star:hover { background: #1b2030; border-color: rgb(255 255 255 / .28); transform: translateY(-1px); }
+.gh-star:active { transform: translateY(1px); }
+.gh-star:focus-visible { outline: 2px solid var(--p-accent, #ff8a3d); outline-offset: 2px; }
+.gh-star svg { width: 20px; height: 20px; flex: none; fill: currentColor; }
+.gh-star [data-gh-stars] { font-variant-numeric: tabular-nums; min-width: 2ch; }
+@media (max-width: 560px) { .gh-star { height: 36px; padding: 0 10px; } }
+/* keep the star visible in the closed phone menu bar too (the kit shows only the primary button there) */
+.nav:not(.is-open) .nav__actions > .gh-star { display: inline-flex; }

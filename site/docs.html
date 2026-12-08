@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en" data-type="software" data-radius="sharp">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ecto docs: install, presets and options</title>
+<meta name="description" content="How to install Ecto, make your first AI video clip, choose a preset, use two GPUs, run Ecto Studio and fix common errors.">
+<meta property="og:title" content="Ecto docs">
+<meta property="og:description" content="Install Ecto and make fast AI video on the GPU you already own.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#12151d">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400..700&family=JetBrains+Mono:wght@400..500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/system.css">
+<link rel="stylesheet" href="assets/gh-star.css">
+<style>
+:root {
+  --p-bg: #12151d; --p-surface: #1b2030; --p-ink: #f2ebe3; --p-muted: #a9a29a;
+  --p-accent: #ff8a3d; --p-accent-ink: #12151d; --p-action: #ff8a3d; --p-action-ink: #12151d;
+  --font-display: "Host Grotesk", system-ui, sans-serif;
+  --font-text: "Host Grotesk", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  --display-weight: 500; --display-tracking: -0.035em;
+}
+@view-transition { navigation: auto; }
+::view-transition-old(root) { animation: ecto-out .32s cubic-bezier(.4,0,.2,1) both; }
+::view-transition-new(root) { animation: ecto-in .42s cubic-bezier(.2,0,0,1) both; }
+@keyframes ecto-out { to { opacity: 0; transform: translateY(-12px); filter: blur(2px); } }
+@keyframes ecto-in { from { opacity: 0; transform: translateY(16px); filter: blur(2px); } }
+@media (prefers-reduced-motion: reduce) { @view-transition { navigation: none; } }
+html { scroll-padding-top: 96px; }
+
+/* docs layout: contents on the left, the guide on the right */
+.docs { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: clamp(32px, 5vw, 72px); padding-block: 120px 96px; }
+.toc { position: sticky; top: 96px; align-self: start; display: flex; flex-direction: column; gap: 2px; font-size: 15px; }
+.toc p { margin: 0 0 8px; color: var(--p-muted); font-size: 13px; }
+.toc a { color: var(--p-muted); text-decoration: none; padding: 6px 10px; border-radius: 8px; border-left: 2px solid transparent; transition: color .15s, background .15s; }
+.toc a:hover { color: var(--p-ink); background: rgb(255 255 255 / .04); }
+.toc a.is-on { color: var(--p-ink); border-left-color: var(--p-accent); background: rgb(255 138 61 / .07); }
+.doc { max-width: 780px; min-width: 0; }
+.doc h1 { font-size: clamp(36px, 5vw, 56px); line-height: 1.02; margin: 0 0 16px; }
+.doc .lead { font-size: 19px; color: var(--p-muted); margin: 0 0 40px; max-width: 62ch; }
+.doc section { padding-top: 48px; margin-top: 48px; border-top: 1px solid rgb(255 255 255 / .08); }
+.doc section:first-of-type { border-top: 0; margin-top: 0; padding-top: 0; }
+.doc h2 { font-size: clamp(26px, 3vw, 34px); line-height: 1.1; margin: 0 0 14px; }
+.doc h3 { font-size: 18px; margin: 28px 0 10px; }
+.doc p, .doc li { font-size: 16.5px; line-height: 1.65; max-width: 70ch; }
+.doc ul, .doc ol { padding-left: 22px; }
+.doc li + li { margin-top: 6px; }
+.doc code { font-family: var(--font-mono); font-size: .88em; background: rgb(255 255 255 / .06); padding: 2px 6px; border-radius: 6px; overflow-wrap: anywhere; }
+.code { position: relative; margin: 16px 0 20px; }
+.code pre { margin: 0; background: #0b0e14; border: 1px solid rgb(255 255 255 / .1); border-radius: 12px; padding: 46px 18px 16px; overflow-x: auto; }
+.code pre code { background: none; padding: 0; font-size: 14px; line-height: 1.7; color: #e6dfd6; white-space: pre; }
+.code button { position: absolute; top: 8px; right: 8px; min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid rgb(255 255 255 / .16);
+  background: #1b2030; color: var(--p-ink); font: 500 13px/1 var(--font-text); cursor: pointer; transition: background .15s, transform .12s; }
+.code button:hover { background: #262d42; transform: translateY(-1px); }
+.code button:active { transform: translateY(1px); }
+.tbl { overflow-x: auto; margin: 16px 0 20px; border: 1px solid rgb(255 255 255 / .1); border-radius: 12px; }
+.tbl table { width: 100%; border-collapse: collapse; font-size: 15px; min-width: 560px; }
+.tbl th, .tbl td { text-align: left; padding: 11px 14px; border-top: 1px solid rgb(255 255 255 / .07); vertical-align: top; }
+.tbl thead th { border-top: 0; color: var(--p-muted); font-weight: 500; font-size: 13.5px; background: rgb(255 255 255 / .03); }
+.tbl td.n { font-family: var(--font-mono); font-size: 14px; white-space: nowrap; }
+.note { border-left: 3px solid var(--p-accent); background: rgb(255 138 61 / .06); padding: 12px 16px; border-radius: 0 10px 10px 0; margin: 16px 0; }
+.note p { margin: 0; }
+.doc a:not(.gh-star) { color: var(--p-accent); text-underline-offset: 3px; }
+.foot { border-top: 1px solid rgb(255 255 255 / .08); padding-block: 28px 40px; color: var(--p-muted); font-size: 14px; display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between; }
+.foot a { color: var(--p-muted); }
+@media (max-width: 900px) {
+  .docs { grid-template-columns: minmax(0, 1fr); padding-top: 96px; }
+  .toc { position: static; flex-direction: row; flex-wrap: wrap; gap: 6px; }
+  .toc p { width: 100%; }
+  .toc a { border: 1px solid rgb(255 255 255 / .1); }
+}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#guide">Skip to content</a>
+<header class="nav nav--centre">
+  <div class="wrap nav__bar">
+    <a class="nav__logo" href="./"><span class="mark" data-mark="ring" aria-hidden="true"></span>Ecto</a>
+    <nav class="nav__links" aria-label="Main">
+      <div class="nav__item"><a class="nav__link" href="./#speed">Speed</a></div>
+      <div class="nav__item"><a class="nav__link" href="./#studio">Studio</a></div>
+      <div class="nav__item"><a class="nav__link" href="./#benchmarks">Benchmarks</a></div>
+      <div class="nav__item"><a class="nav__link" href="docs" aria-current="page">Docs</a></div>
+    </nav>
+    <div class="nav__actions">
+      <a class="gh-star" href="https://github.com/SVJSimplify/Ecto-Inference-Engine" aria-label="Star Ecto on GitHub"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span data-gh-stars>Star</span></a>
+    </div>
+    <button class="nav__toggle" type="button" aria-expanded="false" aria-label="Menu">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="wrap docs">
+  <nav class="toc" aria-label="On this page">
+    <p>On this page</p>
+    <a href="#install">Install</a>
+    <a href="#first-clip">First clip</a>
+    <a href="#presets">Presets</a>
+    <a href="#two-gpus">Two GPUs</a>
+    <a href="#studio">Ecto Studio</a>
+    <a href="#api">Job API</a>
+    <a href="#options">Options</a>
+    <a href="#memory">Low memory</a>
+    <a href="#kaggle">Kaggle and Colab</a>
+    <a href="#troubleshooting">Troubleshooting</a>
+    <a href="#licences">Licences</a>
+  </nav>
+
+  <main class="doc" id="guide">
+    <h1>Ecto docs</h1>
+    <p class="lead">Install Ecto, make a clip, pick a preset and get the most out of your GPU. Every time on this page was measured on a Tesla T4 with Wan 2.1 1.3B at 480p for a 2-second clip, with the model already loaded.</p>
+
+    <section id="install">
+      <h2>Install</h2>
+      <p>One command on Linux, macOS or WSL2. It sets up the Python runtime, builds the <code>ecto</code> command if Rust is available, and installs a PyTorch that still supports your GPU (older Maxwell, Pascal and Volta cards get PyTorch 2.14 or older).</p>
+      <div class="code"><pre><code>curl -fsSL https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main/install.sh | bash</code></pre></div>
+      <p>To update later, run the same command again. Native Windows is not supported yet; use WSL2.</p>
+    </section>
+
+    <section id="first-clip">
+      <h2>Your first clip</h2>
+      <p>Measure your PC once, then make a clip. The first run downloads the model (about 27 GB).</p>
+      <div class="code"><pre><code>ecto doctor
+ecto run "A sailboat crossing a calm fjord at dawn" --preset draft --size 480p --seconds 2 -o boat.mp4</code></pre></div>
+      <p>More things you can do:</p>
+      <div class="code"><pre><code>ecto run "A red fox in snow" --explain            # show the plan without generating
+ecto edit boat.mp4 "the same fjord at night"      # edit a clip and keep the scene
+ecto run "A red fox in snow" -- --drafts 4       # any extra option goes after --
+ecto serve --workers auto                         # Ecto Studio and the job API</code></pre></div>
+    </section>
+
+    <section id="presets">
+      <h2>Presets</h2>
+      <p>A preset picks the model, steps and decoder for you. Options you set yourself always win.</p>
+      <div class="tbl"><table>
+        <thead><tr><th>Preset</th><th>What it uses</th><th>One T4</th><th>Look</th></tr></thead>
+        <tbody>
+          <tr><td><code>fastwan</code></td><td>FastWan, 3 steps</td><td class="n">29.8 s</td><td>Best of the fast presets; weights allow business use</td></tr>
+          <tr><td><code>draft</code></td><td>Lightning, 2 steps</td><td class="n">31.7 s</td><td>Quick look; repetitive water detail; non-commercial weights</td></tr>
+          <tr><td><code>turbo</code></td><td>CausVid at half size, then upscaled</td><td class="n">39 s</td><td>Soft, for previews</td></tr>
+          <tr><td><code>fast</code></td><td>CausVid, 8 steps</td><td class="n">75 s</td><td>Sharp, a little glossy</td></tr>
+          <tr><td><code>balanced</code></td><td>CausVid, 8 steps, light guidance</td><td class="n">93 s</td><td>Natural</td></tr>
+          <tr><td><code>best</code></td><td>Full model, 30 steps, step skipping</td><td class="n">176 s</td><td>Highest quality</td></tr>
+        </tbody>
+      </table></div>
+      <p>Add <code>--vae tiny</code> to decode in about 1 s instead of 11 to 14 s, with slightly softer detail: <code>fastwan</code> then takes 19.7 s and <code>draft</code> 14.2 s on one T4.</p>
+    </section>
+
+    <section id="two-gpus">
+      <h2>Two GPUs</h2>
+      <p>Add <code>--mode max</code> to use both GPUs for one clip. The output is identical to one GPU.</p>
+      <ul>
+        <li><strong>Fast presets</strong> (<code>fastwan</code>, <code>draft</code>): each GPU takes half of the video, so a step drops from 6.0 s to 3.7 s. FastWan with the tiny decoder: 19.7 s on one T4, 14.8 s on two.</li>
+        <li><strong>Presets with guidance</strong> (<code>best</code>): the two guidance passes run on separate GPUs, 176 s on one T4 and 126 s on two.</li>
+        <li><strong>Many clips</strong>: <code>ecto serve --workers auto</code> runs one clip per GPU, two at a time.</li>
+      </ul>
+    </section>
+
+    <section id="studio">
+      <h2>Ecto Studio</h2>
+      <p>Studio is a page in your browser for making clips without the command line.</p>
+      <div class="code"><pre><code>ecto serve --workers auto
+# then open http://127.0.0.1:7432/</code></pre></div>
+      <p>Type a prompt, pick a preset and press Make it (or Ctrl+Enter). Replies edit the last clip and keep its scene. Each clip shows its quality checks and copies as the exact command. A desktop app is in progress.</p>
+    </section>
+
+    <section id="api">
+      <h2>Job API</h2>
+      <p><code>ecto serve</code> keeps the model loaded between jobs and listens on <code>127.0.0.1:7432</code>.</p>
+      <div class="code"><pre><code>curl -s localhost:7432/v1/video/jobs -H 'Content-Type: application/json' \
+     -d '{"prompt": "a red fox in snow", "preset": "fastwan", "seconds": 2, "seed": 7}'
+curl -N localhost:7432/v1/video/events</code></pre></div>
+      <div class="tbl"><table>
+        <thead><tr><th>Endpoint</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>POST /v1/video/jobs</code></td><td>Queue a job; <code>prompt</code> is required, any option can be added</td></tr>
+          <tr><td><code>GET /v1/video/jobs/{id}</code></td><td>Status, stage, step, timings and errors</td></tr>
+          <tr><td><code>POST /v1/video/jobs/{id}/cancel</code></td><td>Cancel; a running job stops at the next step</td></tr>
+          <tr><td><code>GET /v1/video/events</code></td><td>Live progress as server-sent events</td></tr>
+          <tr><td><code>GET /v1/video/outputs/{file}</code></td><td>The finished MP4</td></tr>
+          <tr><td><code>GET /v1/ecto/profile</code></td><td>This PC's <code>ecto doctor</code> results</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section id="options">
+      <h2>Options</h2>
+      <p>The options most people need. Run <code>ecto run --help</code> for all of them.</p>
+      <div class="tbl"><table>
+        <thead><tr><th>Option</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>--size 480p</code>, <code>--seconds 2</code></td><td>Resolution (360p to 1080p) and length</td></tr>
+          <tr><td><code>--seed 42</code></td><td>Same seed and settings give the same clip</td></tr>
+          <tr><td><code>--mode max</code></td><td>Use both GPUs for one clip</td></tr>
+          <tr><td><code>--vae tiny | light | full</code></td><td>Decoder: tiny is about 1 s, full is the sharpest</td></tr>
+          <tr><td><code>--negative-prompt "..."</code></td><td>What to keep out; the fast presets write one from your prompt when left empty</td></tr>
+          <tr><td><code>--drafts 4</code></td><td>Try 4 seeds, judge each after a few steps, finish the best</td></tr>
+          <tr><td><code>--init-video clip.mp4</code></td><td>Start from an earlier clip to edit it (same as <code>ecto edit</code>)</td></tr>
+          <tr><td><code>--image photo.png</code></td><td>Image to video (Wan 2.2 TI2V-5B, VACE, LTX-Video)</td></tr>
+          <tr><td><code>--interpolate 2</code>, <code>--upscale 2</code></td><td>Smoother motion; bigger output</td></tr>
+          <tr><td><code>--judge final</code></td><td>Score the finished clip and warn about unwanted content</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section id="memory">
+      <h2>Low memory</h2>
+      <p>When the model doesn't fit, Ecto moves each layer onto the card just before it is needed, so 4 GB cards still work. Default settings on a T4, limited with <code>--vram-limit</code>:</p>
+      <div class="tbl"><table>
+        <thead><tr><th>Video memory</th><th>Time per clip</th></tr></thead>
+        <tbody>
+          <tr><td>12 GB and 8 GB</td><td class="n">158 s</td></tr>
+          <tr><td>6 GB</td><td class="n">171 s</td></tr>
+          <tr><td>4 GB</td><td class="n">239 s</td></tr>
+        </tbody>
+      </table></div>
+      <p>The int8 text encoder (<code>--text-encoder int8</code>, automatic on small cards) halves the prompt encoder's memory and reads a prompt in 3.7 s instead of 23 s.</p>
+    </section>
+
+    <section id="kaggle">
+      <h2>Kaggle and Colab</h2>
+      <p>Pick GPU T4 x2 and turn Internet on, then install in a cell:</p>
+      <div class="code"><pre><code>!curl -fsSL https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main/install.sh | bash</code></pre></div>
+      <p>Update in a later cell:</p>
+      <div class="code"><pre><code>!cd ~/.ecto/repo &amp;&amp; git fetch -q origin main &amp;&amp; git reset -q --hard origin/main</code></pre></div>
+      <p>Kaggle wipes everything outside <code>/kaggle/working</code> when a session restarts, so install again after a restart. Ready-made speed tests live in <code>~/.ecto/repo/bench/</code> (for example <code>bash ~/.ecto/repo/bench/t4_twogpu.sh</code>).</p>
+    </section>
+
+    <section id="troubleshooting">
+      <h2>Troubleshooting</h2>
+      <h3>can't open file video_runner.py</h3>
+      <p>Ecto isn't installed in this session (common after a Kaggle restart). Run the install command again.</p>
+      <h3>CUDA out of memory</h3>
+      <p>Try <code>--vae tiny</code>, a shorter <code>--seconds</code>, <code>--mode max</code> on two GPUs, or set <code>--vram-limit</code> to your card's size so Ecto plans for it.</p>
+      <h3>SageAttention failed (PassManager::run failed)</h3>
+      <p>Harmless: SageAttention can't compile with Kaggle's Triton 3.6 on a T4, so Ecto falls back to standard attention. Leave <code>--attn</code> on its default.</p>
+      <h3>The first step is much slower than the rest</h3>
+      <p>That is one-time warm-up. Keep the model loaded with <code>ecto serve</code> or Studio and later clips skip it.</p>
+      <h3>A command in a notebook cell fails with exit status 127 or "command not found"</h3>
+      <p>Usually a typo from copying, or the engine isn't installed. Check the line the error names, then install again if needed.</p>
+    </section>
+
+    <section id="licences">
+      <h2>Licences</h2>
+      <ul>
+        <li>Ecto's own licence is still being chosen.</li>
+        <li><code>draft</code> (Lightning) weights are treated as non-commercial: their model card and project page disagree, so Ecto takes the stricter one.</li>
+        <li>MMAudio weights (<code>--audio</code>) are non-commercial.</li>
+        <li>FastWan, Wan 2.1 and the SigLIP judge are Apache-2.0.</li>
+      </ul>
+    </section>
+  </main>
+</div>
+
+<footer class="wrap foot">
+  <span>&copy; 2026 Ecto &nbsp; <a href="privacy.html">Privacy</a> &nbsp; <a href="terms.html">Terms</a></span>
+  <a href="./">Back to Ecto</a>
+</footer>
+
+<script type="module" src="assets/system.js"></script>
+<script src="assets/gh-star.js" defer></script>
+<script>
+{
+  /* copy buttons on every code block */
+  document.querySelectorAll(".code").forEach((box) => {
+    const btn = document.createElement("button");
+    btn.type = "button"; btn.textContent = "Copy";
+    btn.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(box.querySelector("code").textContent); btn.textContent = "Copied"; }
+      catch (e) { btn.textContent = "Select and copy"; }
+      setTimeout(() => (btn.textContent = "Copy"), 1600);
+    });
+    box.appendChild(btn);
+  });
+  /* highlight the section being read in the contents */
+  const links = [...document.querySelectorAll(".toc a")];
+  const byId = new Map(links.map((a) => [a.getAttribute("href").slice(1), a]));
+  const io = new IntersectionObserver((entries) => {
+    entries.forEach((e) => {
+      if (!e.isIntersecting) return;
+      links.forEach((a) => a.classList.remove("is-on"));
+      byId.get(e.target.id)?.classList.add("is-on");
+    });
+  }, { rootMargin: "-30% 0px -60% 0px" });
+  document.querySelectorAll(".doc section").forEach((s) => io.observe(s));
+}
+</script>
+</body>
+</html>

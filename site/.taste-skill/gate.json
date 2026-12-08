@@ -1,0 +1,12 @@
+{
+ "history": [
+  {
+   "at": "2026-12-07T15:05:58.006Z",
+   "mode": "hook",
+   "host": "claude",
+   "decision": "block",
+   "reason": "site/index.html is a tasteskill page with no build armed: told how to arm it",
+   "stopHookActive": false
+  }
+ ]
+}
