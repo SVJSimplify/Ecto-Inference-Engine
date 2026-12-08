@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Ecto high-speed AI image & video inference engine (2016-to-modern GPUs via wgpu + universal model pull/import + tiered VRAM/RAM/NVMe streaming)"
 readme = "README.md"
+license = "Apache-2.0"
 
 [[bin]]
 name = "ecto"

@@ -1,0 +1,7 @@
+Ecto
+Copyright 2026 SVJSimplify and the Ecto contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Model weights that Ecto downloads on request keep their own licences and are not covered by this
+licence; some are non-commercial (see the Licensing notes in README.md).

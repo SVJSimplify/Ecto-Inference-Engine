@@ -7,7 +7,7 @@ video memory, two-GPU guidance, and a job server that keeps models loaded. It co
 
 **Status: experimental.** Everything below marked *measured* was measured on Kaggle 2x Tesla T4 with
 Wan2.1 T2V 1.3B. Everything marked *untested on a T4* is built and passes the CPU tests but has not been timed
-on a GPU yet. Native Windows is not supported yet. The licence is not decided yet.
+on a GPU yet. Native Windows is not supported yet. Licensed under [Apache-2.0](LICENSE).
 
 Website: https://ecto-mu.vercel.app
 
@@ -219,7 +219,7 @@ python tests/serve_api_smoke.py     # job API + studio page (after cargo build)
 
 ## Licensing notes
 
-- **Ecto's own licence is not decided yet.**
+- **Ecto's code is licensed under [Apache-2.0](LICENSE)** (see also [NOTICE](NOTICE)): free to use, change and ship, including in commercial products. Model weights keep their own licences, listed below.
 - `lightning` / `lightning4` download StepBridge weights. Their Hugging Face card says Apache-2.0 but the project
   repository says CC BY-NC-SA 4.0, so Ecto treats them as non-commercial and logs a notice.
 - MMAudio weights (`--audio`) are CC BY-NC 4.0.
