@@ -337,6 +337,22 @@ def main():
         vr.resolve_frame_trade(_ft)
         _fr = vr.resolve_shape(_ft, vr.VIDEO_FAMILIES["wan"])[0]
         checks["frame trade works with --seconds (33 -> 17 frames, interpolate x2)"] = _fr == 17 and _ft.interpolate == 2
+        import copy as _copy
+        from diffusers import WanTransformer3DModel as _WT
+        torch.manual_seed(0)
+        _tr = _WT(patch_size=(1, 2, 2), num_attention_heads=2, attention_head_dim=16, in_channels=16, out_channels=16,
+                  text_dim=32, freq_dim=32, ffn_dim=64, num_layers=3, cross_attn_norm=True, rope_max_seq_len=32).eval()
+        _ref = _copy.deepcopy(_tr)
+        for _m in (_tr, _ref):
+            for _b in _m.blocks:
+                _b.attn2.set_processor(vr.NAGWanAttnProcessor(_b.attn2.processor, 5.0, 2.5, 0.25, torch))
+        _x, _t, _e = torch.randn(1, 16, 3, 8, 8), torch.tensor([500]), torch.randn(2, 7, 32)
+        with torch.no_grad():
+            _a = _ref(_x, _t, _e, return_dict=False)[0]
+            _sp = vr.WanSequenceParallel(torch, _tr, "cpu", min_tokens=2)
+            _ok = _sp.install()
+            _b2 = _tr(_x, _t, _e, return_dict=False)[0]
+        checks["two-GPU attention split matches one device (with NAG)"] = _ok and (_a - _b2).abs().max().item() < 1e-5
         checks["memory plan counts int8 buffers (1 MiB layer)"] = abs(vr.module_gb(q) * vr.GB - (1024 * 1024 + 1024 * 2)) < 1
         up = run(wan, tmp / "wan_up.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--width", "64", "--height", "64",
                  "--upscale", "2", "--upscaler", "lanczos")
@@ -448,11 +464,15 @@ def main():
         checks["prefetch streamed blocks"] = (ep.get("prefetch") or {}).get("streamed_blocks", 0) > 0
         checks["prefetch streaming lossless (PSNR 50.0)"] = prefetch_res.get("psnr_db") == 50.0
 
+        os.environ["ECTO_SEQ_MIN_TOKENS"] = "2"  # the tiny test video has 48 tokens
         seq_res = run(
             wan, tmp / "wan_seq.mp4", "--frames", "9", "--width", "64", "--height", "64",
             "--cache", "off", "--mode", "max", "--parallel-mode", "sequence", "--parallel-devices", "cpu,cpu", "--compare",
         )
-        checks["sequence-parallel split FFN across 2 devices"] = (seq_res["ecto"].get("sequence_parallel") or {}).get("split_calls", 0) > 0
+        os.environ.pop("ECTO_SEQ_MIN_TOKENS", None)
+        _sp = seq_res["ecto"].get("sequence_parallel") or {}
+        checks["sequence-parallel: two-GPU attention end to end"] = _sp.get("kind") == "attention+ffn" and _sp.get("split_calls", 0) > 0
+        checks["sequence-parallel output matches plain (PSNR >= 40)"] = (seq_res.get("psnr_db") or 0) >= 40
         checks["sequence-parallel identical to single device"] = seq_res.get("psnr_db") == 50.0
 
         # Test StaticCrossAttnKVCache + StaticRoPECache + ScheduleAwareCacheWrapper (lossless step optimizations)

@@ -4132,6 +4132,172 @@ def install_split_vae_decode(pipe, args, hw, torch_mod):
     return {"stats": stats}
 
 
+class _SplitHidden:
+    """The video tokens of one Wan forward pass, split in two halves that live on two devices between blocks."""
+
+    __slots__ = ("h0", "h1", "ctx")
+
+    def __init__(self, h0, h1, ctx):
+        self.h0, self.h1, self.ctx = h0, h1, ctx
+
+
+class WanSequenceParallel:
+    """Two-GPU sequence parallelism for Wan transformer blocks (guidance-free runs: few-step presets).
+
+    Each GPU keeps half of the video tokens through every block; before self-attention the halves swap
+    their keys and values, so every query still attends to the whole video. Cross-attention, the FFN and the
+    per-token modulation are local to each half. GPU 2 holds a replica of the blocks; patch embedding,
+    conditioning and the output head stay on GPU 1. Same maths as one device (up to fp16 rounding); about
+    half the compute per GPU plus one K/V swap per block."""
+
+    MIN_TOKENS = 256
+
+    def __init__(self, torch_mod, denoiser, device2_str, min_tokens: int | None = None):
+        self.torch = torch_mod
+        self.denoiser = denoiser
+        self.dev2 = torch_mod.device(device2_str)
+        if min_tokens is None:
+            min_tokens = int(os.environ.get("ECTO_SEQ_MIN_TOKENS", self.MIN_TOKENS))
+        self.min_tokens = int(min_tokens)
+        self.replicas = []
+        self.split_calls = 0
+        self.installed_blocks = 0
+
+    def _move(self, t, dev):
+        return _safe_move_tensor(t, dev, self.torch)
+
+    def install(self) -> bool:
+        blocks = getattr(self.denoiser, "blocks", None)
+        if blocks is None or not len(blocks) or type(self.denoiser).__name__ != "WanTransformer3DModel":
+            return False
+        for blk in blocks:
+            a1 = getattr(blk, "attn1", None)
+            if (type(blk).__name__ != "WanTransformerBlock" or "forward" in vars(blk) or blk._forward_hooks
+                    or blk._forward_pre_hooks or a1 is None or getattr(a1, "fused_projections", False)
+                    or getattr(a1, "to_q", None) is None or getattr(a1, "add_k_proj", None) is not None):
+                return False
+        if self.dev2.type == "cuda":
+            need_gb = sum(module_gb(b) for b in blocks) + 1.5
+            free_b, _ = self.torch.cuda.mem_get_info(self.dev2.index or 0)
+            if free_b / GB < need_gb:
+                log(f"Two-GPU attention skipped: {self.dev2} needs ~{need_gb:.1f} GB free.")
+                return False
+        for blk in blocks:
+            # Share attention processors (they hold no weights; NAG's keeps a module reference that can't be copied).
+            memo = {id(m.processor): m.processor for m in blk.modules() if getattr(m, "processor", None) is not None}
+            try:
+                rep = copy.deepcopy(blk, memo).to(self.dev2)
+            except Exception as exc:
+                log(f"Two-GPU attention skipped: block copy failed ({exc}).")
+                self.replicas.clear()
+                return False
+            _move_extra_tensors(rep, self.dev2, self.torch)
+            for m in rep.modules():  # instance-level forward overrides point back at GPU-1 modules
+                m.__dict__.pop("forward", None)
+            rep.eval()
+            self.replicas.append(rep)
+        last = len(blocks) - 1
+        for i, blk in enumerate(blocks):
+            blk.forward = self._make_forward(i, blk, last)
+            self.installed_blocks += 1
+        return True
+
+    def _make_forward(self, i, blk, last):
+        ctrl = self
+        cls_forward = type(blk).forward
+
+        def fwd(hidden_states, encoder_hidden_states, temb, rotary_emb):
+            st = hidden_states
+            if not isinstance(st, _SplitHidden):
+                if st.shape[1] < ctrl.min_tokens:
+                    return cls_forward(blk, st, encoder_hidden_states, temb, rotary_emb)
+                st = ctrl._split(st, encoder_hidden_states, temb, rotary_emb)
+            st = ctrl._block(blk, ctrl.replicas[i], st)
+            if i == last:
+                ctrl.split_calls += 1
+                return ctrl.torch.cat([st.h0, ctrl._move(st.h1, st.h0.device)], dim=1)
+            return st
+
+        return fwd
+
+    def _split(self, h, enc, temb, rot):
+        mid = h.shape[1] // 2
+        d2 = self.dev2
+        cos, sin = rot
+        if temb.ndim == 4:  # Wan 2.2 TI2V: per-token modulation
+            t0, t1 = temb[:, :mid], self._move(temb[:, mid:], d2)
+        else:
+            t0, t1 = temb, self._move(temb, d2)
+        ctx = {
+            "enc": (enc, self._move(enc, d2)),
+            "temb": (t0, t1),
+            "rot": ((cos[:, :mid], sin[:, :mid]), (self._move(cos[:, mid:], d2), self._move(sin[:, mid:], d2))),
+        }
+        return _SplitHidden(h[:, :mid], self._move(h[:, mid:], d2), ctx)
+
+    @staticmethod
+    def _mod(blk, temb):
+        if temb.ndim == 4:
+            parts = (blk.scale_shift_table.unsqueeze(0) + temb.float()).chunk(6, dim=2)
+            return [p.squeeze(2) for p in parts]
+        return list((blk.scale_shift_table + temb.float()).chunk(6, dim=1))
+
+    @staticmethod
+    def _rope(x, cos, sin):
+        x1, x2 = x.unflatten(-1, (-1, 2)).unbind(-1)
+        c, s = cos[..., 0::2], sin[..., 1::2]
+        out = x.new_empty(x.shape)
+        out[..., 0::2] = x1 * c - x2 * s
+        out[..., 1::2] = x1 * s + x2 * c
+        return out
+
+    def _qkv(self, blk, x, mods, rot):
+        shift, scale = mods[0], mods[1]
+        a = blk.attn1
+        nx = (blk.norm1(x.float()) * (1 + scale) + shift).type_as(x)
+        q = a.norm_q(a.to_q(nx)).unflatten(2, (a.heads, -1))
+        k = a.norm_k(a.to_k(nx)).unflatten(2, (a.heads, -1))
+        v = a.to_v(nx).unflatten(2, (a.heads, -1))
+        q = self._rope(q, *rot).type_as(q)
+        k = self._rope(k, *rot).type_as(k)
+        return q, k, v
+
+    def _rest(self, blk, proc, x, mods, q, k, v, enc):
+        import torch.nn.functional as F  # looked up per call: Ecto may patch scaled_dot_product_attention
+
+        a = blk.attn1
+        o = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        o = o.transpose(1, 2).flatten(2, 3).type_as(q)
+        o = a.to_out[1](a.to_out[0](o))
+        x = (x.float() + o * mods[2]).type_as(x)
+        n2 = blk.norm2(x.float()).type_as(x)
+        x = x + proc(blk.attn2, n2, enc, None, None)
+        n3 = (blk.norm3(x.float()) * (1 + mods[4]) + mods[3]).type_as(x)
+        return (x.float() + blk.ffn(n3).float() * mods[5]).type_as(x)
+
+    def _block(self, blk, rep, st):
+        c = st.ctx
+        m0, m1 = self._mod(blk, c["temb"][0]), self._mod(rep, c["temb"][1])
+        # Phase 1: both halves project Q/K/V at the same time (kernels queue on both GPUs).
+        q0, k0, v0 = self._qkv(blk, st.h0, m0, c["rot"][0])
+        q1, k1, v1 = self._qkv(rep, st.h1, m1, c["rot"][1])
+        # Swap keys/values so each half attends to the whole video.
+        dev0, dev1 = st.h0.device, st.h1.device
+        k0f = self.torch.cat([k0, self._move(k1, dev0)], dim=1)
+        v0f = self.torch.cat([v0, self._move(v1, dev0)], dim=1)
+        k1f = self.torch.cat([self._move(k0, dev1), k1], dim=1)
+        v1f = self.torch.cat([self._move(v0, dev1), v1], dim=1)
+        # Phase 2: attention, cross-attention (GPU-1's processor, so NAG applies to both halves) and FFN.
+        proc = blk.attn2.processor
+        h0 = self._rest(blk, proc, st.h0, m0, q0, k0f, v0f, c["enc"][0])
+        h1 = self._rest(rep, proc, st.h1, m1, q1, k1f, v1f, c["enc"][1])
+        return _SplitHidden(h0, h1, c)
+
+    def stats(self):
+        return {"device2": str(self.dev2), "kind": "attention+ffn", "installed_blocks": self.installed_blocks,
+                "split_calls": self.split_calls}
+
+
 class SequenceSplitFFNController:
     """Wave 3: Splits Transformer FFN/MLP sequence tokens across 2 devices concurrently.
 
@@ -5696,9 +5862,16 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             and dual is None
             and parallel_mode in ("auto", "sequence", "hybrid")
         ):
-            seq_split_ctrl = SequenceSplitFFNController(torch_mod, denoiser, devices[1])
-            if not seq_split_ctrl.install():
-                seq_split_ctrl = None
+            # Step caches wrap the first block's output, which is a split object here: few-step runs only.
+            if os.environ.get("ECTO_SEQ_PARALLEL", "attention") != "ffn" and getattr(args, "cache", "off") == "off":
+                cand_sp = WanSequenceParallel(torch_mod, denoiser, devices[1])
+                if cand_sp.install():
+                    seq_split_ctrl = cand_sp
+                    log(f"Max mode: two-GPU attention on {devices[1]} (each GPU takes half of the video tokens).")
+            if seq_split_ctrl is None:
+                seq_split_ctrl = SequenceSplitFFNController(torch_mod, denoiser, devices[1])
+                if not seq_split_ctrl.install():
+                    seq_split_ctrl = None
         if (
             model_parallel is None
             and max_mode
@@ -5744,7 +5917,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             # can't follow that. (Ecto's own prefetch streamer is fine: only the block math is compiled.)
             log(f"torch.compile skipped: the '{plan}' memory plan streams weights between CPU and GPU.")
             regional_mode = "off"
-        if denoiser is not None and regional_mode != "off" and args.cache != "off":
+        if denoiser is not None and regional_mode != "off" and args.cache != "off" and not isinstance(seq_split_ctrl, WanSequenceParallel):
             regional_compiled = compile_blocks_regional(torch_mod, denoiser, regional_mode)
 
         schedule_aware_enabled = getattr(args, "schedule_cache", "auto") != "off"
