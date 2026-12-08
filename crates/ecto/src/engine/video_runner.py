@@ -811,6 +811,38 @@ def serve_event(kind: str, **data):
         print("ECTO_PROGRESS " + json.dumps({"job": job["id"], "kind": kind, **data}), flush=True)
 
 
+def emit_step_preview(latents, step: int, torch_mod):
+    """Studio's live preview: decode the middle latent frame with the tiny decoder (tens of ms) and write a JPEG
+    next to the job's output. Mid-run latents are still part noise, so the preview sharpens step by step."""
+    job = SERVE_STATE.get("job") or {}
+    out = job.get("output")
+    if not out or latents.ndim != 5 or latents.shape[1] != 16:
+        return
+    try:
+        st = SERVE_STATE.setdefault("_preview", {})
+        if "dec" not in st:
+            st["dec"] = build_taew21_decoder(torch_mod, _taew21_path(argparse.Namespace(), False))
+        dec, decode_ntchw = st["dec"]
+        dev = latents.device
+        dt = torch_mod.float16 if dev.type == "cuda" else torch_mod.float32
+        dec.to(dev, dt)
+        mid = latents.shape[2] // 2
+        with torch_mod.inference_mode():
+            img = decode_ntchw(latents[:1, :, mid:mid + 1].to(dt).transpose(1, 2))[0, -1]
+        arr = (img.float().clamp(0, 1).permute(1, 2, 0) * 255).round().to(torch_mod.uint8).cpu().numpy()
+        from PIL import Image as _Image
+
+        dest = Path(out).with_name(f"{Path(out).stem}_preview.jpg")
+        tmp = dest.with_suffix(".tmp.jpg")
+        _Image.fromarray(arr).save(tmp, quality=82)
+        tmp.replace(dest)
+        serve_event("preview", file=dest.name, step=step)
+    except Exception as exc:
+        if not SERVE_STATE.get("_preview_warned"):
+            SERVE_STATE["_preview_warned"] = True
+            log(f"Live preview off ({str(exc).splitlines()[0][:100]})")
+
+
 def serve_cancel_requested() -> bool:
     job = SERVE_STATE.get("job")
     path = job.get("cancel_file") if job else None
@@ -4162,8 +4194,34 @@ class WanSequenceParallel:
         self.replicas = []
         self.split_calls = 0
         self.installed_blocks = 0
+        # How keys/values cross between GPUs: "pinned" (async through page-locked RAM, no CPU waits),
+        # "p2p" (direct GPU-to-GPU copy) or "safe" (synchronous through RAM, the old path).
+        self.swap = os.environ.get("ECTO_SEQ_SWAP", "pinned")
+        if self.swap == "p2p" and self.dev2.type == "cuda":
+            try:
+                if not torch_mod.cuda.can_device_access_peer(0, self.dev2.index or 0):
+                    log("ECTO_SEQ_SWAP=p2p: these GPUs can't reach each other directly; using pinned copies.")
+                    self.swap = "pinned"
+            except Exception:
+                self.swap = "pinned"
 
     def _move(self, t, dev):
+        if t.device == dev:
+            return t
+        tc = self.torch.cuda
+        if self.swap == "p2p" and t.is_cuda and dev.type == "cuda":
+            return t.to(dev, non_blocking=True)
+        if self.swap == "pinned" and t.is_cuda and dev.type == "cuda":
+            src = tc.current_stream(t.device)
+            host = self.torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+            with tc.stream(src):
+                host.copy_(t, non_blocking=True)
+            done = tc.Event()
+            done.record(src)
+            dst = tc.current_stream(dev)
+            dst.wait_event(done)  # the GPU waits for the download; the CPU never blocks
+            with tc.device(dev), tc.stream(dst):
+                return host.to(dev, non_blocking=True)
         return _safe_move_tensor(t, dev, self.torch)
 
     def install(self) -> bool:
@@ -4319,7 +4377,7 @@ class WanSequenceParallel:
         return _SplitHidden(h0, h1, c)
 
     def stats(self):
-        return {"device2": str(self.dev2), "kind": "attention+ffn", "installed_blocks": self.installed_blocks,
+        return {"device2": str(self.dev2), "kind": "attention+ffn", "swap": self.swap, "installed_blocks": self.installed_blocks,
                 "split_calls": self.split_calls}
 
 
@@ -4595,8 +4653,34 @@ def build_int8_text_encoder(args, torch_mod):
     return model
 
 
+_TEXT_ENCODER_KEY_HINTS = ("text_encoder", "lora_te", "encoder.block.", "shared.weight")
+
+
+def _loras_touch_text_encoder(args) -> bool:
+    """True unless every LoRA is already on disk and has no text-encoder weights. Video LoRAs (CausVid,
+    Lightning) only patch the denoiser, so a cached prompt can skip the 6 GB text encoder for them too."""
+    try:
+        from safetensors import safe_open
+    except Exception:
+        return True
+    for ref, _scale in lora_specs(args):
+        try:
+            src, weight = resolve_lora_ref(ref)
+            path = Path(src) if Path(src).is_file() else fetch_weight_file(f"{src}::{weight}", local_only=True) if weight else None
+            if path is None or not Path(path).is_file():
+                return True
+            with safe_open(str(path), framework="pt") as f:
+                if any(h in k.lower() for k in f.keys() for h in _TEXT_ENCODER_KEY_HINTS):
+                    return True
+        except Exception:
+            return True
+    return False
+
+
 def _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype):
-    if getattr(args, "prompt_cache", "auto") == "off" or getattr(args, "lora", ""):
+    if getattr(args, "prompt_cache", "auto") == "off":
+        return None
+    if getattr(args, "lora", "") and _loras_touch_text_encoder(args):
         return None
     p = Path(args.model)
     if p.is_file() and p.suffix.lower() in (".safetensors", ".ckpt", ".pt", ".bin"):
@@ -5176,6 +5260,9 @@ class StageTimer:
                 serve_event("step", step=step_index + 1, total=getattr(pipe, "_num_timesteps", None))
                 if serve_cancel_requested():
                     pipe._interrupt = True  # diffusers skips the remaining steps
+                job = SERVE_STATE.get("job") or {}
+                if job.get("preview") and callback_kwargs.get("latents") is not None:
+                    emit_step_preview(callback_kwargs["latents"], step_index + 1, self.torch)
             if self.sync_steps:
                 self.sync()
             self.step_marks.append(time.perf_counter())
@@ -5286,19 +5373,58 @@ def quality_report(frames_u8, np_mod, max_frames: int = 17):
     diffs = np_mod.abs(np_mod.diff(np_mod.stack([f.astype(np_mod.float32) for f in frames_u8]).mean(axis=-1), axis=0)).mean(axis=(1, 2))
     med = float(np_mod.median(diffs)) if len(diffs) else 0.0
     jumps = [int(i) + 1 for i, d in enumerate(diffs) if med > 0 and d > 4.0 * med and d > 8.0]
-    warn = []
+    warn, issues = [], []
     if clipped > 0.05:
         warn.append(f"{100 * clipped:.0f}% of pixels are pure white or black (burnt or crushed)")
+        issues.append("burnt")
     if sat > 0.75:
         warn.append(f"very saturated colours (mean saturation {sat:.2f})")
+        issues.append("saturated")
     if sharp < 15.0:
         warn.append(f"soft image (sharpness {sharp:.0f}); try --vae full or light, or a higher-step preset")
+        issues.append("soft")
     if jumps:
         warn.append(f"sudden change at frame {', '.join(map(str, jumps[:5]))} (flicker or a cut)")
+        issues.append("jumps")
     if med < 0.3 and len(frames_u8) > 8:
         warn.append("almost no motion")
+        issues.append("static")
     return {"sharpness": round(sharp, 1), "clipped_pct": round(100 * clipped, 2), "saturation": round(sat, 3),
-            "motion": round(med, 2), "jumps": jumps, "warnings": warn}
+            "motion": round(med, 2), "jumps": jumps, "warnings": warn, "issues": issues}
+
+
+# One-click fixes for Studio: each issue maps to a plain label and the job changes that address it.
+# "negative_add" is appended to the negative prompt, "prompt_add" to the prompt; "sharpen" re-decodes saved latents.
+QUALITY_FIXES = {
+    "burnt": {"title": "Too bright in places", "label": "Tone it down",
+              "change": {"negative_add": "overexposed, blown-out highlights, crushed shadows"}},
+    "saturated": {"title": "Colours look overdone", "label": "Calmer colours",
+                  "change": {"negative_add": "oversaturated, neon colours"}},
+    "soft": {"title": "A bit blurry", "label": "Sharpen", "change": {"sharpen": "full"}},
+    "jumps": {"title": "Sudden jump or flicker", "label": "Try another take", "change": {"seed_add": 1}},
+    "static": {"title": "Almost no movement", "label": "More motion",
+               "change": {"prompt_add": "with gentle, continuous motion", "negative_add": "static, frozen"}},
+    "unwanted": {"title": "Something you didn't ask for", "label": "Keep it out", "change": {"negative_add": "{what}"}},
+}
+
+
+def quality_fixes(report: dict | None) -> list:
+    """Structured fix suggestions for the issues in a quality report (Studio shows them as buttons)."""
+    if not report:
+        return []
+    out = []
+    for issue in report.get("issues", []):
+        fix = QUALITY_FIXES.get(issue)
+        if fix:
+            out.append({"issue": issue, **json.loads(json.dumps(fix))})
+    j = report.get("judge") or {}
+    if j.get("unwanted_what") and float(j.get("unwanted", 0)) >= 0.5:
+        what = str(j["unwanted_what"])
+        fix = json.loads(json.dumps(QUALITY_FIXES["unwanted"]).replace("{what}", what))
+        fix["title"] = f"{what.capitalize()} appeared"
+        fix["label"] = f"Keep {what} out"
+        out.append({"issue": "unwanted", **fix})
+    return out
 
 
 def interpolate_frames(frames_u8, factor: int, method: str, np_mod):
@@ -5524,11 +5650,83 @@ def resolve_ffmpeg_bin() -> str | None:
 
 
 def has_nvenc(ffmpeg_bin: str) -> bool:
+    if ffmpeg_bin in _NVENC_CACHE:
+        return _NVENC_CACHE[ffmpeg_bin]
+    _NVENC_CACHE[ffmpeg_bin] = _probe_nvenc(ffmpeg_bin)
+    return _NVENC_CACHE[ffmpeg_bin]
+
+
+def _probe_nvenc(ffmpeg_bin: str) -> bool:
     try:
         out = subprocess.check_output([ffmpeg_bin, "-hide_banner", "-encoders"], stderr=subprocess.DEVNULL, text=True)
         return "h264_nvenc" in out
     except Exception:
         return False
+
+
+def latents_path_for(video_path: str) -> str:
+    v = Path(video_path)
+    return str(v.with_name(v.stem + ".latents.pt"))
+
+
+def save_clip_latents(z, video_path: str, args, family, fps: int, torch_mod) -> str:
+    """Store the decoder's input next to the clip: Sharpen re-decodes exactly this, so the scene can't change."""
+    out = latents_path_for(video_path)
+    torch_mod.save({
+        "format": "ecto-latents-1", "latents": z.to(torch_mod.float16), "model": args.model, "family": family,
+        "fps": int(fps), "prompt": args.prompt, "seed": int(args.seed), "vae": getattr(args, "vae", "full"),
+        "preset": getattr(args, "preset", "") or "",
+    }, out)
+    return out
+
+
+def run_decode_only(args, hw, torch_mod, diffusers_mod, np_mod, pil_image_mod) -> dict:
+    """--decode-latents: load only the VAE and decode saved latents (Sharpen a preview without re-rendering)."""
+    from types import SimpleNamespace
+
+    t0 = time.perf_counter()
+    blob = torch_mod.load(args.decode_latents, map_location="cpu", weights_only=False)
+    if not isinstance(blob, dict) or blob.get("format") != "ecto-latents-1":
+        raise SystemExit(f"[ecto video] {args.decode_latents} is not an Ecto latents file.")
+    model = blob.get("model") or args.model
+    if blob.get("family") not in (None, "wan"):
+        raise SystemExit("[ecto video] Sharpen supports Wan 2.1-latent models only for now.")
+    device = "cuda" if hw["device"] == "cuda" else "cpu"
+    local_only = bool(getattr(args, "local_files_only", False))
+    resolved, is_local = _resolve_local_model_dir(model, local_only=local_only)
+    vae = diffusers_mod.AutoencoderKLWan.from_pretrained(
+        resolved, subfolder="vae", torch_dtype=torch_mod.float32, local_files_only=(local_only or is_local)).to(device)
+    vae.eval()
+    holder = SimpleNamespace(vae=vae)
+    used = install_light_vae(holder, args, "wan", hw, torch_mod) or install_tiny_vae(holder, args, "wan", torch_mod) or "full"
+    z = blob["latents"].to(device)
+    t_dec = time.perf_counter()
+    with torch_mod.inference_mode():
+        if used == "full":
+            dt = torch_mod.float16 if device == "cuda" and getattr(args, "vae_precision", "auto") != "fp32" else torch_mod.float32
+            vae.to(dt)
+            frames = vae.decode(z.to(dt), return_dict=False)[0]
+            if dt == torch_mod.float16 and not bool(torch_mod.isfinite(frames).all()):
+                log("fp16 decode gave non-finite pixels; decoding in fp32.")
+                vae.to(torch_mod.float32)
+                frames = vae.decode(z.float(), return_dict=False)[0]
+        else:
+            frames = vae.decode(z, return_dict=False)[0]
+    if device == "cuda":
+        torch_mod.cuda.synchronize()
+    decode_s = time.perf_counter() - t_dec
+    vid = (frames.float().clamp(-1, 1)[0].permute(1, 2, 3, 0) + 1) * 127.5  # NCTHW -> THWC in [0, 255]
+    frames_u8 = [f for f in vid.round().to(torch_mod.uint8).cpu().numpy()]
+    fps = int(blob.get("fps") or 16)
+    saved = write_video(frames_u8, args.output, fps, pil_image_mod, prefer_nvenc=(device == "cuda"))
+    res = {"mode": "decode-only", "source": args.decode_latents, "vae": used if used != "full" else "full",
+           "decode_s": round(decode_s, 2), "total_s": round(time.perf_counter() - t0, 2), "frames": len(frames_u8),
+           "fps": fps, "saved_path": saved}
+    log(f"Sharpened {args.decode_latents} with the {res['vae']} decoder in {res['decode_s']}s -> {saved}")
+    return res
+
+
+_NVENC_CACHE: dict = {}
 
 
 def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc: bool = True):
@@ -5559,14 +5757,16 @@ def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc:
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         try:
-            for frame in frames_u8:
-                proc.stdin.write(frame[:h_even, :w_even, :3].tobytes())
+            import numpy as _np
+
+            proc.stdin.write(_np.ascontiguousarray(_np.stack([f[:h_even, :w_even, :3] for f in frames_u8])).tobytes())
             proc.stdin.close()
         except BrokenPipeError:
             pass
         if proc.wait() == 0 and out.exists():
             return str(out)
         if use_nvenc:
+            _NVENC_CACHE[ffmpeg_bin] = False  # this GPU/driver can't use it: don't try again for later clips
             return write_video(frames_u8, out_path, fps, pil_image_mod, prefer_nvenc=False)
 
     gif_path = out if out.suffix.lower() == ".gif" else out.with_suffix(".gif")
@@ -6141,6 +6341,15 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 return _timed_decode(*a, **kw)
 
             pipe.vae.decode = _decode_with_event
+    lat_box, lat_restore = None, None
+    if mode == "ecto" and getattr(args, "save_latents", False) and getattr(pipe, "vae", None) is not None:
+        lat_box, lat_restore = [], pipe.vae.decode
+
+        def _decode_keep(z, *a, **kw):
+            lat_box.append(z.detach().to("cpu", copy=True))  # un-normalized latents, as every decoder takes them
+            return lat_restore(z, *a, **kw)
+
+        pipe.vae.decode = _decode_keep
     timer.cfg_steps = max(0, int(getattr(args, "cfg_steps", 0) or 0))
     if timer.cfg_steps and not (args.guidance_scale > 1.0 and "callback_on_step_end" in params):
         timer.cfg_steps = 0
@@ -6297,6 +6506,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         raise
     finally:
         timer.restore()
+        if lat_restore is not None:
+            pipe.vae.decode = lat_restore
         for h in attn_hook_handles:
             h.remove()
         if locals().get("restore_encode") is not None:
@@ -6363,6 +6574,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 f"motion {q['motion']}" + (f", prompt match {q['judge']['match']:.3f}" if "judge" in q else ""))
             for w in q["warnings"]:
                 log(f"Quality warning: {w}")
+            q["fixes"] = quality_fixes(q)
         except Exception as exc:
             log(f"Quality check skipped ({str(exc).splitlines()[0][:120]})")
     if mode == "ecto" and frames_u8 and (int(getattr(args, "interpolate", 1) or 1) > 1 or getattr(args, "grain", 0) > 0 or getattr(args, "sharpen", 0) > 0):
@@ -6382,6 +6594,13 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     serve_event("stage", stage="saving")
     saved_path = write_video(frames_u8, out_file, fps, pil_image_mod, prefer_nvenc=(device == "cuda"))
     export_s = time.perf_counter() - t_exp0
+    latents_path = None
+    if lat_box:
+        if len(lat_box) == 1:
+            latents_path = save_clip_latents(lat_box[0], saved_path, args, family, fps, torch_mod)
+            log(f"Latents saved for Sharpen: {latents_path}")
+        else:
+            log(f"Latents not saved: this clip was decoded in {len(lat_box)} parts (extend).")
     audio_info = None
     if mode == "ecto" and getattr(args, "audio", "off") == "mmaudio" and is_video:
         serve_event("stage", stage="audio")
@@ -6493,6 +6712,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "dual_device": dual_stats,
         "motion_score": compute_motion_score(frames_u8, np_mod),
         "saved_path": saved_path,
+        "latents_path": latents_path,
         "_frames_u8": frames_u8,
     }
 
@@ -6515,6 +6735,10 @@ def build_parser():
     p.add_argument("--drafts", type=int, default=1,
                    help="Best-of-N: render N seeds, score each against the prompt with CLIP, keep the best (N extra denoises)")
     p.add_argument("--draft-judge", default="", help=f"Judge model for --drafts (SigLIP or CLIP; default {DEFAULT_JUDGE})")
+    p.add_argument("--save-latents", action="store_true",
+                   help="Also save the clip's latents (<output>.latents.pt) so --decode-latents can sharpen it later")
+    p.add_argument("--decode-latents", default="",
+                   help="Sharpen: decode a saved .latents.pt with --vae full|light|tiny into --output; no new render")
     p.add_argument("--quality-check", choices=["on", "off"], default="on",
                    help="Model-free checks on the finished frames (sharpness, burnt pixels, saturation, jumps)")
     p.add_argument("--judge", choices=["off", "final"], default="off",
@@ -6580,7 +6804,7 @@ def build_parser():
                    help="Dynamically adjust token/CFG skipping from live latent velocity")
     p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
-    p.add_argument("--preset", choices=["off", "lightning", "lightning4", "fastwan", "turbo", "fast", "balanced", "quality"], default="off",
+    p.add_argument("--preset", choices=["off", "draft", "lightning", "lightning4", "fastwan", "turbo", "fast", "balanced", "quality"], default="off",
                    help="fast = CausVid 8 steps; balanced = CausVid 0.6 + CFG on 3 steps; quality = step skip 0.15 + full VAE (the defaults); fast/balanced use the light VAE")
     p.add_argument("--cfg-steps", type=int, default=0,
                    help="Use CFG only for the first N steps, then one pass per step (0 = every step)")
@@ -6695,6 +6919,12 @@ PRESETS = {
         "scheduler": "flow-euler", "flow_shift": 1.0, "flow_sigmas": "1.0,0.757,0.522",
         "cache": "off", "vae": "full", "text_encoder": "int8",
     },
+    # Draft = a FastWan preview: tiny decoder, latents kept so --decode-latents can sharpen the same scene.
+    "draft": {
+        "transformer_weights": FASTWAN_13B, "steps": 3, "guidance_scale": 1.0, "nag": "on",
+        "scheduler": "flow-euler", "flow_shift": 1.0, "flow_sigmas": "1.0,0.757,0.522",
+        "cache": "off", "vae": "tiny", "text_encoder": "int8", "save_latents": True,
+    },
     "lightning4": {  # 4 passes: DMD2 four-step distilled weights (original-Wan timestep embedding)
         "transformer_weights": STEPBRIDGE_4STEP_DMD2, "timestep_embedding": "wan", "steps": 4, "guidance_scale": 1.0, "nag": "on",
         "scheduler": "flow-euler", "flow_shift": 5.0, "cache": "off", "vae": "full", "text_encoder": "int8",
@@ -6775,6 +7005,8 @@ def apply_vram_limit(args, hw, torch_mod):
 
 
 def main():
+    if "--decode-latents" in sys.argv[1:] and "--prompt" not in sys.argv:
+        sys.argv += ["--prompt", "-"] + ([] if "--model" in sys.argv else ["--model", "-"])
     if "--doctor" in sys.argv[1:]:
         sys.argv += [a for a in ("--model", "-", "--prompt", "-") if a not in sys.argv] if "--model" not in sys.argv else []
     args = build_parser().parse_args()
@@ -6807,6 +7039,10 @@ def main():
     from PIL import Image
 
     hw = detect_hardware(torch, args.gpu_target)
+    if getattr(args, "decode_latents", ""):
+        res = run_decode_only(args, hw, torch, diffusers, np, Image)
+        print("ECTO_METRICS_JSON:" + json.dumps(res))
+        return
     apply_vram_limit(args, hw, torch)
     if args.mode == "auto":
         args.mode = "max" if (hw["device"] == "cuda" and hw["gpu_count"] >= 2) else "balanced"
@@ -6852,6 +7088,7 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 raise ValueError("each line must be a JSON object of argument overrides")
             job["id"] = req.pop("job_id", n)
             job["cancel_file"] = req.pop("cancel_file", None)
+            job["preview"] = bool(req.pop("preview", False))
             SERVE_STATE["job"] = job
             unknown = sorted(k for k in req if k.replace("-", "_") not in valid)
             if unknown:
@@ -6871,7 +7108,13 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
             serve_event("start")
             if serve_cancel_requested():
                 raise _JobCancelled()
-            run_job(job_args, hw, torch, diffusers, np, Image)
+            job["output"] = job_args.output
+            if getattr(job_args, "decode_latents", ""):
+                serve_event("stage", stage="decoding")
+                res = run_decode_only(job_args, hw, torch, diffusers, np, Image)
+                print("ECTO_METRICS_JSON:" + json.dumps({"ecto": res}), flush=True)
+            else:
+                run_job(job_args, hw, torch, diffusers, np, Image)
             if job["cancelled"]:
                 raise _JobCancelled()
             print("ECTO_JOB_DONE " + json.dumps({"job": job["id"], "output": job_args.output, "wall_s": round(time.perf_counter() - t0, 2)}), flush=True)

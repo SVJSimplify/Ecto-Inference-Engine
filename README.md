@@ -74,20 +74,22 @@ Only the options you set are passed on, so presets fill in the rest. The old for
 
 ### Presets (Wan2.1 T2V 1.3B)
 
-Plain names for people: `draft` = `lightning`, `best` = `quality`; `fast` and `balanced` keep their names.
+Plain names for people: `best` = `quality`; `draft`, `fast` and `balanced` keep their names. Times are measured on
+one Kaggle T4 (480p, 2 s clip, model loaded); `--mode max` on two T4s is shown where measured.
 
-| Preset | What it does | Status |
+| Preset | What it does | Measured |
 |---|---|---|
-| `lightning` (`draft`) | 2 steps with the StepBridge two-step LoRA, no guidance, NAG on, full VAE | untested on a T4 at 480p; **non-commercial weights** |
-| `lightning4` | 4 steps with StepBridge's DMD2 weights, NAG on, full VAE | untested on a T4; **non-commercial weights** |
-| `fastwan` | FastVideo's FastWan 3-step model at its own noise levels (1000, 757, 522), NAG on, full VAE. It was distilled with sparse attention; Ecto runs it dense | untested on a T4; Apache-2.0 weights |
-| `turbo` | `fast` at half size, then a x2 upscale | measured: 39 s |
-| `fast` | CausVid LoRA 0.95, 8 steps, no guidance, tiny VAE | measured: 75 s; sharp, glossy look |
-| `balanced` | CausVid LoRA 0.6, 8 steps, guidance on the first 3 steps only, tiny VAE | measured: 93 s; natural look |
-| `quality` (`best`) | Step skipping (0.15), full fp16 VAE, auto compile = the defaults | measured: 176 s |
+| `draft` | FastWan 3 steps with the tiny decoder, latents saved for Sharpen. Apache-2.0 weights | 19.7 s on one T4, 14.8 s on two |
+| `fastwan` | FastWan 3 steps with the full decoder. FastVideo distilled it with sparse attention; Ecto runs it dense | 29.8 s on one T4 |
+| `lightning` | 2 steps with the StepBridge LoRA, NAG on, full decoder. **Non-commercial weights** | 31.7 s (14.1 s with `--vae tiny`) |
+| `lightning4` | 4 steps with StepBridge's DMD2 weights. **Non-commercial weights** | untested |
+| `turbo` | `fast` at half size, then a x2 upscale | 39 s |
+| `fast` | CausVid LoRA 0.95, 8 steps, no guidance, tiny VAE | 75 s; sharp, glossy look |
+| `balanced` | CausVid LoRA 0.6, 8 steps, guidance on the first 3 steps only, tiny VAE | 93 s; natural look |
+| `quality` (`best`) | Step skipping (0.15), full fp16 VAE, auto compile = the defaults | 176 s (126 s on two T4s) |
 
-`turbo`, `fast`, `balanced` and the few-step presets use the int8 text encoder. A T4 test showed that the
-full VAE, not an extra refine pass, gave the biggest quality jump for the few-step presets, so they use it.
+**Sharpen:** a `draft` clip keeps its latents next to the MP4. Re-decode them with a better decoder, same scene, no
+new render: `ecto sharpen clip.mp4` (LightVAE; `--vae full` for the sharpest).
 
 ### Ecto Studio
 

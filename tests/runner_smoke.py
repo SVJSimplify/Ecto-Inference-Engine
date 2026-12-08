@@ -464,6 +464,12 @@ def main():
         checks["prefetch streamed blocks"] = (ep.get("prefetch") or {}).get("streamed_blocks", 0) > 0
         checks["prefetch streaming lossless (PSNR 50.0)"] = prefetch_res.get("psnr_db") == 50.0
 
+        lat_res = run(wan, tmp / "wan_lat.mp4", "--frames", "9", "--width", "64", "--height", "64", "--save-latents")
+        lat_file = lat_res["ecto"].get("latents_path")
+        sharp = subprocess.run([sys.executable, str(RUNNER), "--decode-latents", str(lat_file), "--model", str(wan),
+                                "--output", str(tmp / "wan_sharp.mp4")], capture_output=True, text=True)
+        checks["--save-latents writes <clip>.latents.pt"] = bool(lat_file) and Path(lat_file).is_file()
+        checks["--decode-latents (Sharpen) re-decodes without a render"] = sharp.returncode == 0 and (tmp / "wan_sharp.mp4").is_file()
         os.environ["ECTO_SEQ_MIN_TOKENS"] = "2"  # the tiny test video has 48 tokens
         seq_res = run(
             wan, tmp / "wan_seq.mp4", "--frames", "9", "--width", "64", "--height", "64",

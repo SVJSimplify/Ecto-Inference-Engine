@@ -29,6 +29,8 @@ pub struct JobView {
     pub stage: Option<String>,
     pub step: Option<u64>,
     pub total_steps: Option<u64>,
+    /// Latest live-preview JPEG (a file name under /v1/video/outputs/) while the job renders.
+    pub preview: Option<String>,
     pub output: Option<String>,
     pub metrics: Option<Value>,
     pub error: Option<String>,
@@ -183,6 +185,7 @@ impl JobManager {
             stage: None,
             step: None,
             total_steps: None,
+            preview: None,
             output: None,
             metrics: None,
             error: None,
@@ -387,6 +390,7 @@ impl JobManager {
                                 j.total_steps = v.get("total").and_then(Value::as_u64);
                             }
                             "stage" => j.stage = v.get("stage").and_then(Value::as_str).map(String::from),
+                            "preview" => j.preview = v.get("file").and_then(Value::as_str).map(String::from),
                             _ => {}
                         })
                         .await;

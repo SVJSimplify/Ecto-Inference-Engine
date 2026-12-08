@@ -211,6 +211,17 @@ enum Commands {
         #[arg(last = true)]
         extra: Vec<String>,
     },
+    /// Sharpen a draft: re-decode its saved latents with a better decoder (same scene, no new render)
+    Sharpen {
+        /// The draft clip (.mp4); its <name>.latents.pt must sit next to it
+        clip: PathBuf,
+        /// light (about 2x faster than full, near-identical) | full (sharpest)
+        #[arg(long, default_value = "light")]
+        vae: String,
+        /// Default: <name>_sharp.mp4 next to the clip
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
     /// Measure this PC (GPU family, number formats, attention kernels) and save ~/.ecto/profile.json
     Doctor,
     /// Fast-patch Python video runner & benchmarks in ~1s without rebuilding Rust
@@ -474,6 +485,23 @@ async fn main() {
                                    &output, false, false, &tuning)
                 .await;
         }
+        Commands::Sharpen { clip, vae, output } => {
+            let latents = sharpen_latents_path(&clip);
+            if !latents.is_file() {
+                eprintln!("[ecto sharpen] {} not found: make the clip with --preset draft (or --save-latents).", latents.display());
+                std::process::exit(1);
+            }
+            let output = output.unwrap_or_else(|| sharpen_output_path(&clip));
+            let tuning = RunnerTuning {
+                extra: vec!["--decode-latents".into(), latents.to_string_lossy().to_string(), "--vae".into(), vae],
+                ..RunnerTuning::default()
+            };
+            let runtime = EctoRuntime::init(true, GpuTargetArg::Auto, TierBudget::default()).await;
+            runtime
+                .run_cli_inference("wan-1.3b", "-", 30, 0, 0, 0, 0, 42, 0.15, false, false, GpuTargetArg::Auto,
+                                   &output, false, false, &tuning)
+                .await;
+        }
         Commands::Doctor => {
             if let Err(err) = ecto::engine::video_engine::run_doctor() {
                 eprintln!("[ecto doctor] {}", err);
@@ -550,10 +578,19 @@ fn looks_like_model(s: &str) -> bool {
 }
 
 /// Plain preset names for people; runner names pass through unchanged.
+fn sharpen_latents_path(clip: &std::path::Path) -> PathBuf {
+    let stem = clip.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    clip.with_file_name(format!("{stem}.latents.pt"))
+}
+
+fn sharpen_output_path(clip: &std::path::Path) -> PathBuf {
+    let stem = clip.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    clip.with_file_name(format!("{stem}_sharp.mp4"))
+}
+
 fn map_preset(p: &str) -> String {
     match p.trim().to_ascii_lowercase().as_str() {
         "" => String::new(),
-        "draft" => "lightning".into(),
         "best" => "quality".into(),
         other => other.to_string(),
     }
@@ -570,7 +607,9 @@ mod cli_tests {
         assert_eq!(resolve_run_inputs(&v(&["ltx", "a fox"]), None), ("ltx".into(), "a fox".into()));
         assert_eq!(resolve_run_inputs(&v(&["wan-1.3b"]), Some("x".into())), ("wan-1.3b".into(), "x".into()));
         assert_eq!(resolve_run_inputs(&v(&["Wan-AI/Wan2.1-T2V-1.3B-Diffusers"]), None).0, "Wan-AI/Wan2.1-T2V-1.3B-Diffusers");
-        assert_eq!(map_preset("Draft"), "lightning");
+        assert_eq!(map_preset("Draft"), "draft");
+        assert_eq!(sharpen_latents_path(std::path::Path::new("out/boat.mp4")), PathBuf::from("out/boat.latents.pt"));
+        assert_eq!(sharpen_output_path(std::path::Path::new("boat.mp4")), PathBuf::from("boat_sharp.mp4"));
         assert_eq!(map_preset("fast"), "fast");
     }
 }
