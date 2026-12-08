@@ -177,7 +177,7 @@ enum Commands {
         mode: String,
         #[arg(long, default_value = "auto")]
         gpu: GpuTargetArg,
-        #[arg(long, default_value = "ecto_output.mp4")]
+        #[arg(short = 'o', long, default_value = "ecto_output.mp4")]
         output: PathBuf,
         #[arg(long, default_value_t = false)]
         compare: bool,
@@ -205,7 +205,7 @@ enum Commands {
         preset: String,
         #[arg(long, default_value = "wan-1.3b")]
         model: String,
-        #[arg(long, default_value = "ecto_edit.mp4")]
+        #[arg(short = 'o', long, default_value = "ecto_edit.mp4")]
         output: PathBuf,
         /// Any runner option, after `--`
         #[arg(last = true)]
