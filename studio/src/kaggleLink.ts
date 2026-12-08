@@ -36,7 +36,7 @@ export function unlink() {
 }
 
 export const kaggleCell = (code: string) =>
-  `!cd ~/.ecto/repo && git fetch -q origin main && git reset -q --hard origin/main && cargo install -q --path . && ECTO_LINK=${code} bash bench/kaggle_studio.sh`;
+  `!cd ~/.ecto/repo && git fetch -q origin main && git reset -q --hard origin/main && ECTO_LINK=${code} bash bench/kaggle_studio.sh`;
 
 /** Newest address the notebook posted in the last 12 hours, if any. */
 async function latestAddress(code: string): Promise<string | null> {

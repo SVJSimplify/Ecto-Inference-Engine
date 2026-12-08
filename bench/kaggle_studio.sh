@@ -4,6 +4,23 @@
 # Studio > Settings > Where clips are made. The address changes every time you run this.
 # Anyone with the address can use this GPU while the notebook runs: don't post it publicly.
 set -uo pipefail
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+REPO="$HOME/.ecto/repo"
+# Rebuild the engine when the code changed (the app needs the newest server). Incremental: about a minute.
+if command -v cargo >/dev/null 2>&1; then
+  rev=$(git -C "$REPO" rev-parse HEAD 2>/dev/null)
+  if [ "$rev" != "$(cat "$HOME/.ecto/.studio_rev" 2>/dev/null)" ] || ! command -v ecto >/dev/null 2>&1; then
+    echo "Updating the engine (about a minute)..."
+    if cargo install -q --path "$REPO" --force; then
+      echo "$rev" > "$HOME/.ecto/.studio_rev"
+      [ -w /usr/local/bin ] && ln -sf "$HOME/.cargo/bin/ecto" /usr/local/bin/ecto
+    else
+      echo "Engine update failed; using the installed one."
+    fi
+  fi
+else
+  echo "Rust is not installed here. Run the Ecto install cell once, then this cell again."; exit 1
+fi
 cd ~
 if [ ! -x ./cloudflared ]; then
   wget -q -O cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
