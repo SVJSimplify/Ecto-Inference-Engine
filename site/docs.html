@@ -51,22 +51,42 @@ html { scroll-padding-top: 96px; }
 .doc code { font-family: var(--font-mono); font-size: .88em; background: rgb(255 255 255 / .06); padding: 2px 6px; border-radius: 6px; overflow-wrap: anywhere; }
 .code { position: relative; margin: 16px 0 20px; }
 .code pre { margin: 0; background: #0b0e14; border: 1px solid rgb(255 255 255 / .1); border-radius: 12px; padding: 46px 18px 16px; overflow-x: auto; }
-.code pre code { background: none; padding: 0; font-size: 14px; line-height: 1.7; color: #e6dfd6; white-space: pre; }
+.code pre code { background: none; padding: 0; font-size: 14px; line-height: 1.7; color: #e6dfd6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .code button { position: absolute; top: 8px; right: 8px; min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid rgb(255 255 255 / .16);
   background: #1b2030; color: var(--p-ink); font: 500 13px/1 var(--font-text); cursor: pointer; transition: background .15s, transform .12s; }
 .code button:hover { background: #262d42; transform: translateY(-1px); }
 .code button:active { transform: translateY(1px); }
-.tbl { overflow-x: auto; margin: 16px 0 20px; border: 1px solid rgb(255 255 255 / .1); border-radius: 12px; }
+.tbl { scrollbar-width: thin; scrollbar-color: #3a4258 transparent; overflow-x: auto; margin: 16px 0 20px; border: 1px solid rgb(255 255 255 / .1); border-radius: 12px; }
 .tbl table { width: 100%; border-collapse: collapse; font-size: 15px; min-width: 560px; }
 .tbl th, .tbl td { text-align: left; padding: 11px 14px; border-top: 1px solid rgb(255 255 255 / .07); vertical-align: top; }
 .tbl thead th { border-top: 0; color: var(--p-muted); font-weight: 500; font-size: 13.5px; background: rgb(255 255 255 / .03); }
+.tbl code { white-space: nowrap; overflow-wrap: normal; }
 .tbl td.n { font-family: var(--font-mono); font-size: 14px; white-space: nowrap; }
 .note { border-left: 3px solid var(--p-accent); background: rgb(255 138 61 / .06); padding: 12px 16px; border-radius: 0 10px 10px 0; margin: 16px 0; }
 .note p { margin: 0; }
 .doc a:not(.gh-star) { color: var(--p-accent); text-underline-offset: 3px; }
 .foot { border-top: 1px solid rgb(255 255 255 / .08); padding-block: 28px 40px; color: var(--p-muted); font-size: 14px; display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between; }
 .foot a { color: var(--p-muted); }
+/* motion: page entrance once on load, then only hover and state changes */
+@keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+.doc h1, .doc .lead, .doc section:first-of-type, .toc { animation: rise .6s cubic-bezier(.2,0,0,1) both; }
+.doc .lead { animation-delay: .08s; }
+.doc section:first-of-type { animation-delay: .16s; }
+.toc { animation-delay: .12s; }
+.toc .marker { position: absolute; left: 0; width: 2px; border-radius: 2px; background: var(--p-accent);
+  transition: transform .35s cubic-bezier(.2,0,0,1), height .35s cubic-bezier(.2,0,0,1), opacity .2s; opacity: 0; }
+.toc a { position: relative; border-left-color: transparent !important; }
+.toc a.is-on { padding-left: 14px; transition: padding .25s ease, color .15s, background .15s; }
+.doc a:not(.gh-star) { text-decoration: none; background: linear-gradient(currentColor, currentColor) 0 100% / 0 1px no-repeat; transition: background-size .3s ease; }
+.doc a:not(.gh-star):hover { background-size: 100% 1px; }
+.code pre { transition: border-color .2s ease, transform .2s ease, box-shadow .2s ease; }
+.code:hover pre { border-color: rgb(255 138 61 / .35); transform: translateY(-1px); box-shadow: 0 10px 30px -18px rgb(0 0 0 / .8); }
+.code button.ok { background: var(--p-accent); color: var(--p-accent-ink); border-color: var(--p-accent); }
+.tbl tbody tr { transition: background .15s ease; }
+.tbl tbody tr:hover { background: rgb(255 255 255 / .03); }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 @media (max-width: 900px) {
+  .toc .marker { display: none; }
   .docs { grid-template-columns: minmax(0, 1fr); padding-top: 96px; }
   .toc { position: static; flex-direction: row; flex-wrap: wrap; gap: 6px; }
   .toc p { width: 100%; }
@@ -270,20 +290,29 @@ curl -N localhost:7432/v1/video/events</code></pre></div>
     const btn = document.createElement("button");
     btn.type = "button"; btn.textContent = "Copy";
     btn.addEventListener("click", async () => {
-      try { await navigator.clipboard.writeText(box.querySelector("code").textContent); btn.textContent = "Copied"; }
+      try { await navigator.clipboard.writeText(box.querySelector("code").textContent); btn.textContent = "Copied"; btn.classList.add("ok"); }
       catch (e) { btn.textContent = "Select and copy"; }
-      setTimeout(() => (btn.textContent = "Copy"), 1600);
+      setTimeout(() => { btn.textContent = "Copy"; btn.classList.remove("ok"); }, 1600);
     });
     box.appendChild(btn);
   });
   /* highlight the section being read in the contents */
   const links = [...document.querySelectorAll(".toc a")];
+  const toc = document.querySelector(".toc");
+  const marker = document.createElement("span"); marker.className = "marker"; marker.setAttribute("aria-hidden", "true");
+  toc.appendChild(marker);
+  const moveMarker = (a) => {
+    if (!a) return;
+    marker.style.opacity = 1; marker.style.height = a.offsetHeight + "px";
+    marker.style.transform = `translateY(${a.offsetTop}px)`;
+  };
   const byId = new Map(links.map((a) => [a.getAttribute("href").slice(1), a]));
   const io = new IntersectionObserver((entries) => {
     entries.forEach((e) => {
       if (!e.isIntersecting) return;
       links.forEach((a) => a.classList.remove("is-on"));
-      byId.get(e.target.id)?.classList.add("is-on");
+      const a = byId.get(e.target.id);
+      a?.classList.add("is-on"); moveMarker(a);
     });
   }, { rootMargin: "-30% 0px -60% 0px" });
   document.querySelectorAll(".doc section").forEach((s) => io.observe(s));
