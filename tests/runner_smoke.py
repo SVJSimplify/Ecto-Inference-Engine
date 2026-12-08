@@ -333,6 +333,10 @@ def main():
         checks["auto-negatives: no people asked -> keep people out"] = (
             "people" in vr.auto_negative_prompt("A sunset at the beach")
             and "deformed hands" in vr.auto_negative_prompt("Two people at the beach"))
+        _ft = vr.build_parser().parse_args(["--model", "m", "--prompt", "x", "--output", "o.mp4", "--seconds", "2", "--size", "480p", "--frame-trade"])
+        vr.resolve_frame_trade(_ft)
+        _fr = vr.resolve_shape(_ft, vr.VIDEO_FAMILIES["wan"])[0]
+        checks["frame trade works with --seconds (33 -> 17 frames, interpolate x2)"] = _fr == 17 and _ft.interpolate == 2
         checks["memory plan counts int8 buffers (1 MiB layer)"] = abs(vr.module_gb(q) * vr.GB - (1024 * 1024 + 1024 * 2)) < 1
         up = run(wan, tmp / "wan_up.mp4", "--frames", "9", "--steps", "4", "--cache", "off", "--width", "64", "--height", "64",
                  "--upscale", "2", "--upscaler", "lanczos")

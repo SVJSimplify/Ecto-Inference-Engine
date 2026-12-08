@@ -932,6 +932,10 @@ def resolve_shape(args, spec):
     if float(getattr(args, "seconds", 0) or 0) > 0 and args.frames <= 0:
         fps = args.fps if args.fps > 0 else spec["fps"]
         args.frames = int(round(float(args.seconds) * fps)) + 1
+    if getattr(args, "frame_trade", False) and not getattr(args, "_frame_traded", False):
+        if args.frames <= 0:
+            args.frames = spec["default_frames"]
+        resolve_frame_trade(args)
     height = snap_dim(args.height, spec["res_mult"]) if args.height > 0 else h
     width = snap_dim(args.width, spec["res_mult"]) if args.width > 0 else w
     frames = snap_frames(args.frames, spec["frame_mult"]) if args.frames > 0 else spec["default_frames"]
@@ -6470,8 +6474,10 @@ def resolve_frame_trade(args):
     if not getattr(args, "frame_trade", False) or getattr(args, "_frame_traded", False):
         return
     f = int(args.frames or 0)
+    if f <= 0:
+        return  # frames come from --seconds or the model default; resolve_shape applies the trade then
     if f < 9:
-        log("--frame-trade needs --frames (9 or more); ignoring it.")
+        log("--frame-trade needs 9 or more frames; ignoring it.")
         args.frame_trade = False
         return
     half = max(4, round(((f - 1) / 2) / 4) * 4) + 1
