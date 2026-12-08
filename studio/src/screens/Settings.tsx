@@ -1,0 +1,85 @@
+import { useEffect, useState } from "react";
+import { engineUrl, isDesktop, setEngineUrl, type Profile } from "../engine";
+import type { UpdateState } from "../updater";
+import { restartNow } from "../updater";
+
+interface Props {
+  profile: Profile | null;
+  update: UpdateState;
+  checkNow: () => void;
+  onEngineChange: () => void;
+}
+
+export function Settings({ profile, update, checkNow, onEngineChange }: Props) {
+  const [url, setUrl] = useState(engineUrl());
+  const [version, setVersion] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    import("@tauri-apps/api/app").then(async (m) => setVersion(await m.getVersion()));
+  }, []);
+
+  const gpu = profile?.gpu
+    ? `${profile.gpus && profile.gpus > 1 ? `${profile.gpus} × ` : ""}${profile.gpu} · ${profile.vram_gb} GB`
+    : profile?.device
+      ? `${profile.device.toUpperCase()} (no graphics card found)`
+      : "Unknown until the engine runs once";
+
+  return (
+    <div className="settings">
+      <h1>Settings</h1>
+
+      <section className="set">
+        <h2>This computer</h2>
+        <p className="set__v">{gpu}</p>
+      </section>
+
+      <section className="set">
+        <h2>Where clips are made</h2>
+        <p className="hint">
+          Leave this empty to use this computer. To use a stronger machine (a cloud or Kaggle GPU running{" "}
+          <code>ecto serve</code>), paste its address.
+        </p>
+        <form
+          className="row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setEngineUrl(url);
+            setUrl(engineUrl());
+            setSaved(true);
+            setTimeout(() => setSaved(false), 1400);
+            onEngineChange();
+          }}
+        >
+          <input className="input" value={url} placeholder="http://127.0.0.1:7432" onChange={(e) => setUrl(e.target.value)} />
+          <button className="btn btn--ghost" type="submit">{saved ? "Saved" : "Use this"}</button>
+        </form>
+      </section>
+
+      {isDesktop && (
+        <section className="set">
+          <h2>Updates</h2>
+          <p className="hint">Ecto Studio updates itself. New versions download in the background and are checked for a valid signature before they install.</p>
+          <div className="row">
+            <span className="set__v">Version {version || "…"}</span>
+            {update.kind === "ready" ? (
+              <button className="btn btn--go btn--sm" onClick={restartNow}>Restart to update to {update.version}</button>
+            ) : (
+              <button className="btn btn--ghost" onClick={checkNow} disabled={update.kind === "checking" || update.kind === "downloading"}>
+                {update.kind === "checking" ? "Checking…" : update.kind === "downloading" ? `Downloading ${update.pct}%` : "Check now"}
+              </button>
+            )}
+          </div>
+          {update.kind === "current" && <p className="hint">You have the latest version.</p>}
+          {update.kind === "error" && <p className="err">Could not check: {update.message}</p>}
+        </section>
+      )}
+
+      <section className="set">
+        <h2>About</h2>
+        <p className="hint">Ecto is open source under the Apache-2.0 licence. Models you download keep their own licences.</p>
+      </section>
+    </div>
+  );
+}

@@ -253,6 +253,8 @@ impl JobManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console window popping up behind Studio
         if let Some(g) = gpu {
             // Each worker owns one GPU: two T4s = two videos at once instead of one split video.
             cmd.env("CUDA_VISIBLE_DEVICES", g.to_string());

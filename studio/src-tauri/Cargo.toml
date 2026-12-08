@@ -3,7 +3,7 @@ license = "Apache-2.0"
 name = "ecto-studio"
 version = "0.1.0"
 edition = "2021"
-description = "Ecto Studio: desktop shell around `ecto serve`"
+description = "Ecto Studio: desktop app around `ecto serve`"
 
 # Separate from the engine crate at the repo root: build this folder with `cargo tauri build`.
 [workspace]
@@ -14,3 +14,15 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-shell = "2"
+tauri-plugin-process = "2"
+serde_json = "1"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

@@ -8,3 +8,6 @@ coverage/
 !.env.example
 target/
 __pycache__/
+studio/src-tauri/binaries/
+studio/src-tauri/gen/
+.taste-skill/

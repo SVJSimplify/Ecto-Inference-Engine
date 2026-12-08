@@ -92,14 +92,43 @@ async fn studio_page() -> axum::response::Html<&'static str> {
 
 /// This PC's `ecto doctor` profile (~/.ecto/profile.json), or {} before the first run.
 async fn profile() -> Json<serde_json::Value> {
-    let home = std::env::var_os("ECTO_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".ecto"));
+    let home = crate::engine::format_loader::ecto_home_dir(); // HOME, or USERPROFILE on Windows
     let v = std::fs::read_to_string(home.join("profile.json"))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| serde_json::json!({}));
     Json(v)
+}
+
+/// The desktop app's window runs on its own origin (tauri://localhost, or http://tauri.localhost on Windows),
+/// so it needs CORS to call the engine. Only those origins (and the Vite dev server) are allowed.
+fn studio_origin(origin: &str) -> bool {
+    matches!(origin, "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost" | "http://localhost:1420")
+}
+
+async fn studio_cors(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use axum::http::{header, HeaderValue, Method};
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|o| studio_origin(o))
+        .map(String::from);
+    let mut res = if req.method() == Method::OPTIONS && origin.is_some() {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    if let Some(o) = origin {
+        let h = res.headers_mut();
+        if let Ok(v) = HeaderValue::from_str(&o) {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+        }
+        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("content-type"));
+        h.insert(header::VARY, HeaderValue::from_static("origin"));
+    }
+    res
 }
 
 pub async fn serve_http(runtime: Arc<EctoRuntime>, port: u16) {
@@ -120,7 +149,8 @@ pub async fn serve_http_on(runtime: Arc<EctoRuntime>, host: &str, port: u16, def
         .route("/v1/ecto/models/import", post(import_model_route))
         .route("/v1/ecto/infer", post(infer_ndjson))
         .with_state(runtime)
-        .merge(video_router(jobs));
+        .merge(video_router(jobs))
+        .layer(axum::middleware::from_fn(studio_cors));
 
     let addr = format!("{}:{}", host, port);
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();

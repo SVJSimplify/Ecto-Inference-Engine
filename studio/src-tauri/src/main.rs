@@ -1,6 +1,7 @@
 //! Ecto Studio: a native window around the engine. It starts the bundled `ecto` binary as
-//! `ecto serve` on a local port, shows the Studio page that the engine serves, and stops the
-//! engine when the window closes (otherwise it would keep holding the GPU).
+//! `ecto serve` on a local port, shows the Studio app (studio/app, React), and stops the engine
+//! when the window closes (otherwise it would keep holding the GPU). Updates come through the
+//! signed updater plugin; the app checks for them itself (studio/app/src/updater.ts).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Mutex;
@@ -14,6 +15,8 @@ struct Engine(Mutex<Option<CommandChild>>);
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Engine(Mutex::new(None)))
         .setup(|app| {
             let cmd = app

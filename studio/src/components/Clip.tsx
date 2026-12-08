@@ -1,0 +1,87 @@
+import { useState } from "react";
+import { applyFix, asCommand, isDesktop, isLocalEngine, metricsOf, outputUrl, sharpenRequest, type Job, type JobRequest } from "../engine";
+
+async function openPath(path: string) {
+  const { open } = await import("@tauri-apps/plugin-shell");
+  await open(path);
+}
+
+export const STYLE_NAMES: Record<string, string> = {
+  draft: "Draft",
+  lightning: "Fast",
+  fastwan: "Good",
+  quality: "Best",
+};
+
+export function took(job: Job): string {
+  if (!job.finished_ms) return "";
+  return `${Math.max(1, Math.round((job.finished_ms - job.created_ms) / 1000))} s`;
+}
+
+export function isSharpen(job: Job) {
+  return Boolean(job.request.decode_latents);
+}
+
+/** The actions under a finished clip: edit, sharpen, fixes, copy as command. */
+export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r: JobRequest) => void; onEdit: (j: Job) => void }) {
+  const [copied, setCopied] = useState(false);
+  const m = metricsOf(job);
+  const sharpen = sharpenRequest(job);
+  const fixes = (m.quality?.fixes ?? []).filter((f) => !(f.change.sharpen && !sharpen));
+
+  return (
+    <div className="clipact">
+      {fixes.length > 0 && (
+        <div className="fixes">
+          {fixes.map((f) => (
+            <button key={f.issue} className="fix" title={f.title} onClick={() => onSubmit(applyFix(job, f))}>
+              <span className="fix__dot" aria-hidden="true" />
+              <span className="fix__t">{f.title}</span>
+              <span className="fix__a">{f.label}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="row">
+        <button className="btn btn--ghost" onClick={() => onEdit(job)}>Change this clip</button>
+        {sharpen && (
+          <button className="btn btn--ghost" onClick={() => onSubmit(sharpen)} title="Same scene, more detail. Takes seconds.">
+            Sharpen
+          </button>
+        )}
+        {isDesktop && isLocalEngine() ? (
+          <button className="btn btn--ghost" onClick={() => openPath(job.output!)}>Open file</button>
+        ) : (
+          <a className="btn btn--ghost" href={outputUrl(job.output!)} download>Save</a>
+        )}
+        <button
+          className="btn btn--ghost"
+          onClick={async () => {
+            await navigator.clipboard.writeText(asCommand(job.request));
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1400);
+          }}
+        >
+          {copied ? "Copied" : "Copy as command"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function ClipThumb({ job, active, onClick }: { job: Job; active?: boolean; onClick: () => void }) {
+  return (
+    <button className={`thumb${active ? " is-active" : ""}`} onClick={onClick} title={job.request.prompt}>
+      <video
+        src={outputUrl(job.output!)}
+        muted
+        loop
+        playsInline
+        preload="metadata"
+        onMouseEnter={(e) => e.currentTarget.play().catch(() => {})}
+        onMouseLeave={(e) => e.currentTarget.pause()}
+      />
+      <span className="thumb__tag">{isSharpen(job) ? "Sharpened" : STYLE_NAMES[job.request.preset ?? ""] ?? "Custom"}</span>
+    </button>
+  );
+}

@@ -3,14 +3,100 @@
   "productName": "Ecto Studio",
   "version": "0.1.0",
   "identifier": "dev.ecto.studio",
-  "build": { "frontendDist": "../boot" },
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
   "app": {
-    "windows": [{ "title": "Ecto Studio", "width": 1280, "height": 820, "minWidth": 900, "minHeight": 600 }],
-    "security": { "csp": null }
+    "windows": [
+      {
+        "label": "main",
+        "title": "Ecto Studio",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 900,
+        "minHeight": 600,
+        "decorations": false,
+        "shadow": true,
+        "center": true,
+        "backgroundColor": "#12151d"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http: https:; img-src 'self' data: http: https:; media-src 'self' http: https: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+    }
   },
   "bundle": {
     "active": true,
     "targets": "all",
-    "externalBin": ["binaries/ecto"]
+    "createUpdaterArtifacts": true,
+    "externalBin": [
+      "binaries/ecto"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "publisher": "Ecto",
+    "copyright": "Copyright 2026 SVJSimplify and the Ecto contributors",
+    "category": "Video",
+    "shortDescription": "Make video clips on your own GPU",
+    "license": "Apache-2.0",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "installer/nsis-header.bmp",
+        "sidebarImage": "installer/nsis-sidebar.bmp",
+        "displayLanguageSelector": false,
+        "startMenuFolder": "Ecto"
+      },
+      "wix": {
+        "bannerPath": "installer/wix-banner.bmp",
+        "dialogImagePath": "installer/wix-dialog.bmp"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "dmg": {
+        "background": "installer/dmg-background.png",
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 220
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 220
+        }
+      }
+    },
+    "linux": {
+      "deb": {
+        "section": "video"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERFOUY2M0I1NUUyMDQzMjkKUldRcFF5QmV0V09mM2xIUHFOUnR2emZNQzA0NmxkUXAxUVlHQTc3d3RVZHpXVXRBYW1IdmxGOUUK",
+      "endpoints": [
+        "https://github.com/SVJSimplify/Ecto-Inference-Engine/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    },
+    "shell": {
+      "open": true
+    }
   }
 }
