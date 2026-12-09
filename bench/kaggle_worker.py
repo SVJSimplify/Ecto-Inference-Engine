@@ -178,7 +178,8 @@ def handle(msg):
         with lock:
             jobs[job["id"]] = {"app": app}
             by_app[app] = job["id"]
-        say(f"New clip {app}: {req.get('prompt', '')[:70]}")
+        shape = req.get("size") or (f"{req.get('width')}x{req.get('height')}" if req.get("width") else "default size")
+        say(f"New clip {app}: {req.get('prompt', '')[:60]}  [{req.get('preset', 'default')}, {shape}, {req.get('seconds', '?')} s]")
         send({"t": "queued", "id": app})
     elif t == "cancel" and app:
         with lock:
@@ -255,7 +256,7 @@ def main():
     if not engine_up():
         say("Starting the engine...")
         subprocess.Popen(
-            ["ecto", "serve", "--host", "127.0.0.1", "--port", "7432", "--workers", "auto"],
+            ["ecto", "serve", "--host", "127.0.0.1", "--port", "7432", "--workers", "1"],
             stdout=open(os.path.expanduser("~/ecto_serve.log"), "w"), stderr=subprocess.STDOUT,
         )
         for _ in range(60):

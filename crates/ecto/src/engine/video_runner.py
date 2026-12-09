@@ -843,6 +843,11 @@ def emit_step_preview(latents, step: int, torch_mod):
             log(f"Live preview off ({str(exc).splitlines()[0][:100]})")
 
 
+def _is_cuda_oom(exc, torch_mod) -> bool:
+    oom = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
+    return (oom is not None and isinstance(exc, oom)) or "CUDA out of memory" in str(exc)
+
+
 def _start_cancel_watch(job):
     """Stop works at any moment, not only between steps: while loading or downloading, a watcher thread sees the
     cancel file and interrupts the main thread (KeyboardInterrupt), which the serve loop reports as cancelled."""
@@ -7150,7 +7155,19 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 res = run_decode_only(job_args, hw, torch, diffusers, np, Image)
                 print("ECTO_METRICS_JSON:" + json.dumps({"ecto": res}), flush=True)
             else:
-                run_job(job_args, hw, torch, diffusers, np, Image)
+                try:
+                    run_job(job_args, hw, torch, diffusers, np, Image)
+                except Exception as exc:
+                    if job.get("cancelled") or not _is_cuda_oom(exc, torch):
+                        raise
+                    # One retry with memory saving: models wait in RAM and move to the GPU only while in use.
+                    log("Ran out of GPU memory. Trying once more with memory saving on (slower).")
+                    serve_event("stage", stage="retrying with less memory")
+                    park_serve_components(torch)
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    job_args.offload = "model"
+                    run_job(job_args, hw, torch, diffusers, np, Image)
             if job["cancelled"]:
                 raise _JobCancelled()
             print("ECTO_JOB_DONE " + json.dumps({"job": job["id"], "output": job_args.output, "wall_s": round(time.perf_counter() - t0, 2)}), flush=True)

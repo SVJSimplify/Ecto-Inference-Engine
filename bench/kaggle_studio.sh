@@ -35,7 +35,7 @@ for i in $(seq 1 10); do
   kill $pids 2>/dev/null; sleep 1
 done
 
-nohup ecto serve --host 127.0.0.1 --port 7432 --workers auto > ~/ecto_serve.log 2>&1 &
+nohup ecto serve --host 127.0.0.1 --port 7432 --workers 1 > ~/ecto_serve.log 2>&1 &
 for i in $(seq 1 60); do curl -sf http://127.0.0.1:7432/v1/ecto/health >/dev/null && break; sleep 1; done
 curl -sf http://127.0.0.1:7432/v1/ecto/health >/dev/null || { echo "The engine did not start:"; tail -20 ~/ecto_serve.log; exit 1; }
 
