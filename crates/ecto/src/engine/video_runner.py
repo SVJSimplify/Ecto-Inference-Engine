@@ -5925,14 +5925,40 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     reuse_te = SERVE_STATE["te_cache"].get(te_key) if (SERVE_STATE["active"] and not skip_te) else None
     if reuse_te:
         log(f"Serve mode: reusing loaded {', '.join(reuse_te)} (skips the text-encoder load).")
-    pipe = load_pipeline(
-        diffusers_mod,
-        args.model,
-        dtype,
-        skip_attrs=reuse_te or skip_te,
-        local_files_only=getattr(args, "local_files_only", False),
-        fast_shards=(mode == "ecto" and fast_shards_enabled),
-    )
+    # Serve mode keeps a clean copy of the loaded pipeline in RAM: the next job with the same model starts from a
+    # copy (about a second) instead of reading the weights from disk again (30+ s on Kaggle).
+    pipe_key = None
+    if SERVE_STATE["active"] and mode == "ecto" and not int(getattr(args, "refine_steps", 0) or 0):
+        te_ids = sorted(f"{k}:{id(v)}" for k, v in ((reuse_te or skip_te) or {}).items()) if isinstance(reuse_te or skip_te, dict) else str(bool(skip_te))
+        pipe_key = json.dumps([str(args.model), str(dtype), te_ids, bool(getattr(args, "local_files_only", False))])
+    cached = SERVE_STATE.setdefault("pipe_cache", {}).get(pipe_key) if pipe_key else None
+    if cached is not None:
+        memo = {}
+        for attr in TEXT_ENCODER_ATTRS:  # shared, never copied (they are big and never modified)
+            m = getattr(cached, attr, None)
+            if m is not None:
+                memo[id(m)] = m
+        pipe = copy.deepcopy(cached, memo)
+        log("Serve mode: model already in memory (skipped loading from disk).")
+    else:
+        pipe = load_pipeline(
+            diffusers_mod,
+            args.model,
+            dtype,
+            skip_attrs=reuse_te or skip_te,
+            local_files_only=getattr(args, "local_files_only", False),
+            fast_shards=(mode == "ecto" and fast_shards_enabled),
+        )
+        if pipe_key:
+            try:
+                memo = {}
+                for attr in TEXT_ENCODER_ATTRS:
+                    m = getattr(pipe, attr, None)
+                    if m is not None:
+                        memo[id(m)] = m
+                SERVE_STATE["pipe_cache"] = {pipe_key: copy.deepcopy(pipe, memo)}  # one model kept at a time
+            except Exception as exc:
+                log(f"Serve mode: could not keep the model in memory ({str(exc).splitlines()[0][:100]}).")
     if SERVE_STATE["active"] and not skip_te and te_key not in SERVE_STATE["te_cache"]:
         comps = {a: getattr(pipe, a) for a in TEXT_ENCODER_ATTRS if getattr(pipe, a, None) is not None}
         if comps:

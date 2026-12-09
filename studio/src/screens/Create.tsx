@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { outputUrl, type Job, type JobRequest, type Profile, type Style } from "../engine";
 import { ClipActions, ClipThumb, STYLE_NAMES, took, isSharpen } from "../components/Clip";
 import { Seg } from "../components/Seg";
+import { EditPanel } from "../components/EditPanel";
+import { projectVersions, recordVersion } from "../versions";
 import { Mark } from "../components/TitleBar";
 
 const STYLES: { id: Style; hint: string; t4: string }[] = [
@@ -71,16 +73,22 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
     if (active) setSelected(active.id);
   }, [active?.id]);
 
+  // "Edit" from the Library: show that clip here, with its edit panel.
   useEffect(() => {
-    if (editing) box.current?.focus();
+    if (!editing) return;
+    setSelected(editing.id);
+    setEditing(null);
   }, [editing]);
 
-  const submit = async (req: JobRequest) => {
+  const submit = async (req: JobRequest, change?: string) => {
     setError("");
     setBusy(true);
     try {
       const job = await onSubmit({ preview: true, ...req });
-      if (job) setSelected(job.id);
+      if (job) {
+        recordVersion(job.id, req.source_id ?? null, change);
+        setSelected(job.id);
+      }
       return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -100,17 +108,8 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
       return box.current?.focus();
     }
     const req: JobRequest = { prompt: text, preset: style, seconds, ...shapeRequest(shape, size) };
-    if (editing?.output) {
-      req.init_video = editing.remote_output ?? editing.output;
-      req.source_id = editing.id;
-      // The box holds the change ("at night", "no people"): keep the original scene and add it.
-      req.prompt = `${editing.request.prompt}. ${text}`;
-      req.init_strength = 0.6;
-    }
     submit(req).then((ok) => {
-      if (!ok) return;
-      setPrompt("");
-      setEditing(null);
+      if (ok) setPrompt("");
     });
   };
 
@@ -131,14 +130,9 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
             <p className="stage__meta">
               {isSharpen(shown) ? "Sharpened" : STYLE_NAMES[shown.request.preset ?? ""] ?? "Custom"} · made in {took(shown)}
             </p>
-            <ClipActions
-              job={shown}
-              onSubmit={submit}
-              onEdit={(j) => {
-                setEditing(j);
-                box.current?.focus();
-              }}
-            />
+            <Versions job={shown} all={jobs} onPick={setSelected} />
+            <EditPanel job={shown} onEdit={(req, change) => void submit(req, change)} />
+            <ClipActions job={shown} onSubmit={(r, label) => void submit(r, label)} />
           </div>
         )}
         {done.length > 0 && (
@@ -152,17 +146,11 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
 
       <aside className="panel">
         <label className="label" htmlFor="prompt">Describe your clip</label>
-        {editing && (
-          <div className="editing">
-            <span>Changing: {editing.request.prompt}</span>
-            <button className="link" onClick={() => setEditing(null)}>Start fresh</button>
-          </div>
-        )}
         <textarea
           id="prompt"
           ref={box}
           value={prompt}
-          placeholder={editing ? "What should change? e.g. at night, slower, closer" : IDEAS[0]}
+          placeholder={IDEAS[0]}
           onChange={(e) => {
             setPrompt(e.target.value);
             if (error) setError("");
@@ -171,7 +159,7 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) create();
           }}
         />
-        {!prompt && !editing && (
+        {!prompt && (
           <div className="ideas">
             {IDEAS.slice(1).map((i) => (
               <button key={i} className="idea" onClick={() => setPrompt(i)}>{i}</button>
@@ -224,7 +212,7 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
 
         <div className="panel__foot">
         <button className={`btn btn--go${busy ? " is-busy" : ""}`} disabled={!ready || busy} onClick={create}>
-          {editing ? "Change clip" : "Create clip"}
+          Create clip
           <kbd>Ctrl ↵</kbd>
         </button>
         {error && <p className="err" role="alert">{error}</p>}
@@ -284,6 +272,26 @@ function Stage({ job, stopping, onCancel }: { job?: Job; stopping: boolean; onCa
     <div className="screen screen--empty">
       <p>{job.status === "cancelled" ? "Stopped." : "That one didn't work."}</p>
       {job.error && <p className="hint mono">{job.error.split("\n").slice(-2).join(" ").slice(0, 240)}</p>}
+    </div>
+  );
+}
+
+function Versions({ job, all, onPick }: { job: Job; all: Job[]; onPick: (id: string) => void }) {
+  const list = projectVersions(job, all).filter((v) => v.job.status === "done" || v.job.id === job.id);
+  if (list.length < 2) return null;
+  return (
+    <div className="versions" aria-label="Versions of this video">
+      {list.map((v) => (
+        <button
+          key={v.job.id}
+          className={`ver${v.job.id === job.id ? " is-on" : ""}`}
+          onClick={() => onPick(v.job.id)}
+          title={v.change ?? "First version"}
+        >
+          <b>v{v.n}</b>
+          <span>{v.change ?? "original"}</span>
+        </button>
+      ))}
     </div>
   );
 }

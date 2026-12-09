@@ -23,7 +23,7 @@ export function isSharpen(job: Job) {
 }
 
 /** The actions under a finished clip: edit, sharpen, fixes, copy as command. */
-export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r: JobRequest) => void; onEdit: (j: Job) => void }) {
+export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r: JobRequest, label?: string) => void; onEdit?: (j: Job) => void }) {
   const [copied, setCopied] = useState(false);
   const m = metricsOf(job);
   const sharpen = sharpenRequest(job);
@@ -34,7 +34,7 @@ export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r:
       {fixes.length > 0 && (
         <div className="fixes">
           {fixes.map((f) => (
-            <button key={f.issue} className="fix" title={f.title} onClick={() => onSubmit(applyFix(job, f))}>
+            <button key={f.issue} className="fix" title={f.title} onClick={() => onSubmit({ ...applyFix(job, f), source_id: job.id }, f.label.toLowerCase())}>
               <span className="fix__dot" aria-hidden="true" />
               <span className="fix__t">{f.title}</span>
               <span className="fix__a">{f.label}</span>
@@ -43,9 +43,9 @@ export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r:
         </div>
       )}
       <div className="row">
-        <button className="btn btn--ghost" onClick={() => onEdit(job)}>Change this clip</button>
+        {onEdit && <button className="btn btn--ghost" onClick={() => onEdit(job)}>Edit this video</button>}
         {sharpen && (
-          <button className="btn btn--ghost" onClick={() => onSubmit(sharpen)} title="Same scene, more detail. Takes seconds.">
+          <button className="btn btn--ghost" onClick={() => onSubmit(sharpen, "sharpened")} title="Same scene, more detail. Takes seconds.">
             Sharpen
           </button>
         )}
