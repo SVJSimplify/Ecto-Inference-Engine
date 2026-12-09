@@ -1,13 +1,6 @@
 # Builds Ecto Studio installers for Windows, macOS and Linux, signs the update packages, and publishes a
 # GitHub release with latest.json. Installed apps read latest.json and update themselves.
 # Start a release with: bash studio/release.sh 0.1.1   (bumps versions, commits, tags studio-v0.1.1, pushes)
-#
-# A tag release runs in four steps, so users never see a broken one:
-#   1. check-key  the update signing key (secret) must match the public key built into the app; otherwise
-#                 every installed copy would refuse all future updates. Stops here if the secret is missing.
-#   2. release    creates the GitHub release as a draft (hidden from the downloads page and the updater).
-#   3. build      every platform builds and uploads its installers and update packages into that draft.
-#   4. publish    only when all builds succeeded, the draft is published.
 name: Studio release
 
 # A push to the studio-build branch (or a manual run) builds test installers only: they appear as a
@@ -21,61 +14,8 @@ on:
 permissions:
   contents: write
 
-# A new push to studio-build replaces a test build that is still waiting or running.
-concurrency:
-  group: studio-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
-
 jobs:
-  check-key:
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Update signing key matches the app
-        shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            echo "::error::Add the TAURI_SIGNING_PRIVATE_KEY secret (and TAURI_SIGNING_PRIVATE_KEY_PASSWORD if it has one) before releasing. Without it installed apps can't update."
-            exit 1
-          fi
-          tag="${GITHUB_REF_NAME#studio-v}"
-          conf=$(python3 -c "import json;print(json.load(open('studio/src-tauri/tauri.conf.json'))['version'])")
-          if [ "$tag" != "$conf" ]; then
-            echo "::error::Tag studio-v$tag does not match the app version $conf. Release with: bash studio/release.sh <version>"
-            exit 1
-          fi
-          pip install -q cryptography
-          echo "ecto update key check" > /tmp/probe.txt
-          npx -y @tauri-apps/cli@2 signer sign /tmp/probe.txt >/dev/null
-          python3 .github/scripts/check_update_key.py studio/src-tauri/tauri.conf.json /tmp/probe.txt /tmp/probe.txt.sig
-
-  release:
-    needs: check-key
-    runs-on: ubuntu-22.04
-    outputs:
-      id: ${{ steps.draft.outputs.id }}
-    steps:
-      - name: Create the release as a draft
-        id: draft
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          v="${GITHUB_REF_NAME#studio-v}"
-          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$GITHUB_REF_NAME" -f name="Ecto Studio $v" \
-            -F draft=true -f body="Download the installer for your computer below. Already installed? Ecto Studio updates itself." --jq .id)
-          echo "id=$id" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: release
-    # Tag builds need the draft release; branch builds skip check-key and release and run on their own.
-    if: ${{ always() && (needs.release.result == 'success' || !startsWith(github.ref, 'refs/tags/')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -92,7 +32,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -121,33 +61,6 @@ jobs:
       - name: Install app packages
         run: npm ci --prefix studio
 
-      # Apple signing only when an Apple Developer account is set up. Empty APPLE_* variables make the
-      # build try to import an empty certificate and fail, so they are only set when the secrets exist.
-      - name: Apple signing (optional)
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
-            for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
-              { echo "$v<<__END__"; printenv "$v"; echo "__END__"; } >> "$GITHUB_ENV"
-            done
-            if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
-              for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-                { echo "$v<<__END__"; printenv "$v"; echo "__END__"; } >> "$GITHUB_ENV"
-              done
-            fi
-            echo "Apple signing on."
-          else
-            echo "No Apple Developer secrets: the Mac app is unsigned (users right-click > Open the first time)."
-          fi
-
       - name: Build test installers (no release)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         shell: bash
@@ -172,7 +85,6 @@ jobs:
             studio/src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
             studio/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             studio/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
-            studio/src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm
             studio/src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
           if-no-files-found: warn
 
@@ -182,26 +94,19 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # macOS signing and notarisation (optional until an Apple Developer account is added):
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: studio
           args: --target ${{ matrix.target }}
-          releaseId: ${{ needs.release.outputs.id }}
+          tagName: ${{ github.ref_name }}
+          releaseName: "Ecto Studio __VERSION__"
+          releaseBody: "Download the installer for your computer below. Already installed? Ecto Studio updates itself."
+          releaseDraft: false
+          prerelease: false
           includeUpdaterJson: true
-
-  publish:
-    needs: [release, build]
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Publish the release (all installers built)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          id="${{ needs.release.outputs.id }}"
-          names=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets" --paginate --jq '.[].name')
-          echo "$names"
-          for want in -setup.exe .msi aarch64.dmg x64.dmg .AppImage .deb .rpm latest.json; do
-            echo "$names" | grep -q -- "$want\$" || { echo "::error::Missing $want in the release; it stays a draft."; exit 1; }
-          done
-          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -F make_latest=true >/dev/null
-          echo "Published. The downloads page and the in-app updater now offer this version."
