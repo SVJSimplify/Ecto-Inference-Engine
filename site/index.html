@@ -1,590 +1,338 @@
 <!doctype html>
-<html lang="en" data-type="software" data-radius="sharp" data-ground="sand" data-buttons="solid" data-motion>
+<html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Ecto: fast AI video on cheap GPUs</title>
-<meta name="description" content="An open video inference engine that makes Wan 2.1 clips in 176 seconds on one Tesla T4 and runs in 4 GB of video memory.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ecto Studio: free AI video generator that runs on a free GPU</title>
+<meta name="description" content="Make AI videos free with Ecto Studio. Text to video with Wan 2.1 on your NVIDIA card or a free Kaggle GPU, then edit the same clip: colours, light, camera, remove objects, make it longer. Open source, for Windows, macOS and Linux.">
+<link rel="canonical" href="https://ecto-mu.vercel.app/">
+<meta name="robots" content="index, follow, max-image-preview:large">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Ecto: fast AI video on cheap GPUs">
-<meta property="og:description" content="Wan 2.1 clips in 176 seconds on one Tesla T4, down from 452 with stock Diffusers.">
-<meta property="og:image" content="share.jpg">
+<meta property="og:site_name" content="Ecto">
+<meta property="og:url" content="https://ecto-mu.vercel.app/">
+<meta property="og:title" content="Ecto Studio: free AI video generator that runs on a free GPU">
+<meta property="og:description" content="Make AI videos free with Ecto Studio. Text to video with Wan 2.1 on your NVIDIA card or a free Kaggle GPU, then edit the same clip: colours, light, camera, remove objects, make it longer. Open source, for Windows, macOS and Linux.">
+<meta property="og:image" content="https://ecto-mu.vercel.app/share.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ecto Studio making an AI video clip of a lake at dawn">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Ecto Studio: free AI video generator that runs on a free GPU">
+<meta name="twitter:description" content="Make AI videos free with Ecto Studio. Text to video with Wan 2.1 on your NVIDIA card or a free Kaggle GPU, then edit the same clip: colours, light, camera, remove objects, make it longer. Open source, for Windows, macOS and Linux.">
+<meta name="twitter:image" content="https://ecto-mu.vercel.app/share.jpg">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Ecto Studio", "applicationCategory": "MultimediaApplication", "applicationSubCategory": "AI video generator", "operatingSystem": "Windows 10, Windows 11, macOS, Linux", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "license": "https://www.apache.org/licenses/LICENSE-2.0", "url": "https://ecto-mu.vercel.app/", "downloadUrl": "https://ecto-mu.vercel.app/download", "image": "https://ecto-mu.vercel.app/share.jpg", "description": "Free, open-source desktop app that makes AI video clips with Wan 2.1 on your own NVIDIA GPU or a free Kaggle GPU, then edits the same clip: colours, light, camera, remove or add objects, make it longer, trim.", "codeRepository": "https://github.com/SVJSimplify/Ecto-Inference-Engine", "featureList": ["Text to video with Wan 2.1", "Edit colours, light and camera of a clip", "Remove or add objects in a marked area", "Extend a clip", "Trim and change speed", "Run on a free Kaggle GPU, end-to-end encrypted", "Runs on 4 GB NVIDIA cards"]}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "What does it cost?", "acceptedAnswer": {"@type": "Answer", "text": "Nothing. Ecto and Ecto Studio are open source under Apache-2.0. Kaggle's GPUs are free with a Kaggle account."}}, {"@type": "Question", "name": "Which computers does Studio run on?", "acceptedAnswer": {"@type": "Answer", "text": "Windows 10 and 11, macOS and Linux. To make clips on your own machine you need an NVIDIA card with 4 GB of video memory or more; otherwise use Kaggle."}}, {"@type": "Question", "name": "Which models does it use?", "acceptedAnswer": {"@type": "Answer", "text": "Wan 2.1 1.3B for new clips, and Wan 2.1 VACE for removing, adding and extending. Both run on a free Kaggle GPU."}}, {"@type": "Question", "name": "How long can a clip be?", "acceptedAnswer": {"@type": "Answer", "text": "Up to about 10 seconds in one go, and you can keep making it longer two seconds at a time."}}, {"@type": "Question", "name": "Who can see my prompts and clips?", "acceptedAnswer": {"@type": "Answer", "text": "On your own computer, nobody. Through Kaggle, they're encrypted with your link code before they leave your computer, and the relay deletes them after 24 hours."}}, {"@type": "Question", "name": "Does it update itself?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. Studio checks for new versions, downloads them in the background and checks each one's signature before it installs."}}]}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "Organization", "name": "Ecto", "url": "https://ecto-mu.vercel.app/", "logo": "https://ecto-mu.vercel.app/favicon.svg", "sameAs": ["https://github.com/SVJSimplify/Ecto-Inference-Engine"]}</script>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<meta name="theme-color" content="#12151d">
-<!-- <link rel="canonical" href="https://[the client's domain]/"> -->
-<meta name="site-kind" content="software">
-<meta name="page-type" content="software">
+<meta name="theme-color" content="#0e1016">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400..700&family=JetBrains+Mono:wght@400..500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="assets/system.css">
-<link rel="stylesheet" href="assets/ui/cards.css">
-<link rel="stylesheet" href="assets/motion/motion.css">
-<link rel="stylesheet" href="assets/backgrounds/backgrounds.css">
-<link rel="stylesheet" href="assets/layout/layout.css">
-<link rel="stylesheet" href="assets/icons/icon.css">
-<link rel="stylesheet" href="assets/gh-star.css">
-<style>
-:root {
-  --p-bg: #12151d; --p-surface: #1b2030; --p-ink: #f2ebe3; --p-muted: #a9a29a;
-  --p-accent: #ff8a3d; --p-accent-ink: #12151d; --p-action: #ff8a3d; --p-action-ink: #12151d;
-  --p-inv-bg: #f2ebe3; --p-inv-surface: #e0dad3; --p-inv-ink: #12151d; --p-inv-muted: #5d5d61;
-  --p-inv-accent: #12151d; --p-inv-accent-ink: #f2ebe3; --p-inv-action: #12151d; --p-inv-action-ink: #f2ebe3;
-  --font-display: "Host Grotesk", system-ui, sans-serif;
-  --font-text: "Host Grotesk", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  --display-weight: 500;
-  --display-tracking: -0.035em;
-  --display-tracking-xl: -0.04em;
-}
-.nav__wm { height: 22px; width: auto; display: block; }
-</style>
-<link rel="stylesheet" href="assets/ui/base.css">
-<link rel="stylesheet" href="assets/ui/window/fragment.css">
-<link rel="stylesheet" href="assets/ui/terminal-run/fragment.css">
-<link rel="stylesheet" href="assets/ui/toggles/fragment.css">
-<link rel="stylesheet" href="assets/ui/notify/fragment.css">
-<link rel="stylesheet" href="assets/ui/code/fragment.css">
-<link rel="stylesheet" href="assets/ui/stat/fragment.css">
-<link rel="stylesheet" href="assets/diagrams/diagram.css">
-<script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
-<script src="assets/backgrounds/backgrounds.js"></script>
-<script>document.documentElement.classList.add('mo-js');setTimeout(()=>document.documentElement.classList.add('mo-safe'),2500)</script>
-<link rel="modulepreload" href="assets/moments/moments.js">
-<link rel="modulepreload" href="assets/moments/lib.js">
-<link rel="modulepreload" href="assets/moments/letters-assemble/moment.js">
-<style>
-/* the hero collage: Ecto's own screens as pieces, sized in % of the collage, text in container units */
-.ly-collage { container-type: inline-size; }
-.ly-collage .ly-piece { box-shadow: 0 1px 2px rgb(0 0 0 / .2), 0 22px 48px -22px rgb(0 0 0 / .6); }
-.ly-collage .pc-card { background: #1f2535; color: #f2ebe3; padding: 3.2cqw 3.6cqw; display: grid; gap: 1.8cqw; align-content: start; font: 400 max(13px, 2cqw)/1.3 "Host Grotesk", sans-serif; border: 1px solid rgb(255 255 255 / .08); }
-.pc-card .lbl { color: #a9a29a; font-size: max(13px, 1.7cqw); }
-.pc-card b { font-weight: 600; }
-.pc-card .big { font: 500 7.4cqw/1 "Host Grotesk", sans-serif; letter-spacing: -0.035em; color: #ff8a3d; }
-.pc-bar { display: grid; grid-template-columns: 9em 1fr auto; align-items: center; gap: 1.6cqw; }
-.pc-bar i { display: block; height: 2.2cqw; background: #3a3f4e; }
-.pc-bar.is-ecto i { background: linear-gradient(90deg, #ff6a3d, #ffb36b); }
-.pc-bar em { font-style: normal; font-family: "JetBrains Mono", monospace; font-size: max(13px, 1.8cqw); }
-.pc-prog { height: 1.4cqw; background: #3a3f4e; } .pc-prog i { display: block; height: 100%; width: 60%; background: #ff8a3d; }
-.pc-row { display: flex; justify-content: space-between; gap: 2cqw; padding-top: 1.4cqw; border-top: 1px solid rgb(255 255 255 / .08); }
-.pc-row em { font-style: normal; color: #ffb36b; font-family: "JetBrains Mono", monospace; font-size: max(13px, 1.8cqw); }
-.ly-collage .pc-term { background: #0b0d12; color: #e6dfd6; padding: 3cqw 3.4cqw; display: grid; gap: 1.2cqw; align-content: start; font: 400 max(13px, 1.8cqw)/1.45 "JetBrains Mono", monospace; }
-.pc-term .p { color: #ff8a3d; } .pc-term .ok { color: #8fd18a; } .pc-term .dim { color: #8a8580; }
-.ly-collage .pc-sky { background: linear-gradient(180deg, #5b6b8c 0%, #e9a27a 58%, #ff7a3d 100%); }
-@media (max-width: 639px) { .pc-hide-sm { display: none; } }
-
-/* app-frame (sections-library.md, app-frame: the whole recipe) */
-.app.ui { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); margin-top: var(--s-7); background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--u-r); box-shadow: var(--u-shadow); }
-.app > .app__pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
-.app > .app__pane + .app__pane { border-left: 1px solid var(--u-line); }
-.app > .app__pane > .ui-panel { width: 100%; border: 0; border-radius: 0; box-shadow: none; }
-.app > .app__pane::after { content: ""; position: absolute; inset: auto 0 0 0; height: 64px; background: linear-gradient(transparent, var(--u-bg)); pointer-events: none; }
-@media (min-width: 1024px) and (max-width: 1279px) { .app.ui { grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); } }
-@media (max-width: 1023px) {
-  .app.ui { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .app > .app__pane--list { max-height: 252px; }
-  .app > .app__pane--list::after { display: none; }
-  .app .ui-win__side { display: none; }
-  .app .ui-win__body { grid-template-columns: minmax(0, 1fr); }
-  .app > .app__pane + .app__pane { border-left: 0; border-top: 1px solid var(--u-line); }
-}
-@media (max-width: 639px) {
-  .app.ui { grid-template-rows: minmax(0, 1fr); }
-  .app > .app__pane--list { display: none; }
-  .app > .app__pane + .app__pane { border-top: 0; }
-}
-
-/* card groups */
-#work .panel { --p-h: 300px; }
-@media (max-width: 639px) { #work .panel { --p-h: 200px; } }
-
-/* comparison table */
-.cmp { margin-top: var(--s-7); }
-.cmp [role="row"] { align-items: center; min-height: 48px; border-bottom: 1px solid var(--line); padding: var(--s-3) 0; }
-.cmp [role="row"].cmp__head { border-bottom-color: var(--line-strong); align-items: end; padding-bottom: var(--s-4); }
-.cmp__head b { display: block; font: 500 var(--t-lead)/1.3 var(--font-text); }
-.cmp [role="cell"] { font-variant-numeric: tabular-nums; }
-.cmp .is-ecto { color: var(--accent); font-weight: 600; }
-.cmp .muted { color: var(--muted); }
-@media (max-width: 639px) {
-  .cmp [role="row"] { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: var(--s-2); }
-  .cmp [role="row"] > :first-child { grid-column: 1 / -1; }
-  .cmp [role="row"] > * { grid-column: auto; }
-  .cmp [role="row"] > [role="rowheader"], .cmp__head > :first-child { grid-column: 1 / -1; }
-}
-/* one look for "Get Ecto": the close's button matches the hero's (the nav's stays one size smaller) */
-.closing__cta .btn--primary { height: 64px; padding-inline: var(--s-6); font-size: var(--t-lead); }
-/* short desktop windows (a 1366x607 laptop, browser zoom): every section and the close keep at least their
-   screens but grow past them instead of laying their last rows over the next (the kit does this up to 1279px) */
-@media (min-width: 1280px) {
-  main > :is(section, .section):not(.hero, .section--hero), footer.closing { height: auto; min-height: calc(var(--h, 1) * 100vh); min-height: calc(var(--h, 1) * 100svh); }
-  :where(main > :is(section, .section):not(.hero, .section--hero), footer.closing) { display: flex; flex-direction: column; }
-  main > :is(section, .section):not(.hero, .section--hero) > :is(.wrap, .container), footer.closing > .wrap { flex: 1 0 auto; height: auto; min-height: 0; }
-}
-@media (min-width: 640px) and (max-height: 820px) {
-  main > :is(.hero, .section--hero) { height: auto; min-height: 100vh; min-height: 100svh; }
-  #speed .app.fill { flex: 0 0 auto; height: 520px; }
-}
-/* the table: rows parted by ground, not rules */
-.cmp [role="row"], .cmp [role="row"].cmp__head { border-bottom: 0; }
-.cmp [role="row"]:nth-child(even) { background: var(--surface); }
-.cmp [role="row"] > :first-child { padding-left: var(--s-4); }
-
-/* page transitions: a soft cross-fade and rise between pages and between sections reached from the nav */
-@view-transition { navigation: auto; }
-::view-transition-old(root) { animation: ecto-out .32s cubic-bezier(.4,0,.2,1) both; }
-::view-transition-new(root) { animation: ecto-in .42s cubic-bezier(.2,0,0,1) both; }
-@keyframes ecto-out { to { opacity: 0; transform: translateY(-12px); filter: blur(2px); } }
-@keyframes ecto-in { from { opacity: 0; transform: translateY(16px); filter: blur(2px); } }
-.nav { view-transition-name: ecto-nav; }
-::view-transition-group(ecto-nav) { animation: none; }
-@media (prefers-reduced-motion: reduce) {
-  @view-transition { navigation: none; }
-  ::view-transition-old(root), ::view-transition-new(root) { animation: none; }
-}
-</style>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="site.css">
 </head>
 <body>
-<!-- plan line 1: software (video generation engine, developer tool)
-     plan line 2, the deal: hero triptych; the client's own colours via start.mjs brand (dusk ground, sunset orange,
-     from the client's sunset, highway and pier references); type host; radius sharp; nav-centre; footer-columns;
-     close-word; rhythm surface-pairs; buttons solid; mark ring; effect silk-folds in the one [data-visual] frame
-     (#memory) on a sunset palette; moment letters-assemble (#wait). No photographs: the client has none licensable. -->
-<header class="nav nav--centre">
-  <div class="wrap nav__bar">
-    <a class="skip-link" href="#top">Skip to content</a>
-    <a class="nav__logo" href="#top"><img class="nav__wm" src="assets/ecto-wordmark.svg" alt="Ecto" width="66" height="22"></a>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav" id="nav">
+  <div class="wrap nav__in">
+    <a class="nav__logo" href="/" aria-label="Ecto home"><img src="assets/ecto-wordmark.svg" alt="ecto" width="72" height="24"></a>
     <nav class="nav__links" aria-label="Main">
-      <div class="nav__item"><a class="nav__link" href="#speed">Speed</a></div>
-      <div class="nav__item"><a class="nav__link" href="#work">Features</a></div>
-      <div class="nav__item"><a class="nav__link" href="#studio">Studio</a></div>
-      <div class="nav__item"><a class="nav__link" href="#memory">Memory</a></div>
-      <div class="nav__item"><a class="nav__link" href="#benchmarks">Benchmarks</a></div>
-      <div class="nav__item"><a class="nav__link" href="#faq">Questions</a></div>
-      <div class="nav__item"><a class="nav__link" href="docs">Docs</a></div>
+      <a href="#edit">Editing</a>
+      <a href="#kaggle">Free GPU</a>
+      <a href="#speed">Speed</a>
+      <a href="#engine">Engine</a>
+      <a href="/docs">Docs</a>
     </nav>
-    <div class="nav__actions">
-      <a class="gh-star" href="https://github.com/SVJSimplify/Ecto-Inference-Engine" aria-label="Star Ecto on GitHub"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span data-gh-stars>Star</span></a>
-      <a class="btn btn--primary" href="docs#install">Get Ecto</a>
+    <div class="nav__end">
+      <a class="btn btn--ghost btn--sm" href="https://github.com/SVJSimplify/Ecto-Inference-Engine" aria-label="Ecto on GitHub">
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.34c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.87.87 2.33.66.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.66 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 8 0Z"/></svg>
+        GitHub
+      </a>
+      <a class="btn btn--sm" href="/download">Download</a>
     </div>
-    <button class="nav__toggle" type="button" aria-expanded="false" aria-label="Menu">
-      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-    </button>
   </div>
 </header>
 
-<main id="top">
-  <section class="hero hero--triptych" data-enter aria-labelledby="hero-h">
-    <div class="wrap"><div class="hero-text grid hero__grid">
-      <div class="span-3">
-        <h1 id="hero-h">Fast AI video on cheap GPUs</h1>
-        <p class="hero__lead">Ecto makes a Wan 2.1 clip in 176 seconds on one Tesla T4. Stock Diffusers takes 452. Same model, same card.</p>
+<main id="main">
+<!-- 1. Hero -->
+<section class="hero" aria-labelledby="hero-h">
+  <div class="hero__glow" aria-hidden="true"></div>
+  <div class="wrap hero__in">
+    <div class="hero__copy" data-enter>
+      <p class="eyebrow"><span class="dot"></span> Free and open source · Windows, macOS, Linux</p>
+      <h1 id="hero-h">Make AI video on a free GPU. <span>Then keep editing the same clip.</span></h1>
+      <p class="lede">Ecto Studio writes a clip from one sentence, on your graphics card or a free Kaggle GPU. Then change its colours, light, camera or length and keep every version.</p>
+      <div class="hero__cta">
+        <a class="btn btn--lg" href="/download">Download Ecto Studio</a>
+        <a class="btn btn--ghost btn--lg" href="#kaggle">No GPU? Use Kaggle's</a>
       </div>
-      <div class="ly-collage span-6 start-4" role="img" aria-label="Ecto's timing card, a job in progress, its job server on two GPUs and its four presets">
-        <div class="ly-collage__set is-on">
-          <div class="ly-piece pc-sky" style="left: 46%; top: 40%; width: 50%; height: 54%"></div>
-          <div class="ly-piece pc-card" style="left: 4%; top: 8%; width: 64%">
-            <span class="lbl">One clip · Wan 2.1 1.3B · Tesla T4</span>
-            <div class="pc-bar"><span>Stock Diffusers</span><i style="width: 100%"></i><em>452 s</em></div>
-            <div class="pc-bar"><span>Plain Ecto</span><i style="width: 85%"></i><em>383 s</em></div>
-            <div class="pc-bar is-ecto"><span>Ecto defaults</span><i style="width: 39%"></i><em>176 s</em></div>
-          </div>
-          <div class="ly-piece pc-card" style="left: 12%; top: 58%; width: 46%">
-            <span class="lbl">Rendering · balanced</span>
-            <b>Lantern pier at dusk, gulls overhead</b>
-            <div class="pc-prog"><i></i></div>
-            <div class="pc-row"><span>Step 18 of 30</span><em>0:56</em></div>
-          </div>
-        </div>
-        <div class="ly-collage__set" aria-hidden="true">
-          <div class="ly-piece pc-term" style="left: 4%; top: 8%; width: 66%">
-            <span><span class="p">$</span> ecto serve --workers auto</span>
-            <span class="dim">found 2 GPUs</span>
-            <span><span class="ok">ready</span> worker 0 · Tesla T4</span>
-            <span><span class="ok">ready</span> worker 1 · Tesla T4</span>
-            <span class="dim">listening on 127.0.0.1:7432</span>
-          </div>
-          <div class="ly-piece pc-card" style="left: 44%; top: 52%; width: 50%">
-            <span class="lbl">Two GPUs, one clip</span>
-            <span class="big">126 s</span>
-            <div class="pc-row"><span>One GPU</span><em>176 s</em></div>
-          </div>
-          <div class="ly-piece pc-sky pc-hide-sm" style="left: 6%; top: 60%; width: 32%; height: 34%"></div>
-        </div>
-        <div class="ly-collage__set" aria-hidden="true">
-          <div class="ly-piece pc-card" style="left: 4%; top: 8%; width: 52%">
-            <span class="lbl">Presets · seconds a clip</span>
-            <div class="pc-row"><span>turbo</span><em>39 s</em></div>
-            <div class="pc-row"><span>fast</span><em>75 s</em></div>
-            <div class="pc-row"><span>balanced</span><em>93 s</em></div>
-            <div class="pc-row"><span>quality</span><em>176 s</em></div>
-          </div>
-          <div class="ly-piece pc-card" style="left: 50%; top: 46%; width: 46%">
-            <span class="lbl">Prompt read, int8 encoder</span>
-            <span class="big">3.7 s</span>
-            <div class="pc-row"><span>Before</span><em>23 s</em></div>
-          </div>
-          <div class="ly-piece pc-sky" style="left: 60%; top: 8%; width: 36%; height: 32%"></div>
-        </div>
-      </div>
-      <div class="span-3 start-10 hero__cta"><a class="btn btn--primary" href="docs#install">Get Ecto</a></div>
-    </div></div>
-  </section>
-
-  <section class="section" id="speed" aria-labelledby="speed-h" style="--h: 1">
-    <div class="wrap">
-      <div class="grid">
-        <h2 id="speed-h" class="span-5">Ecto&rsquo;s job queue, timed to the second</h2>
-        <div class="span-6 start-7 stack-4">
-          <p class="muted">Queue prompts from the command line or over HTTP. Ecto reads the prompt, plans the memory, renders and tells you where each second went.</p>
-          <a class="link" href="docs">Read the docs</a>
-        </div>
-      </div>
-      <div class="ui app fill" role="img" aria-label="Ecto's job list beside a terminal running one balanced job to the end in 93 seconds" data-ui-pause-host>
-        <div class="app__pane app__pane--list">
-          <div class="ui ui-panel ui-win" data-ui="window" data-open="Queued" data-work="Rendering" data-done="Done">
-            <div class="ui-win__bar">
-              <span class="ui-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span class="ui-win__crumb">Ecto <i>/</i> <b>Jobs</b></span>
-              <span class="ui-spacer"></span>
-              <span class="ui-win__search" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg><span class="ui-win__ph">Search</span><span class="ui-kbd">/</span></span>
-            </div>
-            <div class="ui-win__body">
-              <nav class="ui-win__side" aria-hidden="true">
-                <span class="ui-win__nav is-on"><svg class="ui-icon" viewBox="0 0 16 16"><path d="M2.5 9h3l1 1.5h3l1-1.5h3"/><path d="M2.5 9 4 3.5h8L13.5 9v3.5h-11z"/></svg>Queue<em>4</em></span>
-                <span class="ui-win__nav"><svg class="ui-icon" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3l2 1.5"/></svg>Running<em>2</em></span>
-                <span class="ui-win__nav"><svg class="ui-icon" viewBox="0 0 16 16"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg>Done</span>
-                <span class="ui-win__label">GPUs</span>
-                <span class="ui-win__nav"><span class="ui-win__hash">#</span>T4 · 0</span>
-                <span class="ui-win__nav"><span class="ui-win__hash">#</span>T4 · 1</span>
-              </nav>
-              <div class="ui-win__main">
-                <div class="ui-win__cols" aria-hidden="true"><span>Prompt</span><span>Model</span><span>Status</span><span>Time</span></div>
-                <ul class="ui-win__rows">
-                  <li class="ui-win__row" data-row><span class="ui-avatar" data-tone="1">B</span><span class="ui-win__who">Lantern pier at dusk</span><span class="ui-win__sub">Wan 2.1 1.3B · balanced</span><span class="ui-win__st" data-st>Queued</span><span class="ui-win__age">now</span></li>
-                  <li class="ui-win__row" data-row><span class="ui-avatar" data-tone="3">T</span><span class="ui-win__who">Gulls over an orange sea</span><span class="ui-win__sub">Wan 2.1 1.3B · turbo</span><span class="ui-win__st" data-st>Queued</span><span class="ui-win__age">now</span></li>
-                  <li class="ui-win__row" data-row><span class="ui-avatar" data-tone="4">Q</span><span class="ui-win__who">Highway lamps at sunset</span><span class="ui-win__sub">Wan 2.1 1.3B · quality</span><span class="ui-win__st" data-st>Queued</span><span class="ui-win__age">1m</span></li>
-                  <li class="ui-win__row" data-row><span class="ui-avatar" data-tone="2">F</span><span class="ui-win__who">Roses on a sea fence</span><span class="ui-win__sub">Wan 2.1 1.3B · fast</span><span class="ui-win__st is-you" data-st>Rendering</span><span class="ui-win__age">2m</span></li>
-                  <li class="ui-win__row" data-row><span class="ui-avatar" data-tone="5">5B</span><span class="ui-win__who">Birds against the sun</span><span class="ui-win__sub">Wan 2.2 TI2V-5B</span><span class="ui-win__st is-you" data-st>Rendering</span><span class="ui-win__age">2m</span></li>
-                  <li class="ui-win__row" data-row><span class="ui-avatar" data-tone="1">B</span><span class="ui-win__who">Red fox in snow</span><span class="ui-win__sub">Wan 2.1 1.3B · balanced</span><span class="ui-win__st is-done" data-st>Done</span><span class="ui-win__age">93 s</span></li>
-                  <li class="ui-win__row" data-row><span class="ui-avatar" data-tone="3">T</span><span class="ui-win__who">Boat at dawn</span><span class="ui-win__sub">Wan 2.1 1.3B · turbo</span><span class="ui-win__st is-done" data-st>Done</span><span class="ui-win__age">39 s</span></li>
-                  <li class="ui-win__row" data-row><span class="ui-avatar" data-tone="2">F</span><span class="ui-win__who">Skateboard down a hill</span><span class="ui-win__sub">Wan 2.1 1.3B · fast</span><span class="ui-win__st is-done" data-st>Done</span><span class="ui-win__age">75 s</span></li>
-                  <li class="ui-win__row" data-row><span class="ui-avatar" data-tone="4">Q</span><span class="ui-win__who">Piano in an empty hall</span><span class="ui-win__sub">Wan 2.1 1.3B · quality</span><span class="ui-win__st is-done" data-st>Done</span><span class="ui-win__age">176 s</span></li>
-                  <li class="ui-win__row" data-row><span class="ui-avatar" data-tone="5">V</span><span class="ui-win__who">Extend the pier clip</span><span class="ui-win__sub">VACE · extend</span><span class="ui-win__st is-done" data-st>Done</span><span class="ui-win__age">4m</span></li>
-                </ul>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="app__pane app__pane--open" data-ui-loop>
-          <div class="ui ui-panel ui-term" data-ui="terminal-run">
-            <div class="ui-term__head">
-              <span class="ui-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span class="ui-term__title">ecto</span>
-              <span class="ui-meta">bash</span>
-              <span class="ui-spacer"></span>
-              <span class="ui-chip ui-chip--plain ui-term__branch">Tesla T4</span>
-            </div>
-            <div class="ui-term__screen" data-term-screen>
-              <div class="ui-term__track" data-term-track>
-                <div class="ui-term__ln ui-term__cmd"><span class="ui-term__cwd">~/<span class="ui-term__up">clips/</span>pier</span><span class="ui-term__sig">$</span><span class="ui-term__typed" data-term-cmd>ecto run "lantern pier at dusk" --preset balanced</span></div>
-                <div class="ui-term__ln ui-term__meter" data-term-out data-term-meter><span class="ui-term__bar" style="--p:1"><i></i></span><span class="ui-term__count" data-term-count>5 of 5 stages</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">memory plan</span><span class="ui-term__n">fits on the card</span><span class="ui-term__t">auto</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">prompt, int8 encoder</span><span class="ui-term__n">umT5</span><span class="ui-term__t">3.7s</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">denoise</span><span class="ui-term__n">repeat steps skipped</span><span class="ui-term__t">cached</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">decode</span><span class="ui-term__n">VAE</span><span class="ui-term__t">full</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">pier.mp4</span><span class="ui-term__n">saved</span><span class="ui-term__t">mp4</span></div>
-                <div class="ui-term__ln ui-term__gap" data-term-out aria-hidden="true"></div>
-                <div class="ui-term__ln ui-term__sum" data-term-out><span class="ui-term__key">Model</span><span class="ui-term__val">Wan 2.1 1.3B</span><span class="ui-term__dim">(diffusers)</span></div>
-                <div class="ui-term__ln ui-term__sum" data-term-out><span class="ui-term__key">Plain run</span><span class="ui-term__val">383 s</span><span class="ui-term__dim">(same card)</span></div>
-                <div class="ui-term__ln ui-term__done" data-term-out data-term-done><span class="ui-term__ok"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 8.3 2.4 2.4 4.6-5"/></svg></span><b>Done</b><span class="ui-term__dim">in 93 s</span></div>
-                <div class="ui-term__ln ui-term__cmd" data-term-next><span class="ui-term__cwd">~/<span class="ui-term__up">clips/</span>pier</span><span class="ui-term__sig">$</span><span class="ui-term__typed"></span><i class="ui-term__caret" aria-hidden="true"></i></div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
+      <p class="hero__fact"><strong>176 s</strong> a clip on one Tesla T4, where stock Diffusers takes 452 s.</p>
     </div>
-  </section>
 
-  <section class="section g2" id="work" aria-labelledby="work-h" style="--h: 2">
-    <div class="wrap">
-      <div class="group">
-        <div class="section-head">
-          <h2 id="work-h">Ecto does the GPU work for you. <span class="muted">No flags to tune before the first clip.</span></h2>
-        </div>
-        <div class="grid">
-          <article class="card card--row card--open span-6">
-            <h3>Automatic memory plans</h3>
-            <p>Ecto measures your card, then streams layers, shrinks the text encoder and skips repeat steps.</p>
-            <div class="panel">
-              <div class="stage stage--fade-b"><div class="at-corner" style="--ax:32px;--ay:56px" data-ui-loop>
-                <div class="ui ui-panel ui-toggles" data-ui="toggles">
-                  <div class="ui-head">
-                    <svg class="ui-icon ui-toggles__ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13 4v3.6c0 3-2.1 5.4-5 6.6-2.9-1.2-5-3.6-5-6.6V4z"/><path d="m5.8 8 1.6 1.6 3-3.2"/></svg>
-                    <div class="ui-title">Set by Ecto · Tesla T4</div>
-                    <span class="ui-spacer"></span>
-                    <div class="ui-meta" data-tg-count>4 of 5 on</div>
-                  </div>
-                  <ul class="ui-toggles__list">
-                    <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Skip repeat steps</span><span class="ui-tg__sub">First-block cache</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Skip repeat steps"><i></i></button></li>
-                    <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Int8 text encoder</span><span class="ui-tg__sub">Prompt in 3.7 s, not 23 s</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Int8 text encoder"><i></i></button></li>
-                    <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Stream layers from memory</span><span class="ui-tg__sub">Only when the card is short</span></span><button class="ui-switch" type="button" role="switch" aria-checked="false" aria-label="Stream layers from memory"><i></i></button></li>
-                    <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Compile each block</span><span class="ui-tg__sub">torch.compile, per block</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Compile each block"><i></i></button></li>
-                    <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">One worker per GPU</span><span class="ui-tg__sub">Found 2</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="One worker per GPU"><i></i></button></li>
-                  </ul>
-                </div>
-              </div></div>
-            </div>
-          </article>
-          <article class="card card--row card--open span-6">
-            <h3>Live job events</h3>
-            <p>Every stage streams live over server-sent events, so a script or a page can follow along.</p>
-            <div class="panel">
-              <div class="stage stage--fade-b"><div class="at-rise fit" style="--fit-max:380px;--ax:32px;--ay:calc(100% - 180px);--ay-sm:calc(100% - 180px)">
-                <div class="ui ui-notify" data-ui="notify">
-                  <ul class="ui-notify__list" data-notify-list>
-                    <li class="ui-note"><span class="ui-agent ui-note__av" aria-hidden="true"></span><span class="ui-note__text"><span class="ui-note__title">pier.mp4 is ready<time>now</time></span><span class="ui-note__body">Balanced preset, 93 s on GPU 0</span></span><span class="ui-btn ui-btn--sm ui-note__btn">Open</span></li>
-                    <li class="ui-note"><span class="ui-avatar ui-note__av" data-tone="3">T</span><span class="ui-note__text"><span class="ui-note__title">Gulls clip started<time>1m</time></span><span class="ui-note__body">Turbo preset on GPU 1</span></span></li>
-                    <li class="ui-note"><span class="ui-note__ico"><svg class="ui-icon" viewBox="0 0 16 16"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg></span><span class="ui-note__text"><span class="ui-note__title">Prompt read in 3.7 s<time>2m</time></span><span class="ui-note__body">Int8 text encoder</span></span></li>
-                  </ul>
-                </div>
-              </div></div>
-            </div>
-          </article>
-        </div>
+    <div class="app" data-enter style="--d:.15s" aria-label="Ecto Studio making a clip">
+      <div class="app__bar">
+        <img src="assets/ecto-wordmark.svg" alt="" width="44" height="15">
+        <span class="app__tabs"><b>Create</b><i>Library</i><i>Settings</i></span>
+        <span class="app__where"><span class="live"></span>Kaggle · 2× Tesla T4</span>
+        <span class="app__win" aria-hidden="true"><i></i><i></i><i></i></span>
       </div>
-      <div class="grid">
-        <article class="card card--row card--open span-6">
-          <h3>One queue for every GPU</h3>
-          <p>One worker per card. Two Tesla T4s cut one clip from 176 s to 126 s.</p>
-          <div class="panel"><div class="dg" data-diagram='{"layout":"lanes","curve":"curve","alt":"Ecto takes jobs from one queue and runs them on two GPUs at once, each saving its own MP4.","input":{"label":"Job queue","icon":"ui:file-code","meta":"HTTP"},"core":{"label":"ecto serve","icon":"ui:cpu"},"lanes":[{"label":"GPU 0","icon":"ui:microchip","meta":"Tesla T4","done":true},{"label":"GPU 1","icon":"ui:microchip","meta":"Tesla T4","done":true},{"label":"Next job","icon":"ui:file-code","meta":"waits"}],"output":{"label":"MP4 files","icon":"ui:film","done":true}}'></div></div>
-        </article>
-        <article class="card card--row card--open span-6">
-          <h3>A local HTTP job API</h3>
-          <p>Post a prompt, get an id, fetch the MP4. The model stays loaded between jobs.</p>
-          <div class="panel">
-            <div class="stage stage--fade-b"><div class="at-rise to-edge" style="--w:400px;--ay:48px">
-              <div class="ui ui-panel ui-code" data-ui="code">
-                <div class="ui-code__tabs">
-                  <span class="ui-code__tab is-on"><i class="ui-code__lang">SH</i>queue.sh</span>
-                  <span class="ui-spacer"></span>
-                  <span class="ui-chip ui-chip--plain ui-code__chip" data-code-chip>port 7432</span>
-                </div>
-                <pre class="ui-code__pre"><code><span class="ui-code__ln" data-n="1"><span class="f">ecto</span> serve --workers auto</span>
-<span class="ui-code__ln" data-n="2"><span class="c"># queue a clip</span></span>
-<span class="ui-code__ln is-mark" data-n="3" data-note="Returns a job id at once."><span class="f">curl</span> :7432/v1/video/jobs \</span>
-<span class="ui-code__ln" data-n="4">  -d <span class="n">'{"prompt": "red fox",</span></span>
-<span class="ui-code__ln" data-n="5"><span class="n">       "preset": "balanced"}'</span></span>
-<span class="ui-code__ln" data-n="6"><span class="c"># follow every step live</span></span>
-<span class="ui-code__ln" data-n="7" data-note="Streams progress as it happens."><span class="f">curl</span> -N :7432/v1/video/events</span></code></pre>
-                <div class="ui-code__hint" data-code-hint><span class="ui-dot"></span><span data-code-text>Job queued: fox.mp4, balanced.</span></div>
-              </div>
-            </div></div>
+      <div class="app__body">
+        <div class="app__side">
+          <label>Describe the clip</label>
+          <div class="field">a lake at dawn, a small boat drifting past a wooden pier, mist on the water</div>
+          <label>Style</label>
+          <div class="seg"><b>Draft</b><i>Balanced</i><i>Max</i></div>
+          <label>Shape</label>
+          <div class="seg"><b>Wide</b><i>Tall</i><i>Square</i></div>
+          <label>Length</label>
+          <div class="seg"><i>2 s</i><b>4 s</b><i>6 s</i></div>
+          <div class="app__go">Create clip</div>
+        </div>
+        <div class="app__main">
+          <div class="clip clip--hero">
+            <svg class="scene" viewBox="0 0 320 180" aria-hidden="true"><use href="#lake"/></svg>
+            <div class="clip__run"><span>Making it · step <b class="step">5</b> of 8</span><span class="bar"><i></i></span></div>
           </div>
-        </article>
-      </div>
-    </div>
-  </section>
-
-  <section class="section" id="studio" aria-labelledby="studio-h" style="--h: 1">
-    <div class="wrap">
-      <div class="section-head">
-        <h2 id="studio-h">Ecto Studio: make a clip, then keep changing it. <span class="muted">On your GPU, or a free Kaggle one.</span></h2>
-      </div>
-      <div class="grid">
-        <article class="card card--row card--open span-6">
-          <h3>One video, many versions</h3>
-          <p>Change the colours, light or camera, add or remove something inside an area you mark, make it longer, trim it. Every edit is a new version you can go back to, and every version copies as a command.</p>
-          <div class="panel">
-            <div class="stage stage--fade-b"><div class="at-rise to-edge" style="--w:420px;--ay:48px">
-              <div class="ui ui-panel ui-code" data-ui="code">
-                <div class="ui-code__tabs">
-                  <span class="ui-code__tab is-on"><i class="ui-code__lang">SH</i>lake.sh</span>
-                  <span class="ui-spacer"></span>
-                  <span class="ui-chip ui-chip--plain ui-code__chip" data-code-chip>127.0.0.1:7432</span>
-                </div>
-                <pre class="ui-code__pre"><code><span class="ui-code__ln" data-n="1" data-note="v1: a quick draft in about 15 s."><span class="f">ecto</span> run <span class="n">"a lake at dawn"</span> --preset draft</span>
-<span class="ui-code__ln" data-n="2" data-note="Same scene, full detail, in seconds."><span class="f">ecto</span> sharpen lake.mp4</span>
-<span class="ui-code__ln" data-n="3"><span class="c"># v2: remove the boat, only inside the box</span></span>
-<span class="ui-code__ln is-mark" data-n="4" data-note="Everything outside the box stays as it was."><span class="f">ecto</span> run <span class="n">"a lake at dawn"</span> --preset vace \</span>
-<span class="ui-code__ln" data-n="5">  -- --vace-video lake.mp4 --vace-box .6,.4,.3,.3</span>
-<span class="ui-code__ln" data-n="6"><span class="c"># v3: three seconds more</span></span>
-<span class="ui-code__ln" data-n="7" data-note="Continues from the last frames."><span class="f">ecto</span> run <span class="n">"a lake at dawn"</span> --preset vace \</span>
-<span class="ui-code__ln" data-n="8">  -- --continue-video lake.mp4</span></code></pre>
-                <div class="ui-code__hint" data-code-hint><span class="ui-dot"></span><span data-code-text>Or click it all in Studio.</span></div>
-              </div>
-            </div></div>
-          </div>
-        </article>
-        <article class="card card--row card--open span-6">
-          <h3>Checks on every clip</h3>
-          <p>Ecto looks at each finished clip and warns in plain words. An optional judge scores drafts after a few steps and keeps the best seed.</p>
-          <div class="panel">
-            <div class="stage stage--fade-b"><div class="at-corner" style="--ax:32px;--ay:56px" data-ui-loop>
-              <div class="ui ui-panel ui-toggles" data-ui="toggles">
-                <div class="ui-head">
-                  <svg class="ui-icon ui-toggles__ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13 4v3.6c0 3-2.1 5.4-5 6.6-2.9-1.2-5-3.6-5-6.6V4z"/><path d="m5.8 8 1.6 1.6 3-3.2"/></svg>
-                  <div class="ui-title">Clip checks · fox.mp4</div>
-                  <span class="ui-spacer"></span>
-                  <div class="ui-meta" data-tg-count>4 of 5 on</div>
-                </div>
-                <ul class="ui-toggles__list">
-                  <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Sharpness</span><span class="ui-tg__sub">Soft frames flagged</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Sharpness"><i></i></button></li>
-                  <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Burnt or crushed pixels</span><span class="ui-tg__sub">Share of clipped pixels</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Burnt or crushed pixels"><i></i></button></li>
-                  <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Motion and sudden jumps</span><span class="ui-tg__sub">Frozen or flickering clips</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Motion and sudden jumps"><i></i></button></li>
-                  <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Unwanted guests</span><span class="ui-tg__sub">People nobody asked for</span></span><button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Unwanted guests"><i></i></button></li>
-                  <li class="ui-tg"><span class="ui-tg__text"><span class="ui-tg__label">Best of four drafts</span><span class="ui-tg__sub">Judged after a few steps</span></span><button class="ui-switch" type="button" role="switch" aria-checked="false" aria-label="Best of four drafts"><i></i></button></li>
-                </ul>
-              </div>
-            </div></div>
-          </div>
-        </article>
-      </div>
-    </div>
-  </section>
-
-  <section class="section ground-surface" id="memory" aria-labelledby="memory-h" style="--h: 1">
-    <div class="wrap">
-      <div class="grid">
-        <div class="span-5 stack-5">
-          <h2 id="memory-h">Ecto on 4 GB graphics cards</h2>
-          <p class="t-lead">When a model does not fit, Ecto moves each layer onto the card just before it is needed. You keep the card you have.</p>
-          <div class="stack-2">
-            <p>12 GB and 8 GB: 158 seconds a clip</p>
-            <p>6 GB: 171 seconds</p>
-            <p>4 GB: 239 seconds</p>
-          </div>
-          <a class="link" href="docs#memory">See the memory plans</a>
+          <div class="vers" aria-hidden="true"><b>v1 original</b><i>v2 warm golden</i><i>v3 no boat</i><i>v4 +2 s</i></div>
         </div>
-        <div class="frame frame--split span-6 start-7" data-visual data-fx="silk-folds" data-fx-seed="31" data-fx-palette='{"bg":"#e9a47c","surface":"#f3c3a0","ink":"#2a1d18","accent":"#c4572a"}'>
-          <div class="stage stage--fade-br"><div class="at-rise to-edge" style="--w:420px;--ay:56px" data-ui-loop>
-            <div class="ui ui-panel ui-stat" data-ui="stat" data-from="239" data-to="158" data-suffix=" s" data-values="158,158,171,239" data-prev="158,158,171,239">
-              <div class="ui-stat__head">
-                <div class="ui-stat__top">
-                  <span class="ui-stat__label">Seconds a clip by video memory</span>
-                  <span class="ui-stat__range">Tesla T4</span>
-                </div>
-                <div class="ui-stat__line">
-                  <span class="ui-stat__num" data-stat-num>158 s</span>
-                  <span class="ui-chip ui-chip--plain ui-stat__delta">8 GB</span>
-                  <span class="ui-stat__sub">4 GB still finishes in 239 s</span>
-                </div>
-              </div>
-              <div class="ui-stat__chart">
-                <svg class="ui-stat__svg" viewBox="0 0 400 120" preserveAspectRatio="none" aria-hidden="true">
-                  <path class="ui-stat__grid" d="M0 30.5H400M0 60.5H400M0 90.5H400"/>
-                  <path class="ui-stat__cover" fill-rule="evenodd" d=""/>
-                  <g class="ui-stat__bars"><rect rx="3" x="0" y="40.7" width="88" height="79.3"/><rect rx="3" x="104" y="40.7" width="88" height="79.3"/><rect rx="3" x="208" y="34.2" width="88" height="85.8"/><rect rx="3" x="312" y="0" width="88" height="120"/></g>
-                </svg>
-                <div class="ui-stat__axis" aria-hidden="true"><span>12 GB</span><span>8 GB</span><span>6 GB</span><span>4 GB</span></div>
-              </div>
-            </div>
-          </div></div>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section class="section" id="wait" data-moment="letters-assemble">
-    <div class="wrap">
-      <h2 class="mo-la__type">Half the wait</h2>
-      <p class="mo-la__sub">176 seconds a clip on one Tesla T4, where the same model runs plain in 383. Your evening gets the difference.</p>
-    </div>
-  </section>
-
-  <section class="section" id="benchmarks" aria-labelledby="bench-h" style="--h: 1">
-    <div class="wrap">
-      <div class="section-head">
-        <h2 id="bench-h">Benchmarks on one Tesla T4. <span class="muted">Same prompt, size, seed and steps.</span></h2>
-      </div>
-      <div class="cmp" role="table" aria-label="Seconds per clip on one Tesla T4">
-        <div class="grid cmp__head" role="row">
-          <span class="span-6 t-label" role="columnheader">Wan 2.1 1.3B, 30 steps</span>
-          <span class="span-2" role="columnheader"><b>Diffusers</b><span class="muted">stock</span></span>
-          <span class="span-2" role="columnheader"><b>WanGP</b><span class="muted">TeaCache</span></span>
-          <span class="span-2" role="columnheader"><b class="is-ecto">Ecto</b><span class="muted">defaults</span></span>
-        </div>
-        <div class="grid" role="row"><span class="span-6" role="rowheader">Plain run</span><span class="span-2" role="cell">452 s</span><span class="span-2" role="cell">352 s</span><span class="span-2" role="cell">356 s</span></div>
-        <div class="grid" role="row"><span class="span-6" role="rowheader">With step skipping</span><span class="span-2 muted" role="cell">Not offered</span><span class="span-2" role="cell">183 s</span><span class="span-2 is-ecto" role="cell">176 s</span></div>
-        <div class="grid" role="row"><span class="span-6" role="rowheader">Likeness to its own plain run</span><span class="span-2 muted" role="cell">Not offered</span><span class="span-2" role="cell">86%</span><span class="span-2" role="cell">80%</span></div>
-        <div class="grid" role="row"><span class="span-6" role="rowheader">Two T4s on one clip</span><span class="span-2 muted" role="cell">Not tested</span><span class="span-2 muted" role="cell">Not tested</span><span class="span-2 is-ecto" role="cell">126 s</span></div>
-      </div>
-    </div>
-  </section>
-
-  <section class="section" id="faq" aria-labelledby="faq-h" style="--h: 1">
-    <div class="wrap">
-      <div class="grid">
-        <div class="span-5 stack-4">
-          <h2 id="faq-h">Questions</h2>
-          <p class="muted">The docs cover install, presets, every option and the common errors.</p>
-          <a class="link" href="docs#troubleshooting">Fix a problem</a>
-        </div>
-        <div class="faq span-6 start-7">
-          <div class="faq__item"><h3>Which GPUs does Ecto run on?</h3><p>NVIDIA cards with 4 GB of video memory or more. Every number here is from a Tesla T4, a 2018 card.</p></div>
-          <div class="faq__item"><h3>Which models can it run?</h3><p>Wan 2.1 1.3B, Wan 2.2 TI2V-5B and VACE for editing and extending clips.</p></div>
-          <div class="faq__item"><h3>Does the speed cost quality?</h3><p>A little. Defaults keep 80% likeness to a plain run. Turn step skipping off for the exact plain result.</p></div>
-          <div class="faq__item"><h3>Can a team share one machine?</h3><p>Yes. ecto serve takes jobs over HTTP and runs one worker on each GPU.</p></div>
-          <div class="faq__item"><h3>Is there an app?</h3><p>Yes: Ecto Studio, for Windows, macOS and Linux. It makes and edits clips on your computer, or on a free Kaggle GPU you link in one cell, and updates itself.</p></div>
-          <div class="faq__item"><h3>Does it run on Windows?</h3><p>Linux today. Windows is next.</p></div>
-          <div class="faq__item"><h3>What does it cost?</h3><p>Nothing. Ecto is open source under Apache-2.0, so you can use it at work and build it into your own products.</p></div>
-        </div>
-      </div>
-    </div>
-  </section>
-</main>
-
-<footer class="footer closing" id="contact" aria-labelledby="close-h">
-  <div class="wrap">
-    <div class="closing__cta close--word">
-      <div class="section-head--split">
-        <div><h2 id="close-h">Get Ecto and keep your card</h2><p class="t-lead">Free and open source under Apache-2.0. Linux today, Windows next.</p></div>
-        <a class="btn btn--primary" href="docs#install">Get Ecto<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
-      </div>
-      <p class="close__word" aria-hidden="true">Ecto</p>
-    </div>
-    <div class="closing__links">
-      <div class="grid">
-        <div class="span-4 stack-4">
-          <a class="nav__logo" href="#top"><img class="nav__wm" src="assets/ecto-wordmark.svg" alt="Ecto" width="66" height="22"></a>
-          <p class="footer__lede">Fast video generation on the GPUs people already own.</p>
-        </div>
-        <div class="span-2 footer__col"><h3>Product</h3><ul><li><a href="#speed">Speed</a></li><li><a href="#work">Features</a></li><li><a href="#studio">Studio</a></li></ul></div>
-        <div class="span-2 footer__col"><h3>Memory</h3><ul><li><a href="#memory">4 GB cards</a></li><li><a href="#benchmarks">Benchmarks</a></li></ul></div>
-        <div class="span-2 footer__col"><h3>Docs</h3><ul><li><a href="docs#install">Install</a></li><li><a href="docs#presets">Presets</a></li></ul></div>
-        <div class="span-2 footer__col"><h3>Help</h3><ul><li><a href="#faq">Questions</a></li><li><a href="docs#troubleshooting">Troubleshooting</a></li></ul></div>
-      </div>
-      <div class="footer__legal">
-        <span>&copy; 2026 Ecto &nbsp; <a href="privacy.html">Privacy</a> &nbsp; <a href="terms.html">Terms</a></span>
-        <div class="socials"></div>
       </div>
     </div>
   </div>
+</section>
+
+<!-- 2. Editing -->
+<section class="sec" id="edit" aria-labelledby="edit-h">
+  <div class="wrap">
+    <div class="head">
+      <h2 id="edit-h">One clip, as many versions as you want</h2>
+      <p>Pick a change and Ecto remakes the same scene with it. Every edit is a new version, so you can always go back. Try it.</p>
+    </div>
+    <div class="editor">
+      <div class="editor__tools" role="group" aria-label="Edits">
+        <button class="tool" data-edit="warm"><span class="ic">◐</span><b>Colours</b><small>warm golden light</small></button>
+        <button class="tool" data-edit="night"><span class="ic">☾</span><b>Light</b><small>turn it to night</small></button>
+        <button class="tool" data-edit="zoom"><span class="ic">⤢</span><b>Camera</b><small>move in closer</small></button>
+        <button class="tool" data-edit="remove"><span class="ic">⌫</span><b>Remove</b><small>take out the boat</small></button>
+        <button class="tool" data-edit="add"><span class="ic">＋</span><b>Add</b><small>birds in the sky</small></button>
+        <button class="tool" data-edit="longer"><span class="ic">→</span><b>Longer</b><small>two seconds more</small></button>
+        <button class="tool" data-edit="trim"><span class="ic">✂</span><b>Trim and speed</b><small>keep the best part</small></button>
+      </div>
+      <div class="editor__stage">
+        <div class="clip clip--edit" id="editClip">
+          <svg class="scene" viewBox="0 0 320 180" aria-hidden="true"><use href="#lake"/></svg>
+          <div class="box" aria-hidden="true"></div>
+          <div class="clip__done" id="editNote">v1 · original</div>
+        </div>
+        <div class="timeline" aria-hidden="true"><i id="tl"></i><span id="tlLabel">4.0 s</span></div>
+        <div class="vers vers--live" id="vers" aria-live="polite"><button class="on" data-v="0">v1 original</button></div>
+        <button class="reset" id="reset">Start over</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 3. Kaggle -->
+<section class="sec sec--band" id="kaggle" aria-labelledby="kaggle-h">
+  <div class="wrap split">
+    <div>
+      <h2 id="kaggle-h">No graphics card? Use Kaggle's two free GPUs</h2>
+      <p class="sub">Kaggle gives every account about 30 GPU hours a week. Studio links to it in one cell, sends your requests there and brings the clips back to your computer.</p>
+      <ol class="steps">
+        <li><b>Link</b><span>In Studio, open Settings and press Link Kaggle.</span></li>
+        <li><b>Run one cell</b><span>Paste the cell into a Kaggle notebook with GPU T4 ×2 on, and leave it running.</span></li>
+        <li><b>Make clips</b><span>Studio shows when Kaggle is ready. Clips arrive on your computer as they finish.</span></li>
+      </ol>
+      <p class="note"><span class="lock" aria-hidden="true">🔒</span> End-to-end encrypted with your link code. The relay in between can't read your prompts or clips and deletes them after 24 hours.</p>
+    </div>
+    <div class="flow" aria-label="Studio sends encrypted jobs through the relay to Kaggle and gets clips back">
+      <div class="node"><b>Ecto Studio</b><small>your computer</small></div>
+      <div class="wire"><i></i><span>encrypted job</span></div>
+      <div class="node node--mid"><b>Relay</b><small>sees only ciphertext</small></div>
+      <div class="wire wire--back"><i></i><span>encrypted clip</span></div>
+      <div class="node node--gpu"><b>Kaggle notebook</b><small>2× Tesla T4 · 15 GB each</small></div>
+      <pre class="cellcode"><span class="c"># Studio gives you this cell. Code in Kaggle Secrets.</span>
+!cd ~/.ecto/repo &amp;&amp; git fetch -q origin main \
+  &amp;&amp; git reset -q --hard origin/main \
+  &amp;&amp; bash bench/kaggle_studio.sh</pre>
+    </div>
+  </div>
+</section>
+
+<!-- 4. Speed -->
+<section class="sec" id="speed" aria-labelledby="speed-h">
+  <div class="wrap">
+    <div class="big">
+      <h2 id="speed-h"><span class="num" data-count="2.6">2.6</span>× faster</h2>
+      <p>The same Wan 2.1 model, prompt, size, seed and steps on one Tesla T4. Ecto plans the memory, skips repeat steps and compiles each block, so you wait less for every clip.</p>
+    </div>
+    <div class="bars" role="table" aria-label="Seconds for one clip on one Tesla T4">
+      <div class="bars__row" role="row"><span role="cell">Stock Diffusers</span><span class="bars__track" role="cell"><i style="--w:100%"></i></span><b role="cell">452 s</b></div>
+      <div class="bars__row" role="row"><span role="cell">WanGP with TeaCache</span><span class="bars__track" role="cell"><i style="--w:40.5%"></i></span><b role="cell">183 s</b></div>
+      <div class="bars__row bars__row--us" role="row"><span role="cell">Ecto defaults</span><span class="bars__track" role="cell"><i style="--w:38.9%"></i></span><b role="cell">176 s</b></div>
+      <div class="bars__row bars__row--us" role="row"><span role="cell">Ecto on two T4s</span><span class="bars__track" role="cell"><i style="--w:27.9%"></i></span><b role="cell">126 s</b></div>
+    </div>
+    <p class="fine">Wan 2.1 1.3B, 30 steps, 832×480. Step skipping keeps about 80% likeness to a plain run; turn it off for the exact plain result. <a href="/docs#presets">How we measured</a></p>
+  </div>
+</section>
+
+<!-- 5. Engine -->
+<section class="sec" id="engine" aria-labelledby="engine-h">
+  <div class="wrap split split--wide">
+    <div>
+      <h2 id="engine-h">The engine underneath is yours to use</h2>
+      <p class="sub">Studio runs on Ecto, an open-source engine you can drive from a terminal or over HTTP.</p>
+      <ul class="facts">
+        <li><b>4 GB cards</b><span>Layers stream onto the card just before they're needed: 239 s a clip on 4 GB.</span></li>
+        <li><b>A local job API</b><span>Post a prompt, follow every step live, fetch the MP4. The model stays loaded.</span></li>
+        <li><b>Every GPU busy</b><span>One worker per card, or two cards on one clip.</span></li>
+        <li><b>Checks on each clip</b><span>Soft, burnt or frozen frames are flagged in plain words.</span></li>
+      </ul>
+      <a class="link" href="/docs#install">Read the docs →</a>
+    </div>
+    <div class="term" aria-label="Terminal">
+      <div class="term__bar"><i></i><i></i><i></i><span>bash · Tesla T4</span></div>
+<pre><span class="p">$</span> ecto run "a lake at dawn" --preset draft
+<span class="ok">✓</span> memory plan     <span class="m">fits on the card</span>
+<span class="ok">✓</span> denoise         <span class="m">8 steps · repeats skipped</span>
+<span class="ok">✓</span> lake.mp4        <span class="m">saved in 41 s</span>
+<span class="p">$</span> ecto run "a lake at dawn, empty water" \
+    --preset vace -- --vace-video lake.mp4 \
+    --vace-box .45,.6,.2,.25
+<span class="ok">✓</span> lake-v2.mp4     <span class="m">boat gone, rest untouched</span>
+<span class="p">$</span> ecto serve --workers auto
+<span class="m">listening on 127.0.0.1:7432 · 2 GPUs</span><span class="cur"></span></pre>
+    </div>
+  </div>
+</section>
+
+<!-- 6. Questions -->
+<section class="sec" id="faq" aria-labelledby="faq-h">
+  <div class="wrap split">
+    <div>
+      <h2 id="faq-h">Questions</h2>
+      <p class="sub">Anything else is in the docs, including the common errors and how to fix them.</p>
+      <a class="link" href="/docs#troubleshooting">Fix a problem →</a>
+    </div>
+    <div class="faq">
+      <details open><summary>What does it cost?</summary><p>Nothing. Ecto and Ecto Studio are open source under Apache-2.0. Kaggle's GPUs are free with a Kaggle account.</p></details>
+      <details><summary>Which computers does Studio run on?</summary><p>Windows 10 and 11, macOS and Linux. To make clips on your own machine you need an NVIDIA card with 4 GB of video memory or more; otherwise use Kaggle.</p></details>
+      <details><summary>Which models does it use?</summary><p>Wan 2.1 1.3B for new clips, and Wan 2.1 VACE for removing, adding and extending. Both run on a free Kaggle GPU.</p></details>
+      <details><summary>How long can a clip be?</summary><p>Up to about 10 seconds in one go, and you can keep making it longer two seconds at a time.</p></details>
+      <details><summary>Who can see my prompts and clips?</summary><p>On your own computer, nobody. Through Kaggle, they're encrypted with your link code before they leave your computer, and the relay deletes them after 24 hours. Keep the code private, or store it in Kaggle Secrets.</p></details>
+      <details><summary>Does it update itself?</summary><p>Yes. Studio checks for new versions, downloads them in the background and checks each one's signature before it installs.</p></details>
+    </div>
+  </div>
+</section>
+
+<!-- 7. Close -->
+<section class="close" id="get" aria-labelledby="get-h">
+  <div class="wrap close__in">
+    <h2 id="get-h">Make your first clip tonight</h2>
+    <p>Free for Windows, macOS and Linux. No account needed.</p>
+    <div class="dl">
+      <a class="dlb" href="/download"><b>Windows</b><small>10 and 11 · installer</small></a>
+      <a class="dlb" href="/download"><b>macOS</b><small>Apple silicon and Intel</small></a>
+      <a class="dlb" href="/download"><b>Linux</b><small>AppImage and .deb</small></a>
+    </div>
+    <p class="fine">Or install the engine: <code>git clone https://github.com/SVJSimplify/Ecto-Inference-Engine</code> · <a href="/docs#install">install guide</a></p>
+  </div>
+</section>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot__in">
+    <div><img src="assets/ecto-wordmark.svg" alt="ecto" width="64" height="21"><p>AI video on the GPUs people already have.</p></div>
+    <nav aria-label="Footer">
+      <a href="/docs">Docs</a><a href="/docs#studio">Studio guide</a><a href="/docs#kaggle-studio">Kaggle</a>
+      <a href="https://github.com/SVJSimplify/Ecto-Inference-Engine">GitHub</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a>
+    </nav>
+    <p class="fine">© 2026 Ecto · Apache-2.0</p>
+  </div>
 </footer>
 
-<script type="module" src="assets/system.js"></script>
-<script src="assets/gh-star.js" defer></script>
-<script type="module" src="assets/motion/motion.js"></script>
-<script type="module" src="assets/layout/layout.js"></script>
-<script type="module" src="assets/diagrams/mount.js"></script>
+<!-- The lake scene used by the Studio mock-ups -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2f55"/><stop offset=".55" stop-color="#c9708a"/><stop offset="1" stop-color="#ffb070"/></linearGradient>
+    <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e88f6c"/><stop offset="1" stop-color="#1d2140"/></linearGradient>
+    <radialGradient id="sun"><stop offset="0" stop-color="#fff1c9"/><stop offset=".5" stop-color="#ffc27a" stop-opacity=".9"/><stop offset="1" stop-color="#ffc27a" stop-opacity="0"/></radialGradient>
+    <g id="lake">
+      <rect width="320" height="112" fill="url(#sky)"/>
+      <circle class="s-sun" cx="214" cy="104" r="46" fill="url(#sun)"/>
+      <g class="s-stars" fill="#fff"><circle cx="40" cy="20" r=".9"/><circle cx="90" cy="38" r=".7"/><circle cx="150" cy="14" r="1"/><circle cx="250" cy="28" r=".8"/><circle cx="290" cy="12" r=".7"/><circle cx="120" cy="52" r=".6"/></g>
+      <path d="M0 96 L40 78 L78 90 L120 70 L170 92 L230 80 L280 94 L320 84 L320 112 L0 112Z" fill="#3a2f4f" opacity=".75"/>
+      <rect y="112" width="320" height="68" fill="url(#sea)"/>
+      <g class="s-shine" stroke="#ffd9a8" stroke-linecap="round" opacity=".7"><path d="M196 122h36"/><path d="M188 132h50" opacity=".7"/><path d="M200 144h28" opacity=".5"/></g>
+      <g class="s-pier" fill="#1a1426"><rect x="0" y="118" width="110" height="5"/><rect x="18" y="118" width="3" height="26"/><rect x="52" y="118" width="3" height="30"/><rect x="88" y="118" width="3" height="22"/></g>
+      <g class="s-boat"><path d="M150 140 h40 l-6 8 h-28z" fill="#1a1426"/><path d="M170 140 v-26 l14 24z" fill="#f2e6dc" opacity=".9"/></g>
+      <g class="s-birds" fill="none" stroke="#1a1426" stroke-width="1.6" stroke-linecap="round"><path d="M70 40 q5-5 10 0 q5-5 10 0"/><path d="M100 30 q4-4 8 0 q4-4 8 0"/><path d="M118 48 q3-3 6 0 q3-3 6 0"/></g>
+    </g>
+  </defs>
+</svg>
+
 <script>
-/* in-page nav: jump to a section inside a view transition, so a nav link plays the same cross-fade as a page change */
-(() => {
-  if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  document.addEventListener('click', e => {
-    const a = e.target.closest('a[href^="#"]');
-    if (!a || e.metaKey || e.ctrlKey || e.shiftKey) return;
-    const id = a.getAttribute('href').slice(1), el = id ? document.getElementById(id) : null;
-    if (!el) return;
-    e.preventDefault();
-    document.startViewTransition(() => {
-      el.scrollIntoView({ behavior: 'instant', block: 'start' });
-      history.pushState(null, '', '#' + id);
-    });
-  });
-})();
+// Copy the lake scene into each picture (CSS can't style inside <use>)
+const lake = document.getElementById("lake");
+document.querySelectorAll("svg.scene").forEach(svg => { svg.innerHTML = ""; svg.appendChild(lake.cloneNode(true)).removeAttribute("id"); });
+// Entrance once on load
+requestAnimationFrame(() => document.documentElement.classList.add("in"));
+// Nav gets a background after scrolling
+const nav = document.getElementById("nav");
+addEventListener("scroll", () => nav.classList.toggle("nav--solid", scrollY > 8), { passive: true });
+
+// The editing demo: each edit adds a version you can go back to
+const EDITS = {
+  warm:   { note: "warm golden colours" },
+  night:  { note: "night" },
+  zoom:   { note: "camera moves in" },
+  remove: { note: "no boat", box: true },
+  add:    { note: "birds added", box: true },
+  longer: { note: "+2 s", len: 2 },
+  trim:   { note: "trimmed 1.0–3.0 s", trim: true },
+};
+const clip = document.getElementById("editClip"), note = document.getElementById("editNote");
+const vers = document.getElementById("vers"), tl = document.getElementById("tl"), tlLabel = document.getElementById("tlLabel");
+let history = [{ fx: [], len: 4 }];
+function show(i) {
+  const v = history[i];
+  clip.className = "clip clip--edit " + v.fx.map(f => "fx-" + f).join(" ");
+  note.textContent = `v${i + 1} · ${i ? v.label : "original"}`;
+  tl.style.width = Math.min(100, (v.len / 10) * 100) + "%";
+  tlLabel.textContent = v.len.toFixed(1) + " s";
+  vers.querySelectorAll("button").forEach((b, j) => b.classList.toggle("on", j === i));
+}
+function busy(on) { clip.classList.toggle("is-busy", on); }
+document.querySelectorAll(".tool").forEach(btn => btn.addEventListener("click", () => {
+  const key = btn.dataset.edit, e = EDITS[key];
+  const cur = history[[...vers.children].findIndex(b => b.classList.contains("on"))];
+  if (e.box) { clip.classList.add("show-box", "box-" + key); }
+  busy(true);
+  setTimeout(() => {
+    const fx = cur.fx.filter(f => f !== key);
+    if (!e.len && !e.trim) fx.push(key);
+    const v = { fx, len: e.len ? Math.min(10, cur.len + e.len) : e.trim ? 2 : cur.len, label: e.note };
+    history.push(v);
+    const b = document.createElement("button");
+    b.dataset.v = history.length - 1;
+    b.textContent = `v${history.length} ${e.note}`;
+    vers.appendChild(b);
+    clip.classList.remove("show-box", "box-remove", "box-add");
+    busy(false);
+    show(history.length - 1);
+    vers.scrollLeft = vers.scrollWidth;
+  }, e.box ? 1100 : 750);
+}));
+vers.addEventListener("click", ev => { const b = ev.target.closest("button"); if (b) show(+b.dataset.v); });
+document.getElementById("reset").addEventListener("click", () => {
+  history = [history[0]];
+  vers.innerHTML = '<button class="on" data-v="0">v1 original</button>';
+  show(0);
+});
+
+// Hero clip: step counter follows the progress bar
+const step = document.querySelector(".step");
+let s = 1;
+setInterval(() => { s = s % 8 + 1; if (step) step.textContent = s; }, 700);
 </script>
 </body>
 </html>

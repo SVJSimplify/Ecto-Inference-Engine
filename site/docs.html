@@ -3,24 +3,38 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ecto docs: install, presets and options</title>
-<meta name="description" content="How to install Ecto, make your first AI video clip, choose a preset, use two GPUs, run Ecto Studio and fix common errors.">
-<meta property="og:title" content="Ecto docs">
-<meta property="og:description" content="Install Ecto and make fast AI video on the GPU you already own.">
+<title>Ecto docs: install, make AI video on a 4 GB GPU or Kaggle, presets and API</title>
+<meta name="description" content="How to install Ecto and Ecto Studio, make your first AI video clip with Wan 2.1, run on 4 GB cards or a free Kaggle GPU, edit clips, use two GPUs and the HTTP job API, and fix common errors.">
+<link rel="canonical" href="https://ecto-mu.vercel.app/docs">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ecto">
+<meta property="og:url" content="https://ecto-mu.vercel.app/docs">
+<meta property="og:title" content="Ecto docs: install, make AI video on a 4 GB GPU or Kaggle, presets and API">
+<meta property="og:description" content="How to install Ecto and Ecto Studio, make your first AI video clip with Wan 2.1, run on 4 GB cards or a free Kaggle GPU, edit clips, use two GPUs and the HTTP job API, and fix common errors.">
+<meta property="og:image" content="https://ecto-mu.vercel.app/share.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ecto Studio making an AI video clip of a lake at dawn">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Ecto docs: install, make AI video on a 4 GB GPU or Kaggle, presets and API">
+<meta name="twitter:description" content="How to install Ecto and Ecto Studio, make your first AI video clip with Wan 2.1, run on 4 GB cards or a free Kaggle GPU, edit clips, use two GPUs and the HTTP job API, and fix common errors.">
+<meta name="twitter:image" content="https://ecto-mu.vercel.app/share.jpg">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Ecto documentation", "about": "Ecto Studio and the Ecto video inference engine", "url": "https://ecto-mu.vercel.app/docs", "author": {"@type": "Organization", "name": "Ecto"}}</script>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<meta name="theme-color" content="#12151d">
+<meta name="theme-color" content="#0e1016">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400..700&family=JetBrains+Mono:wght@400..500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="assets/system.css">
 <link rel="stylesheet" href="assets/gh-star.css">
 <style>
 :root {
-  --p-bg: #12151d; --p-surface: #1b2030; --p-ink: #f2ebe3; --p-muted: #a9a29a;
+  --p-bg: #0e1016; --p-surface: #191d2a; --p-ink: #f2ebe3; --p-muted: #a9a29a;
   --p-accent: #ff8a3d; --p-accent-ink: #12151d; --p-action: #ff8a3d; --p-action-ink: #12151d;
-  --font-display: "Host Grotesk", system-ui, sans-serif;
-  --font-text: "Host Grotesk", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  --font-display: "Geist", system-ui, sans-serif;
+  --font-text: "Geist", system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, Menlo, Consolas, monospace;
   --display-weight: 500; --display-tracking: -0.035em;
 }
 @view-transition { navigation: auto; }
@@ -101,13 +115,14 @@ html { scroll-padding-top: 96px; }
   <div class="wrap nav__bar">
     <a class="nav__logo" href="./"><img class="nav__wm" src="assets/ecto-wordmark.svg" alt="Ecto" width="66" height="22"></a>
     <nav class="nav__links" aria-label="Main">
+      <div class="nav__item"><a class="nav__link" href="./#edit">Editing</a></div>
+      <div class="nav__item"><a class="nav__link" href="./#kaggle">Free GPU</a></div>
       <div class="nav__item"><a class="nav__link" href="./#speed">Speed</a></div>
-      <div class="nav__item"><a class="nav__link" href="./#studio">Studio</a></div>
-      <div class="nav__item"><a class="nav__link" href="./#benchmarks">Benchmarks</a></div>
       <div class="nav__item"><a class="nav__link" href="docs" aria-current="page">Docs</a></div>
     </nav>
     <div class="nav__actions">
       <a class="gh-star" href="https://github.com/SVJSimplify/Ecto-Inference-Engine" aria-label="Star Ecto on GitHub"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span data-gh-stars>Star</span></a>
+      <a class="btn btn--sm" href="/download" style="margin-left:8px">Download</a>
     </div>
     <button class="nav__toggle" type="button" aria-expanded="false" aria-label="Menu">
       <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
@@ -313,8 +328,8 @@ curl -N localhost:7432/v1/video/events</code></pre></div>
 </div>
 
 <footer class="wrap foot">
-  <span>&copy; 2026 Ecto &nbsp; <a href="privacy.html">Privacy</a> &nbsp; <a href="terms.html">Terms</a></span>
-  <a href="./">Back to Ecto</a>
+  <span>&copy; 2026 Ecto &nbsp; <a href="/privacy">Privacy</a> &nbsp; <a href="/terms">Terms</a></span>
+  <span><a href="/download">Download Ecto Studio</a> &nbsp; <a href="./">Back to Ecto</a></span>
 </footer>
 
 <script type="module" src="assets/system.js"></script>

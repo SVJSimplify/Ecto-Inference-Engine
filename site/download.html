@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Download Ecto Studio: free AI video app for Windows, macOS and Linux</title>
+<meta name="description" content="Download Ecto Studio, the free open-source AI video generator. Windows installer, macOS .dmg for Apple silicon and Intel, Linux AppImage and .deb.">
+<link rel="canonical" href="https://ecto-mu.vercel.app/download">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ecto">
+<meta property="og:url" content="https://ecto-mu.vercel.app/download">
+<meta property="og:title" content="Download Ecto Studio: free AI video app for Windows, macOS and Linux">
+<meta property="og:description" content="Download Ecto Studio, the free open-source AI video generator. Windows installer, macOS .dmg for Apple silicon and Intel, Linux AppImage and .deb.">
+<meta property="og:image" content="https://ecto-mu.vercel.app/share.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Ecto Studio making an AI video clip of a lake at dawn">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Download Ecto Studio: free AI video app for Windows, macOS and Linux">
+<meta name="twitter:description" content="Download Ecto Studio, the free open-source AI video generator. Windows installer, macOS .dmg for Apple silicon and Intel, Linux AppImage and .deb.">
+<meta name="twitter:image" content="https://ecto-mu.vercel.app/share.jpg">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Ecto Studio", "applicationCategory": "MultimediaApplication", "applicationSubCategory": "AI video generator", "operatingSystem": "Windows 10, Windows 11, macOS, Linux", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "license": "https://www.apache.org/licenses/LICENSE-2.0", "url": "https://ecto-mu.vercel.app/", "downloadUrl": "https://ecto-mu.vercel.app/download", "image": "https://ecto-mu.vercel.app/share.jpg", "description": "Free, open-source desktop app that makes AI video clips with Wan 2.1 on your own NVIDIA GPU or a free Kaggle GPU, then edits the same clip: colours, light, camera, remove or add objects, make it longer, trim.", "codeRepository": "https://github.com/SVJSimplify/Ecto-Inference-Engine", "featureList": ["Text to video with Wan 2.1", "Edit colours, light and camera of a clip", "Remove or add objects in a marked area", "Extend a clip", "Trim and change speed", "Run on a free Kaggle GPU, end-to-end encrypted", "Runs on 4 GB NVIDIA cards"]}</script>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#0e1016">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="site.css">
+<style>
+.dlpage { min-height: 100svh; padding: 140px 0 96px; position: relative; overflow: hidden; }
+.dlpage::before { content: ""; position: absolute; inset: -10% -20% auto; height: 80%; background: radial-gradient(45% 50% at 50% 30%, rgb(255 138 61 / .18), transparent 70%); pointer-events: none; }
+.dlhead { position: relative; text-align: center; display: grid; justify-items: center; gap: 18px; }
+.dlhead h1 { font-size: clamp(40px, 6vw, 80px); letter-spacing: -.05em; }
+.dlhead p { color: var(--muted); font-size: 18px; max-width: 34em; }
+.mine { margin-top: 14px; display: grid; justify-items: center; gap: 10px; min-height: 92px; }
+.mine .btn { --h: 58px; padding: 0 28px; font-size: 17px; }
+.mine small { color: var(--dim); font-size: 14px; font-family: var(--mono); }
+.oses { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 64px; }
+.os { padding: 24px; border-radius: 20px; background: var(--panel); box-shadow: inset 0 0 0 1px var(--line-2); display: flex; flex-direction: column; gap: 14px; transition: box-shadow .2s, transform .2s var(--ease); }
+.os.is-you { box-shadow: inset 0 0 0 1px var(--accent), 0 30px 70px -40px rgb(255 138 61 / .6); }
+.os h2 { font-size: 26px; letter-spacing: -.03em; display: flex; align-items: center; gap: 10px; }
+.os h2 .you { font: 500 12px var(--font); letter-spacing: 0; color: var(--accent-ink); background: var(--accent); padding: 3px 8px; border-radius: 999px; }
+.os > p { color: var(--muted); font-size: 15px; }
+.files { display: grid; gap: 8px; margin-top: auto; }
+.file { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-radius: 12px; background: rgb(255 255 255 / .03); box-shadow: inset 0 0 0 1px var(--line); text-decoration: none; transition: background .15s, box-shadow .15s, transform .15s var(--ease); }
+.file:hover { background: rgb(255 138 61 / .08); box-shadow: inset 0 0 0 1px rgb(255 138 61 / .5); transform: translateY(-1px); }
+.file:active { transform: scale(.98); }
+.file b { font-weight: 600; font-size: 15px; }
+.file small { display: block; color: var(--dim); font-size: 12.5px; }
+.file span:last-child { font: 500 13px var(--mono); color: var(--muted); white-space: nowrap; }
+.file span:last-child::after { content: " ↓"; color: var(--accent); }
+.pending { color: var(--dim); font-size: 14px; padding: 12px 14px; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--line); }
+.after { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px; margin-top: 80px; padding-top: 40px; border-top: 1px solid var(--line); }
+.after h3 { font-size: 18px; letter-spacing: -.02em; margin-bottom: 8px; }
+.after p { color: var(--muted); font-size: 15px; }
+.after code { font-size: 13px; color: var(--ink); background: rgb(255 255 255 / .06); padding: 2px 6px; border-radius: 6px; }
+.after a { color: var(--accent-2); }
+.rel { text-align: center; margin-top: 28px; }
+@media (max-width: 900px) { .oses, .after { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="nav nav--solid">
+  <div class="wrap nav__in">
+    <a class="nav__logo" href="/" aria-label="Ecto home"><img src="assets/ecto-wordmark.svg" alt="ecto" width="72" height="24"></a>
+    <nav class="nav__links" aria-label="Main">
+      <a href="/#edit">Editing</a><a href="/#kaggle">Free GPU</a><a href="/#speed">Speed</a><a href="/docs">Docs</a>
+    </nav>
+    <div class="nav__end"><a class="btn btn--ghost btn--sm" href="https://github.com/SVJSimplify/Ecto-Inference-Engine">GitHub</a></div>
+  </div>
+</header>
+
+<main id="main" class="dlpage">
+  <div class="wrap">
+    <div class="dlhead">
+      <h1>Download Ecto Studio</h1>
+      <p>Free for Windows, macOS and Linux. Make clips on your own NVIDIA card, or link a free Kaggle GPU and use any computer.</p>
+      <div class="mine" id="mine" aria-live="polite"><small>Finding the newest version…</small></div>
+    </div>
+
+    <div class="oses">
+      <section class="os" data-os="windows" aria-labelledby="w-h">
+        <h2 id="w-h">Windows</h2>
+        <p>Windows 10 and 11, 64-bit. The installer sets up the app and a start menu shortcut.</p>
+        <div class="files" data-files></div>
+      </section>
+      <section class="os" data-os="mac" aria-labelledby="m-h">
+        <h2 id="m-h">macOS</h2>
+        <p>macOS 11 or newer. Open the .dmg and drag Ecto Studio into Applications. Use Kaggle to make clips on a Mac.</p>
+        <div class="files" data-files></div>
+      </section>
+      <section class="os" data-os="linux" aria-labelledby="l-h">
+        <h2 id="l-h">Linux</h2>
+        <p>The AppImage runs on most distributions. Use the .deb on Ubuntu and Debian, the .rpm on Fedora.</p>
+        <div class="files" data-files></div>
+      </section>
+    </div>
+    <p class="rel fine" id="rel"></p>
+
+    <div class="after">
+      <div><h3>After you install</h3><p>Open Ecto Studio, type what you want to see and press Create. The first clip downloads the model, about 10 GB, once.</p></div>
+      <div><h3>No NVIDIA card?</h3><p>In Settings press Link Kaggle and run the one cell it gives you in a Kaggle notebook. <a href="/docs#kaggle-studio">Kaggle guide</a></p></div>
+      <div><h3>Windows or Mac warning?</h3><p>New apps can show "unknown publisher". On Windows choose More info, then Run anyway. On a Mac, right-click the app and choose Open.</p></div>
+    </div>
+  </div>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot__in">
+    <div><img src="assets/ecto-wordmark.svg" alt="ecto" width="64" height="21"><p>AI video on the GPUs people already have.</p></div>
+    <nav aria-label="Footer"><a href="/docs">Docs</a><a href="https://github.com/SVJSimplify/Ecto-Inference-Engine/releases">All releases</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></nav>
+    <p class="fine">© 2026 Ecto · Apache-2.0</p>
+  </div>
+</footer>
+
+<script>
+const REPO = "SVJSimplify/Ecto-Inference-Engine";
+const RELEASES = `https://github.com/${REPO}/releases`;
+
+// Which computer is this?
+const ua = navigator.userAgent, plat = (navigator.userAgentData?.platform || navigator.platform || "").toLowerCase();
+const myOs = /win/.test(plat) || /Windows/.test(ua) ? "windows" : /mac/.test(plat) || /Mac OS/.test(ua) ? "mac" : /linux|x11/.test(plat) || /Linux/.test(ua) && !/Android/.test(ua) ? "linux" : null;
+const mobile = /Android|iPhone|iPad/.test(ua);
+
+// Sort a release's files into installers per computer. Update packages (.sig, .tar.gz, latest.json) are left out.
+function classify(a) {
+  const n = a.name.toLowerCase();
+  if (n.endsWith(".sig") || n.endsWith(".json") || n.endsWith(".tar.gz") || n.endsWith(".zip")) return null;
+  if (n.endsWith("-setup.exe")) return { os: "windows", rank: 0, label: "Installer", sub: ".exe · recommended" };
+  if (n.endsWith(".msi")) return { os: "windows", rank: 1, label: "MSI package", sub: ".msi · for IT-managed PCs" };
+  if (n.endsWith(".dmg")) {
+    const arm = /aarch64|arm64/.test(n);
+    return { os: "mac", rank: arm ? 0 : 1, label: arm ? "Apple silicon" : "Intel Mac", sub: arm ? ".dmg · M1 and newer" : ".dmg · 2020 and older" };
+  }
+  if (n.endsWith(".appimage")) return { os: "linux", rank: 0, label: "AppImage", sub: "most distributions" };
+  if (n.endsWith(".deb")) return { os: "linux", rank: 1, label: "Debian / Ubuntu", sub: ".deb" };
+  if (n.endsWith(".rpm")) return { os: "linux", rank: 2, label: "Fedora / RHEL", sub: ".rpm" };
+  return null;
+}
+const mb = (b) => (b / 1048576).toFixed(b > 104857600 ? 0 : 1) + " MB";
+
+function render(rel) {
+  const byOs = { windows: [], mac: [], linux: [] };
+  for (const a of rel?.assets ?? []) { const c = classify(a); if (c) byOs[c.os].push({ ...c, a }); }
+  for (const os of Object.keys(byOs)) {
+    const box = document.querySelector(`[data-os="${os}"] [data-files]`);
+    const list = byOs[os].sort((x, y) => x.rank - y.rank);
+    box.innerHTML = list.length
+      ? list.map((f) => `<a class="file" href="${f.a.browser_download_url}"><span><b>${f.label}</b><small>${f.sub}</small></span><span>${mb(f.a.size)}</span></a>`).join("")
+      : `<p class="pending">The ${os === "mac" ? "macOS" : os[0].toUpperCase() + os.slice(1)} installer is on its way. Check <a href="${RELEASES}">all releases</a>.</p>`;
+  }
+  if (myOs) {
+    const card = document.querySelector(`[data-os="${myOs}"]`);
+    card.classList.add("is-you");
+    card.querySelector("h2").insertAdjacentHTML("beforeend", '<span class="you">Your computer</span>');
+  }
+  const mine = document.getElementById("mine");
+  const best = myOs && byOs[myOs].sort((x, y) => x.rank - y.rank)[0];
+  const names = { windows: "Windows", mac: "macOS", linux: "Linux" };
+  if (mobile) mine.innerHTML = `<small>Ecto Studio is a desktop app. Open this page on your computer.</small>`;
+  else if (best) mine.innerHTML = `<a class="btn" href="${best.a.browser_download_url}">Download for ${names[myOs]}${myOs === "mac" ? ` (${best.label})` : ""}</a><small>Version ${rel.tag_name.replace(/^studio-v/, "")} · ${mb(best.a.size)}</small>`;
+  else if (rel) mine.innerHTML = `<a class="btn" href="#main">Pick your computer below</a><small>Version ${rel.tag_name.replace(/^studio-v/, "")}</small>`;
+  else mine.innerHTML = `<small>The first release is being built. Check back soon, or <a href="/docs#install">install from source</a>.</small>`;
+  document.getElementById("rel").innerHTML = rel
+    ? `Version ${rel.tag_name.replace(/^studio-v/, "")}, released ${new Date(rel.published_at).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" })} · <a href="${rel.html_url}">What's new</a> · Studio updates itself after this.`
+    : "";
+}
+
+// The newest published Studio release (tags studio-v…). Cached for an hour so visitors don't hit GitHub's limit.
+async function latest() {
+  try {
+    const c = JSON.parse(sessionStorage.getItem("ecto.rel") || "null");
+    if (c && Date.now() - c.at < 3600e3) return c.rel;
+  } catch {}
+  const r = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=20`, { headers: { Accept: "application/vnd.github+json" } });
+  if (!r.ok) throw new Error(r.status);
+  const rel = (await r.json()).find((x) => !x.draft && !x.prerelease && x.tag_name.startsWith("studio-v")) ?? null;
+  try { sessionStorage.setItem("ecto.rel", JSON.stringify({ at: Date.now(), rel })); } catch {}
+  return rel;
+}
+latest().then(render).catch(() => {
+  render(null);
+  document.getElementById("mine").innerHTML = `<a class="btn" href="${RELEASES}/latest">Open the download page on GitHub</a><small>Couldn't load the file list here.</small>`;
+});
+</script>
+</body>
+</html>
