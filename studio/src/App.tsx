@@ -3,7 +3,7 @@ import { api, type Job, type JobRequest } from "./engine";
 import { useEngine } from "./useEngine";
 import { useUpdater, restartNow } from "./updater";
 import { setTarget, target, type Target } from "./kaggleLink";
-import { relayCancel, relaySubmit, useRelay } from "./relay";
+import { relayBye, relayCancel, relaySubmit, useRelay } from "./relay";
 import { TitleBar } from "./components/TitleBar";
 import { Create } from "./screens/Create";
 import { Library } from "./screens/Library";
@@ -130,11 +130,14 @@ export function App() {
             }}
             where={where}
             onWhere={(t) => {
+              if (t === "local" && where === "kaggle") void relayBye(); // Kaggle stops this app's clips
               setTarget(t);
               setWhere(t);
             }}
             kaggleSeen={relay.lastHello}
             kaggleStatus={relay.status}
+            kaggleError={relay.relayError}
+            kaggleStopped={relay.stoppedByKaggle}
           />
         )}
       </main>

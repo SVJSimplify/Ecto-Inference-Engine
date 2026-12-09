@@ -51,5 +51,9 @@ export function setTarget(t: Target) {
   }
 }
 
+/** The cell when the code is kept in a Kaggle Secret named ECTO_LINK. */
+export const kaggleSecretCell =
+  "!cd ~/.ecto/repo && git fetch -q origin main && git reset -q --hard origin/main && bash bench/kaggle_studio.sh";
+
 export const kaggleCell = (code: string) =>
   `!cd ~/.ecto/repo && git fetch -q origin main && git reset -q --hard origin/main && ECTO_LINK=${code} bash bench/kaggle_studio.sh`;

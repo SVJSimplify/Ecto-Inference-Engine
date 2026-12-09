@@ -1,26 +1,167 @@
-// Kaggle through a relay. The app never connects to Kaggle and Kaggle never connects to the app: both talk to
-// ntfy.sh on two private channels named after the link code. The app posts jobs to "-in"; the Kaggle worker
-// (bench/kaggle_worker.py) posts progress, previews and finished clips to "-out". Finished clips are copied
-// into this computer's storage, because the relay only keeps files for a few hours.
+// Kaggle through the Ecto relay. Studio and the Kaggle worker never connect to each other: both talk to the
+// relay (a Supabase project) over HTTPS on two private channels. Everything is end-to-end encrypted with a
+// key derived from the link code, so the relay only stores ciphertext (for 24 hours). Same format as
+// bench/relay_client.py:
+//   key     = HKDF-SHA256(code, salt "ecto-relay-v1", info "key")  -> AES-256-GCM
+//   channel = SHA-256("ecto-relay-v1|<in|out>|" + code), hex        ("in" = app -> worker)
+//   message = base64(iv(12) || AES-GCM(json, aad = channel))
+//   file    = iv(12) || AES-GCM(bytes, aad = "file:" + path) at clips/<channel>/<random>.bin
+//
+// Sync: both sides check in every 15 s; 45 s of silence = gone. Switching away, unlinking or closing Studio
+// sends "bye" (the worker then stops Studio's clips); stopping the Kaggle cell sends "bye" back.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Job, JobRequest, Profile } from "./engine";
 import type { EngineStatus } from "./useEngine";
 import { linkCode } from "./kaggleLink";
 
-// A self-hosted ntfy server works too: set localStorage "ecto.relay" (and ECTO_RELAY for the worker).
-const RELAY = (() => {
-  try {
-    return localStorage.getItem("ecto.relay") || "https://ntfy.sh";
-  } catch {
-    return "https://ntfy.sh";
-  }
-})();
+const DEFAULT_URL = "https://dpfimpcrnazqaudwsbdj.supabase.co";
+const DEFAULT_KEY = "sb_publishable_4jQV2pr6uzxSfgFHX5BfRw_pVAnOGCZ";
+const VERSION = "ecto-relay-v1";
 const JOBS_KEY = "ecto.kaggleJobs";
-const ALIVE_MS = 50_000;
+const BEAT_MS = 15_000;
+const GONE_MS = 45_000;
+const MAX_FILE = 100 * 1024 * 1024;
 
-const topics = (code: string) => ({ inT: `ecto-${code}-in`, outT: `ecto-${code}-out` });
+function setting(key: string, fallback: string) {
+  try {
+    return localStorage.getItem(key) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+const relayUrl = () => setting("ecto.relayUrl", DEFAULT_URL); // a self-hosted relay works too
+const relayKey = () => setting("ecto.relayKey", DEFAULT_KEY);
 
-// ---------- clip storage (IndexedDB keeps the video files; localStorage keeps the list) ----------
+// ---------------------------------------------------------------- crypto
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+function b64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function unb64(s: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function sha256hex(text: string) {
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(text)));
+  return [...h].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function randomName(n = 24) {
+  const a = crypto.getRandomValues(new Uint8Array(n));
+  return b64(a).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "").slice(0, n);
+}
+
+export interface Link {
+  key: CryptoKey;
+  inCh: string; // app -> worker
+  outCh: string; // worker -> app
+}
+
+const linkCache = new Map<string, Promise<Link>>();
+export function deriveLink(code: string): Promise<Link> {
+  let p = linkCache.get(code);
+  if (!p) {
+    p = (async () => {
+      const ikm = await crypto.subtle.importKey("raw", enc.encode(code), "HKDF", false, ["deriveKey"]);
+      const key = await crypto.subtle.deriveKey(
+        { name: "HKDF", hash: "SHA-256", salt: enc.encode(VERSION), info: enc.encode("key") },
+        ikm,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"],
+      );
+      return { key, inCh: await sha256hex(`${VERSION}|in|${code}`), outCh: await sha256hex(`${VERSION}|out|${code}`) };
+    })();
+    linkCache.set(code, p);
+  }
+  return p;
+}
+
+export async function seal(link: Link, obj: unknown, channel: string): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(channel) }, link.key, enc.encode(JSON.stringify(obj))),
+  );
+  const out = new Uint8Array(12 + ct.length);
+  out.set(iv);
+  out.set(ct, 12);
+  return b64(out);
+}
+
+export async function openMsg(link: Link, body: string, channel: string): Promise<Record<string, unknown> | null> {
+  try {
+    const raw = unb64(body);
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12), additionalData: enc.encode(channel) }, link.key, raw.slice(12));
+    return JSON.parse(dec.decode(pt));
+  } catch {
+    return null; // not ours or tampered with: ignore
+  }
+}
+
+// ---------------------------------------------------------------- relay HTTP
+function headers(extra?: Record<string, string>): Record<string, string> {
+  const k = relayKey();
+  const h: Record<string, string> = { apikey: k, ...extra };
+  if (k.startsWith("ey")) h.Authorization = `Bearer ${k}`;
+  return h;
+}
+
+async function rpc<T>(name: string, args: unknown, keepalive = false): Promise<T> {
+  const r = await fetch(`${relayUrl()}/rest/v1/rpc/${name}`, {
+    method: "POST",
+    headers: headers({ "Content-Type": "application/json" }),
+    body: JSON.stringify(args),
+    keepalive,
+  });
+  const text = await r.text();
+  if (!r.ok) {
+    let msg = text;
+    try {
+      msg = JSON.parse(text).message ?? text;
+    } catch {
+      /* plain text */
+    }
+    throw new Error(`Relay: ${msg || r.status}`);
+  }
+  return (text ? JSON.parse(text) : null) as T;
+}
+
+async function sendMsg(link: Link, obj: Record<string, unknown>, keepalive = false) {
+  const body = await seal(link, { ...obj, ts: Date.now() }, link.inCh);
+  await rpc<number>("relay_send", { p_channel: link.inCh, p_body: body }, keepalive);
+}
+
+async function putFile(link: Link, blob: Blob): Promise<string> {
+  if (blob.size > MAX_FILE) throw new Error("This clip is over 100 MB, too big to send to Kaggle.");
+  const path = `${link.inCh}/${randomName()}.bin`;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(`file:${path}`) }, link.key, await blob.arrayBuffer()),
+  );
+  const r = await fetch(`${relayUrl()}/storage/v1/object/clips/${path}`, {
+    method: "POST",
+    headers: headers({ "Content-Type": "application/octet-stream" }),
+    body: new Blob([iv, ct], { type: "application/octet-stream" }),
+  });
+  if (!r.ok) throw new Error(`Could not send the earlier clip to Kaggle (${r.status}).`);
+  return path;
+}
+
+async function getFile(link: Link, path: string, type: string): Promise<Blob> {
+  if (!/^[0-9a-f]{64}\/[A-Za-z0-9_-]{16,80}\.bin$/.test(path)) throw new Error("bad file path");
+  const r = await fetch(`${relayUrl()}/storage/v1/object/public/clips/${path}`);
+  if (!r.ok) throw new Error(`download failed (${r.status})`);
+  const raw = new Uint8Array(await r.arrayBuffer());
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12), additionalData: enc.encode(`file:${path}`) }, link.key, raw.slice(12));
+  return new Blob([pt], { type });
+}
+
+// ---------------------------------------------------------------- clip storage on this computer
 function db(): Promise<IDBDatabase> {
   return new Promise((ok, fail) => {
     const r = indexedDB.open("ecto-clips", 1);
@@ -62,52 +203,57 @@ function saveJobs(jobs: Map<string, Job>) {
       .map((j) => ({ ...j, output: j.output?.startsWith("blob:") ? `idb:${j.id}` : j.output, preview: null }));
     localStorage.setItem(JOBS_KEY, JSON.stringify(keep));
   } catch {
-    /* storage full: the list is rebuilt from the relay for the last 12 hours */
+    /* storage full */
   }
 }
+const cursorKey = (ch: string) => `ecto.relayCursor.${ch.slice(0, 16)}`;
 
-async function publish(topic: string, payload: unknown) {
-  const r = await fetch(`${RELAY}/${topic}`, { method: "POST", body: JSON.stringify(payload) });
-  if (!r.ok) throw new Error(`The relay refused the message (${r.status}). Check your internet connection.`);
-}
-
-async function upload(topic: string, blob: Blob, name: string): Promise<string> {
-  const r = await fetch(`${RELAY}/${topic}`, { method: "PUT", body: blob, headers: { Filename: name } });
-  if (!r.ok) throw new Error(`Could not send the earlier clip to Kaggle (${r.status}).`);
-  return (await r.json()).attachment.url as string;
-}
+// ---------------------------------------------------------------- public API
+let current: { link: Link; online: boolean } | null = null;
 
 export async function relaySubmit(req: JobRequest): Promise<Job> {
   const code = linkCode();
   if (!code) throw new Error("Kaggle isn't linked. Link it in Settings.");
-  const { inT } = topics(code);
+  if (current && !current.online) throw new Error("Kaggle is offline. Run the Ecto cell in your notebook, then try again.");
+  const link = await deriveLink(code);
   const id = `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-  // Edits and Sharpen start from an earlier clip. Attach this computer's copy, in case Kaggle no longer has it.
+  // Edits start from an earlier clip: attach this computer's copy, in case Kaggle no longer has it.
   const files: Record<string, string> = {};
   if (req.source_id) {
     const videoField = (["init_video", "continue_video", "vace_video", "trim_video"] as const).find((f) => req[f]);
     const clip = videoField ? await getClip(req.source_id) : null;
-    if (clip && videoField) files[videoField] = await upload(inT, clip, `${id}-source.mp4`);
+    if (clip && videoField) files[videoField] = await putFile(link, clip);
     const lat = req.decode_latents ? await getClip(`${req.source_id}.latents`) : null;
-    if (lat) files.decode_latents = await upload(inT, lat, `${id}-source.latents.pt`);
+    if (lat) files.decode_latents = await putFile(link, lat);
   }
-  const job: Job = { id, status: "queued", request: req, stage: "sending to Kaggle", created_ms: Date.now() };
-  await publish(inT, { t: "job", id, request: req, files });
-  return job;
+  await sendMsg(link, { t: "job", id, request: req, files });
+  return { id, status: "queued", request: req, stage: "sending to Kaggle", created_ms: Date.now() };
 }
 
-export function relayCancel(id: string): Promise<void> {
+export async function relayCancel(id: string): Promise<void> {
   const code = linkCode();
-  return code ? publish(topics(code).inT, { t: "cancel", id }) : Promise.resolve();
+  if (code) await sendMsg(await deriveLink(code), { t: "cancel", id });
 }
 
-/** Jobs, status and GPU of the linked Kaggle notebook. Same shape as useEngine. */
+/** Tell the worker Studio is gone (switching to this computer, unlinking, new code). */
+export async function relayBye(code = linkCode()): Promise<void> {
+  if (!code) return;
+  try {
+    await sendMsg(await deriveLink(code), { t: "bye" }, true);
+  } catch {
+    /* offline: the worker notices the silence within 45 s */
+  }
+}
+
+/** Jobs, status and GPU of the linked Kaggle notebook, kept in sync both ways. Same shape as useEngine. */
 export function useRelay(enabled: boolean, linkKey: number) {
   const [jobs, setJobs] = useState<Map<string, Job>>(() => new Map(loadJobs().map((j) => [j.id, j])));
   const [lastHello, setLastHello] = useState(0);
+  const [bye, setBye] = useState(false);
+  const [relayError, setRelayError] = useState("");
   const [profile, setProfile] = useState<Profile | null>(null);
   const [now, setNow] = useState(Date.now());
-  const seen = useRef(new Set<string>());
+  const previewUrls = useRef(new Map<string, string>());
 
   const upsert = useCallback((job: Partial<Job> & { id: string }) => {
     setJobs((prev) => {
@@ -120,7 +266,7 @@ export function useRelay(enabled: boolean, linkKey: number) {
     });
   }, []);
 
-  // Restore saved clips from local storage.
+  // Restore saved clips from this computer.
   useEffect(() => {
     if (!enabled) return;
     loadJobs()
@@ -133,77 +279,128 @@ export function useRelay(enabled: boolean, linkKey: number) {
 
   useEffect(() => {
     const code = linkCode();
-    if (!enabled || !code) return;
-    const { inT, outT } = topics(code);
-    const es = new EventSource(`${RELAY}/${outT}/sse?since=12h`);
-    es.onmessage = (m) => {
-      let ev: { id?: string; event?: string; message?: string; time?: number };
+    if (!enabled || !code) {
+      current = null;
+      return;
+    }
+    let stopped = false;
+    let timer: number | undefined;
+    let beat: number | undefined;
+    setLastHello(0);
+    setBye(false);
+
+    (async () => {
+      const link = await deriveLink(code);
+      if (stopped) return;
+      current = { link, online: false };
+      let after = 0;
       try {
-        ev = JSON.parse(m.data);
+        after = Number(localStorage.getItem(cursorKey(link.outCh)) || 0);
       } catch {
-        return;
+        /* start from the beginning (the last 24 hours) */
       }
-      if (ev.event !== "message" || !ev.id || seen.current.has(ev.id)) return;
-      seen.current.add(ev.id);
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(ev.message ?? "");
-      } catch {
-        return;
-      }
-      const at = (ev.time ?? 0) * 1000;
-      const id = msg.id as string;
-      switch (msg.t) {
-        case "hello":
-          setLastHello((t) => Math.max(t, at));
-          setProfile({ gpu: (msg.gpu as string) ?? undefined, gpus: msg.gpus as number, vram_gb: msg.vram_gb as number });
-          break;
-        case "bye":
-          setLastHello(0);
-          break;
-        case "queued":
-          upsert({ id, stage: "waiting on Kaggle" });
-          break;
-        case "progress":
-          upsert({ id, status: "running", stage: msg.stage as string, step: msg.step as number, total_steps: msg.total as number });
-          break;
-        case "preview":
-          upsert({ id, status: "running", preview: msg.url as string });
-          break;
-        case "done": {
-          const url = msg.url as string;
-          upsert({ id, status: "done", stage: null, output: url, remote_output: msg.path as string, metrics: msg.metrics as Job["metrics"], finished_ms: at || Date.now() });
-          const latUrl = msg.latents_url as string | undefined;
-          if (latUrl)
-            fetch(latUrl)
-              .then((r) => (r.ok ? r.blob() : Promise.reject()))
-              .then((blob) => putClip(`${id}.latents`, blob))
-              .catch(() => {});
-          fetch(url)
-            .then((r) => (r.ok ? r.blob() : Promise.reject()))
-            .then(async (blob) => {
+
+      const handle = async (msg: Record<string, unknown>, rowAt: number) => {
+        const id = msg.id as string;
+        const live = Date.now() - rowAt < 60_000;
+        switch (msg.t) {
+          case "hello":
+            // Only a live hello counts: replayed ones are history.
+            if (live) {
+              setLastHello(Date.now());
+              setBye(false);
+            }
+            setProfile({ gpu: (msg.gpu as string) ?? undefined, gpus: msg.gpus as number, vram_gb: msg.vram_gb as number });
+            break;
+          case "bye":
+            if (live) setBye(true);
+            break;
+          case "queued":
+            upsert({ id, stage: "waiting on Kaggle" });
+            break;
+          case "progress":
+            upsert({ id, status: "running", stage: msg.stage as string, step: msg.step as number, total_steps: msg.total as number });
+            break;
+          case "preview":
+            if (!live) break;
+            try {
+              const blob = await getFile(link, msg.file as string, "image/jpeg");
+              const url = URL.createObjectURL(blob);
+              const old = previewUrls.current.get(id);
+              if (old) URL.revokeObjectURL(old);
+              previewUrls.current.set(id, url);
+              upsert({ id, status: "running", preview: url });
+            } catch {
+              /* a missed preview is fine */
+            }
+            break;
+          case "done": {
+            upsert({ id, status: "running", stage: "receiving the clip", remote_output: msg.path as string });
+            try {
+              const blob = await getFile(link, msg.file as string, "video/mp4");
               await putClip(id, blob);
-              upsert({ id, output: URL.createObjectURL(blob) });
-            })
-            .catch(() => {});
-          break;
+              upsert({ id, status: "done", stage: null, output: URL.createObjectURL(blob), metrics: msg.metrics as Job["metrics"],
+                finished_ms: rowAt || Date.now() });
+            } catch (e) {
+              upsert({ id, status: "error", stage: null, error: `The clip was made but couldn't be downloaded: ${e instanceof Error ? e.message : e}` });
+            }
+            if (msg.latents_file) {
+              getFile(link, msg.latents_file as string, "application/octet-stream")
+                .then((b) => putClip(`${id}.latents`, b))
+                .catch(() => {});
+            }
+            break;
+          }
+          case "error":
+            upsert({ id, status: "error", stage: null, error: msg.error as string, finished_ms: rowAt || Date.now() });
+            break;
+          case "cancelled":
+            upsert({ id, status: "cancelled", stage: null, finished_ms: rowAt || Date.now() });
+            break;
         }
-        case "error":
-          upsert({ id, status: "error", error: msg.error as string, finished_ms: at || Date.now() });
-          break;
-        case "cancelled":
-          upsert({ id, status: "cancelled", stage: null, finished_ms: at || Date.now() });
-          break;
-      }
-    };
-    publish(inT, { t: "ping" }).catch(() => {});
-    const tick = setInterval(() => setNow(Date.now()), 5000);
+      };
+
+      const poll = async () => {
+        if (stopped) return;
+        try {
+          const rows = await rpc<{ id: number; body: string; at: string }[]>("relay_poll", { p_channel: link.outCh, p_after: after });
+          for (const row of rows ?? []) {
+            after = Math.max(after, row.id);
+            const msg = await openMsg(link, row.body, link.outCh);
+            if (msg) await handle(msg, Date.parse(row.at) || Date.now());
+          }
+          try {
+            localStorage.setItem(cursorKey(link.outCh), String(after));
+          } catch {
+            /* fine */
+          }
+          setRelayError("");
+        } catch (e) {
+          setRelayError(e instanceof Error ? e.message : String(e));
+        }
+        if (!stopped) timer = window.setTimeout(poll, document.hidden ? 4000 : 1000);
+      };
+
+      await sendMsg(link, { t: "ping" }).catch(() => {}); // the worker answers right away if it's running
+      poll();
+      beat = window.setInterval(() => sendMsg(link, { t: "hello" }).catch(() => {}), BEAT_MS);
+    })();
+
+    const onUnload = () => void relayBye(code);
+    window.addEventListener("beforeunload", onUnload);
+    const tick = window.setInterval(() => setNow(Date.now()), 3000);
     return () => {
-      es.close();
-      clearInterval(tick);
+      stopped = true;
+      window.clearTimeout(timer);
+      window.clearInterval(beat);
+      window.clearInterval(tick);
+      window.removeEventListener("beforeunload", onUnload);
+      current = null;
     };
   }, [enabled, linkKey, upsert]);
 
-  const status: EngineStatus = now - lastHello < ALIVE_MS ? "ready" : lastHello ? "down" : "connecting";
-  return { status, profile, jobs, upsert, lastHello };
+  const alive = !bye && now - lastHello < GONE_MS && lastHello > 0;
+  if (current) current.online = alive;
+  const status: EngineStatus = alive ? "ready" : lastHello || bye ? "down" : "connecting";
+  return { status, profile, jobs, upsert, lastHello, relayError, stoppedByKaggle: bye };
 }

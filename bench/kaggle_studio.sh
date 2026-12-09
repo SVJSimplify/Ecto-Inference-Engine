@@ -2,7 +2,7 @@
 # Make this Kaggle notebook the GPU for your Ecto Studio app.
 # Starts the engine and a worker that stays running: it picks up the clips you ask for in the app,
 # makes them here and sends them back. No tunnel or address: both sides only make outgoing connections
-# to a relay (ntfy.sh), on a private channel named after your link code. Leave the cell running.
+# to the Ecto relay, on private end-to-end encrypted channels derived from your link code. Leave it running.
 # Usage: ECTO_LINK=<code from Studio > Settings > Kaggle> bash bench/kaggle_studio.sh
 set -uo pipefail
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
@@ -23,7 +23,6 @@ else
   echo "Rust is not installed here. Run the Ecto install cell once, then this cell again."; exit 1
 fi
 cd ~
-: "${ECTO_LINK:?Set ECTO_LINK to the code from Ecto Studio > Settings > Kaggle}"
 
 # Free the engine's port: an engine from an earlier run may still hold it.
 pkill -f "ecto serve" 2>/dev/null
@@ -39,4 +38,5 @@ nohup ecto serve --host 127.0.0.1 --port 7432 --workers 1 > ~/ecto_serve.log 2>&
 for i in $(seq 1 60); do curl -sf http://127.0.0.1:7432/v1/ecto/health >/dev/null && break; sleep 1; done
 curl -sf http://127.0.0.1:7432/v1/ecto/health >/dev/null || { echo "The engine did not start:"; tail -20 ~/ecto_serve.log; exit 1; }
 
-exec python3 -u "$REPO/bench/kaggle_worker.py" "$ECTO_LINK"
+# The link code comes from ECTO_LINK, or from a Kaggle Secret named ECTO_LINK (keeps it out of the notebook).
+exec python3 -u "$REPO/bench/kaggle_worker.py" ${ECTO_LINK:+"$ECTO_LINK"}

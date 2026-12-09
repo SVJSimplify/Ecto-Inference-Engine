@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { engineUrl, isDesktop, setEngineUrl, type Profile } from "../engine";
 import type { UpdateState } from "../updater";
 import { restartNow } from "../updater";
-import { kaggleCell, linkCode, newLinkCode, unlink, type Target } from "../kaggleLink";
+import { kaggleCell, kaggleSecretCell, linkCode, newLinkCode, unlink, type Target } from "../kaggleLink";
+import { relayBye } from "../relay";
 import type { EngineStatus } from "../useEngine";
 import { Seg } from "../components/Seg";
 
@@ -16,6 +17,8 @@ interface Props {
   onWhere: (t: Target) => void;
   kaggleSeen: number;
   kaggleStatus: EngineStatus;
+  kaggleError: string;
+  kaggleStopped: boolean;
 }
 
 function ago(at: number) {
@@ -23,13 +26,16 @@ function ago(at: number) {
   return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`;
 }
 
-function KaggleLine({ status, seen }: { status: EngineStatus; seen: number }) {
-  const [dot, text] =
-    status === "ready"
-      ? ["ok", "Your notebook is online and ready."]
-      : seen
-        ? ["bad", `Your notebook stopped answering (last seen ${ago(seen)}). Is the cell still running?`]
-        : ["wait", "Waiting for your notebook. Run the cell in Kaggle and leave it running."];
+function KaggleLine({ status, seen, error, stopped }: { status: EngineStatus; seen: number; error: string; stopped: boolean }) {
+  const [dot, text] = error
+    ? ["bad", `Can't reach the Ecto relay: ${error}. Check your internet connection.`]
+    : status === "ready"
+      ? ["ok", "Connected. Your notebook is online and ready."]
+      : stopped
+        ? ["bad", "The Kaggle cell was stopped. Run it again to reconnect."]
+        : seen
+          ? ["bad", `Your notebook stopped answering (last seen ${ago(seen)}). Is the cell still running?`]
+          : ["wait", "Waiting for your notebook. Run the cell in Kaggle and leave it running."];
   return (
     <p className={`linkline linkline--${dot}`}>
       <i aria-hidden="true" />
@@ -38,7 +44,8 @@ function KaggleLine({ status, seen }: { status: EngineStatus; seen: number }) {
   );
 }
 
-export function Settings({ profile, update, checkNow, onEngineChange, onLinkChange, where, onWhere, kaggleSeen, kaggleStatus }: Props) {
+export function Settings({ profile, update, checkNow, onEngineChange, onLinkChange, where, onWhere, kaggleSeen, kaggleStatus, kaggleError, kaggleStopped }: Props) {
+  const [secretMode, setSecretMode] = useState(false);
   const [code, setCode] = useState(linkCode());
   const [copied, setCopied] = useState(false);
   const [url, setUrl] = useState(engineUrl());
@@ -103,16 +110,38 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
               />
             </div>
             <p className="hint">
-              Run this cell in your Kaggle notebook (Internet on) and leave it running. It picks up the clips you ask for
-              here, makes them on Kaggle's GPU and sends them back. Keep the cell private: the code in it works like a password.
+              Run this cell in a Kaggle notebook (GPU T4 x2, Internet on) and leave it running. It picks up the clips you
+              ask for here, makes them on Kaggle's GPUs and sends them back. The code in it works like a password.
             </p>
-            <pre className="cell mono">{kaggleCell(code)}</pre>
-            {where === "kaggle" && <KaggleLine status={kaggleStatus} seen={kaggleSeen} />}
+            <div className="row">
+              <Seg
+                label="Where the code lives"
+                value={secretMode ? "secret" : "cell"}
+                options={[
+                  { value: "cell", label: "In the cell" },
+                  { value: "secret", label: "In Kaggle Secrets (safer)" },
+                ]}
+                onChange={(v) => setSecretMode(v === "secret")}
+              />
+            </div>
+            {secretMode ? (
+              <>
+                <p className="hint small">
+                  In the notebook open Add-ons, then Secrets, add a secret named <code>ECTO_LINK</code> with this value and
+                  attach it to the notebook. The cell then holds no code, so the notebook is safe to share.
+                </p>
+                <pre className="cell mono">{code}</pre>
+                <pre className="cell mono">{kaggleSecretCell}</pre>
+              </>
+            ) : (
+              <pre className="cell mono">{kaggleCell(code)}</pre>
+            )}
+            {where === "kaggle" && <KaggleLine status={kaggleStatus} seen={kaggleSeen} error={kaggleError} stopped={kaggleStopped} />}
             <div className="row">
               <button
                 className="btn btn--ghost"
                 onClick={async () => {
-                  await navigator.clipboard.writeText(kaggleCell(code));
+                  await navigator.clipboard.writeText(secretMode ? kaggleSecretCell : kaggleCell(code));
                   setCopied(true);
                   setTimeout(() => setCopied(false), 1400);
                 }}
@@ -121,7 +150,19 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
               </button>
               <button
                 className="btn btn--ghost"
-                onClick={() => {
+                title="Makes a new code. The old one stops working: run the new cell in Kaggle."
+                onClick={async () => {
+                  await relayBye(code);
+                  setCode(newLinkCode());
+                  onLinkChange();
+                }}
+              >
+                New code
+              </button>
+              <button
+                className="btn btn--ghost"
+                onClick={async () => {
+                  await relayBye(code);
                   unlink();
                   setCode(null);
                   onLinkChange();
@@ -131,8 +172,8 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
               </button>
             </div>
             <p className="hint small">
-              Clips travel through ntfy.sh, a free relay, on a private channel. Files up to 15 MB; finished clips are saved on
-              this computer.
+              Jobs and clips pass through the Ecto relay, end-to-end encrypted with this code: the relay can't read your
+              prompts or clips, and deletes everything after 24 hours. Finished clips are kept on this computer.
             </p>
           </>
         ) : (

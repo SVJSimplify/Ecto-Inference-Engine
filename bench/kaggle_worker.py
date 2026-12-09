@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Ecto Kaggle worker: makes clips for a linked Ecto Studio, with no tunnel.
+"""Ecto Kaggle worker: makes clips for a linked Ecto Studio.
 
-The app and this worker never connect to each other. Both only make outgoing connections to a relay
-(ntfy.sh): the app posts jobs to a private channel, this worker picks them up, runs them on the local
-engine (`ecto serve` on 127.0.0.1:7432), and posts progress, previews and the finished clip back.
-The channel names come from the link code, which works like a password.
+Studio and this worker never connect to each other. Both talk to the Ecto relay over HTTPS, on two private,
+end-to-end encrypted channels derived from the link code (see relay_client.py). Studio posts jobs; this worker
+runs them on the local engine (`ecto serve`, 127.0.0.1:7432) and posts progress, previews and the clip back.
 
-Usage: python3 kaggle_worker.py <link code>
+Both sides check in every 15 s, so each knows when the other is gone. When Studio disconnects (switches to
+"This computer", unlinks or closes), this worker stops the clips it was making for it.
+
+Usage: python3 kaggle_worker.py [link code]   (or ECTO_LINK=..., or a Kaggle Secret named ECTO_LINK)
 """
 import json
 import os
@@ -17,56 +19,52 @@ import time
 import urllib.error
 import urllib.request
 
-RELAY = os.environ.get("ECTO_RELAY", "https://ntfy.sh")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from relay_client import Relay, RelayError  # noqa: E402
+
 ENGINE = os.environ.get("ECTO_ENGINE", "http://127.0.0.1:7432")
-MAX_FILE = 15 * 1024 * 1024  # ntfy.sh attachment limit
+BEAT_S = 15  # check-in interval (both sides)
+GONE_S = 45  # no check-in for this long = the other side is gone
+POLL_S = 1.0
 
-CODE = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("ECTO_LINK", "")
-if not CODE:
-    sys.exit("Usage: kaggle_worker.py <link code>  (Ecto Studio > Settings > Kaggle shows it)")
-IN, OUT = f"ecto-{CODE}-in", f"ecto-{CODE}-out"
 
-jobs = {}  # engine job id -> {"app": app id, "step": n, "preview": file, "preview_t": t}
-by_app = {}  # app id -> engine job id
+def link_code() -> str:
+    code = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("ECTO_LINK", "")
+    if not code:
+        try:  # Kaggle Secrets keep the code out of the notebook (safe to share or publish)
+            from kaggle_secrets import UserSecretsClient
+
+            code = UserSecretsClient().get_secret("ECTO_LINK")
+        except Exception:
+            code = ""
+    if not code:
+        sys.exit("No link code. In Ecto Studio open Settings > Kaggle, then run the cell it shows "
+                 "(or add a Kaggle Secret named ECTO_LINK).")
+    return code.strip()
+
+
+relay = Relay(link_code(), side="worker")
+jobs = {}  # engine job id -> state for the app job
+by_app = {}  # app job id -> engine job id
 lock = threading.Lock()
+app_seen = {"t": 0.0, "online": None}
 
 
 def say(msg):
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
+def send(payload):
+    try:
+        relay.send(payload)
+    except RelayError as e:
+        say(f"Relay: {e}")
+
+
 def http(url, data=None, method=None, headers=None, timeout=60):
     req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
-
-
-def send(payload):
-    """Post a small JSON message to the app."""
-    body = json.dumps(payload, separators=(",", ":")).encode()
-    for attempt in range(4):
-        try:
-            http(f"{RELAY}/{OUT}", body, "POST", {"Content-Type": "text/plain"}, timeout=30)
-            return True
-        except Exception as e:
-            time.sleep(1 + attempt * 2)
-            last = e
-    say(f"Could not reach the relay: {last}")
-    return False
-
-
-def send_file(data: bytes, name: str):
-    """Upload a file to the relay; returns its download address (kept for a few hours)."""
-    if len(data) > MAX_FILE:
-        raise ValueError(f"{name} is {len(data) // (1024 * 1024)} MB; the relay takes files up to 15 MB")
-    for attempt in range(3):
-        try:
-            resp = json.loads(http(f"{RELAY}/{OUT}", data, "PUT", {"Filename": name, "Message": "file"}, timeout=180))
-            return resp["attachment"]["url"]
-        except Exception as e:
-            last = e
-            time.sleep(2 + attempt * 3)
-    raise RuntimeError(f"upload failed: {last}")
 
 
 def engine_up():
@@ -81,14 +79,41 @@ def engine_file(name: str) -> bytes:
     return http(f"{ENGINE}/v1/video/outputs/{urllib.request.quote(os.path.basename(name))}", timeout=120)
 
 
+def gpu_line():
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+        if not out:
+            return "no GPU found: turn on a GPU accelerator in the notebook settings"
+        return " | ".join(f"GPU{p[0]} {p[1].strip()}% {int(p[2]) / 1024:.1f} GB" for p in (l.split(",") for l in out.splitlines()))
+    except FileNotFoundError:
+        return "no GPU found: turn on a GPU accelerator in the notebook settings"
+    except Exception:
+        return "(GPU status unavailable right now)"
+
+
 def small_metrics(m):
     m = (m or {}).get("ecto", m) or {}
     q = m.get("quality") or {}
-    keep = {k: m.get(k) for k in ("latents_path", "frames", "width", "height", "seed", "gen_s") if m.get(k) is not None}
+    keep = {k: m.get(k) for k in ("latents_path", "frames", "width", "height", "seed", "fps") if m.get(k) is not None}
     keep["quality"] = {"issues": q.get("issues", []), "fixes": q.get("fixes", [])}
-    if len(json.dumps(keep)) > 3000:
+    if len(json.dumps(keep)) > 6000:
         keep["quality"] = {"issues": q.get("issues", []), "fixes": []}
     return keep
+
+
+def print_engine_log(eid, st):
+    """Every engine line for this job, from its full log file."""
+    try:
+        with open(os.path.expanduser(f"~/.ecto/jobs/{eid}.log"), encoding="utf-8", errors="replace") as f:
+            f.seek(st.get("log_pos", 0))
+            for line in f:
+                print("   " + line.rstrip()[:240], flush=True)
+            st["log_pos"] = f.tell()
+    except OSError:
+        pass
 
 
 def on_engine_job(j):
@@ -98,28 +123,20 @@ def on_engine_job(j):
     if not st:
         return
     app = st["app"]
+    print_engine_log(eid, st)
     status = j.get("status")
-    # Show every engine message in the cell (from the job's full log file, so nothing is skipped).
-    logf = os.path.expanduser(f"~/.ecto/jobs/{eid}.log")
-    try:
-        with open(logf, encoding="utf-8", errors="replace") as f:
-            f.seek(st.get("log_pos", 0))
-            for line in f:
-                print("   " + line.rstrip()[:240], flush=True)
-            st["log_pos"] = f.tell()
-    except OSError:
-        pass
+    now = time.time()
     if status == "running":
-        step, total = j.get("step"), j.get("total_steps")
-        if step != st.get("step") or j.get("stage") != st.get("stage"):
-            st["step"], st["stage"] = step, j.get("stage")
-            send({"t": "progress", "id": app, "stage": j.get("stage"), "step": step, "total": total})
+        step, total, stage = j.get("step"), j.get("total_steps"), j.get("stage")
+        changed = (step, stage) != (st.get("step"), st.get("stage"))
+        if changed and (now - st.get("progress_t", 0) > 1.2 or stage != st.get("stage")):
+            st["step"], st["stage"], st["progress_t"] = step, stage, now
+            send({"t": "progress", "id": app, "stage": stage, "step": step, "total": total})
         pv = j.get("preview")
-        if pv and (pv != st.get("preview") or step != st.get("preview_step")) and time.time() - st.get("preview_t", 0) > 2.5:
-            st["preview"], st["preview_step"], st["preview_t"] = pv, step, time.time()
+        if pv and step != st.get("preview_step") and now - st.get("preview_t", 0) > 3:
+            st["preview_step"], st["preview_t"] = step, now
             try:
-                url = send_file(engine_file(pv), f"{app}_preview.jpg")
-                send({"t": "preview", "id": app, "url": url, "step": step})
+                send({"t": "preview", "id": app, "file": relay.put_file(engine_file(pv)), "step": step})
             except Exception as e:
                 say(f"Preview skipped: {e}")
     elif status in ("done", "error", "cancelled"):
@@ -129,22 +146,22 @@ def on_engine_job(j):
         if status == "done":
             try:
                 say(f"Clip {app} done, sending it to your app...")
-                url = send_file(engine_file(j["output"]), f"{app}.mp4")
+                clip = relay.put_file(engine_file(j["output"]))
                 metrics = small_metrics(j.get("metrics"))
-                lat, lat_url = metrics.get("latents_path"), None
-                if lat and os.path.exists(lat):  # keep Sharpen possible after this Kaggle session ends
+                lat, lat_file = metrics.get("latents_path"), None
+                if lat and os.path.exists(lat):  # keeps Sharpen possible after this Kaggle session ends
                     try:
                         with open(lat, "rb") as f:
-                            lat_url = send_file(f.read(), f"{app}.latents.pt")
+                            lat_file = relay.put_file(f.read())
                     except Exception as e:
                         say(f"Draft for Sharpen not sent: {e}")
-                send({"t": "done", "id": app, "url": url, "path": j["output"], "latents_url": lat_url, "metrics": metrics})
+                send({"t": "done", "id": app, "file": clip, "path": j["output"], "latents_file": lat_file, "metrics": metrics})
                 say(f"Sent {app}.")
             except Exception as e:
-                send({"t": "error", "id": app, "error": str(e)})
+                send({"t": "error", "id": app, "error": f"Could not send the clip: {e}"})
                 say(f"Could not send {app}: {e}")
         elif status == "error":
-            send({"t": "error", "id": app, "error": (j.get("error") or "unknown error")[-600:]})
+            send({"t": "error", "id": app, "error": (j.get("error") or "unknown error")[-800:]})
             say(f"Clip {app} failed: {(j.get('error') or '')[-200:]}")
         else:
             send({"t": "cancelled", "id": app})
@@ -152,7 +169,6 @@ def on_engine_job(j):
 
 
 def watch_engine():
-    """Follow the engine's live job events and forward them."""
     while True:
         try:
             with urllib.request.urlopen(f"{ENGINE}/v1/video/events", timeout=600) as r:
@@ -169,62 +185,98 @@ def watch_engine():
             time.sleep(2)
 
 
-def handle(msg):
-    t, app = msg.get("t"), msg.get("id")
-    if t == "job" and app:
-        with lock:
-            if app in by_app:
-                return  # already running (replayed message)
-        req = dict(msg.get("request") or {})
-        is_vace = req.get("preset") == "vace"
-        req.update(json.loads(os.environ.get("ECTO_WORKER_OVERRIDE", "{}")))  # testing: force small settings
-        if is_vace and os.environ.get("ECTO_WORKER_VACE_MODEL"):  # testing: a local VACE model
-            req.update({"model": os.environ["ECTO_WORKER_VACE_MODEL"], "preset": "off"})
-        req.pop("source_id", None)
-        # Edits and Sharpen start from an earlier clip. If that file isn't here (a new Kaggle session), the app
-        # attached its own saved copy: download it.
-        for field, url in (msg.get("files") or {}).items():
-            path = req.get(field)
-            if path and os.path.exists(path):
-                continue
-            try:
-                os.makedirs(os.path.expanduser("~/.ecto/inputs"), exist_ok=True)
-                ext = ".latents.pt" if field == "decode_latents" else ".mp4"
-                dest = os.path.expanduser(f"~/.ecto/inputs/{app}-{field}{ext}")
-                with open(dest, "wb") as f:
-                    f.write(http(url, timeout=180))
-                req[field] = dest
-            except Exception as e:
-                send({"t": "error", "id": app, "error": f"Could not get the earlier clip from your app: {e}"})
-                return
+def cancel_app_job(app):
+    with lock:
+        eid = by_app.get(app)
+    if eid:
         try:
-            job = json.loads(http(f"{ENGINE}/v1/video/jobs", json.dumps(req).encode(), "POST", {"Content-Type": "application/json"}))
-        except urllib.error.HTTPError as e:
-            send({"t": "error", "id": app, "error": e.read().decode("utf-8", "replace")[:600]})
+            http(f"{ENGINE}/v1/video/jobs/{eid}/cancel", b"", "POST")
+        except Exception:
+            pass
+    else:
+        send({"t": "cancelled", "id": app})
+
+
+def start_job(msg):
+    app = msg.get("id")
+    with lock:
+        if app in by_app:
             return
+    req = dict(msg.get("request") or {})
+    req.pop("source_id", None)
+    is_vace = req.get("preset") == "vace"
+    req.update(json.loads(os.environ.get("ECTO_WORKER_OVERRIDE", "{}")))  # testing: force small settings
+    if is_vace and os.environ.get("ECTO_WORKER_VACE_MODEL"):  # testing: a local VACE model
+        req.update({"model": os.environ["ECTO_WORKER_VACE_MODEL"], "preset": "off"})
+    # Edits start from an earlier clip; if it isn't on this machine (a new session), get the app's copy.
+    for field, path in (msg.get("files") or {}).items():
+        if req.get(field) and os.path.exists(req[field]):
+            continue
+        try:
+            os.makedirs(os.path.expanduser("~/.ecto/inputs"), exist_ok=True)
+            ext = ".latents.pt" if field == "decode_latents" else ".mp4"
+            dest = os.path.expanduser(f"~/.ecto/inputs/{app}-{field}{ext}")
+            with open(dest, "wb") as f:
+                f.write(relay.get_file(path))
+            req[field] = dest
         except Exception as e:
-            send({"t": "error", "id": app, "error": str(e)})
+            send({"t": "error", "id": app, "error": f"Could not get the earlier clip from your app: {e}"})
             return
-        with lock:
-            jobs[job["id"]] = {"app": app}
-            by_app[app] = job["id"]
-        if req.get("decode_latents"):
-            say(f"Sharpen {app}: re-decoding the draft with the full decoder")
-            send({"t": "queued", "id": app})
-            return
+    try:
+        job = json.loads(http(f"{ENGINE}/v1/video/jobs", json.dumps(req).encode(), "POST", {"Content-Type": "application/json"}))
+    except urllib.error.HTTPError as e:
+        send({"t": "error", "id": app, "error": e.read().decode("utf-8", "replace")[:600]})
+        return
+    except Exception as e:
+        send({"t": "error", "id": app, "error": str(e)})
+        return
+    with lock:
+        jobs[job["id"]] = {"app": app}
+        by_app[app] = job["id"]
+    if req.get("decode_latents"):
+        say(f"Sharpen {app}")
+    elif req.get("trim_video"):
+        say(f"Trim {app}")
+    else:
         shape = req.get("size") or (f"{req.get('width')}x{req.get('height')}" if req.get("width") else "default size")
-        say(f"New clip {app}: {req.get('prompt', '')[:60]}  [{req.get('preset', 'default')}, {shape}, {req.get('seconds', '?')} s]")
-        send({"t": "queued", "id": app})
-    elif t == "cancel" and app:
-        with lock:
-            eid = by_app.get(app)
-        if eid:
-            try:
-                http(f"{ENGINE}/v1/video/jobs/{eid}/cancel", b"", "POST")
-            except Exception:
-                pass
-        else:
-            send({"t": "cancelled", "id": app})
+        say(f"New clip {app}: {str(req.get('prompt', ''))[:60]}  [{req.get('preset', 'default')}, {shape}, {req.get('seconds', '?')} s]")
+    send({"t": "queued", "id": app})
+
+
+def app_alive(now=None):
+    app_seen["t"] = now or time.time()
+    if app_seen["online"] is not True:
+        app_seen["online"] = True
+        say("Studio connected.")
+
+
+def app_gone(reason):
+    if app_seen["online"] is False:
+        return
+    app_seen["online"] = False
+    say(f"Studio {reason}.")
+    with lock:
+        running = list(by_app)
+    for app in running:  # nobody is waiting for these any more
+        say(f"Stopping clip {app}.")
+        cancel_app_job(app)
+
+
+def handle(msg):
+    if not isinstance(msg, dict):
+        return
+    t = msg.get("t")
+    # Commands older than 10 minutes are stale (sent before this worker started or while the relay was down).
+    if t in ("job", "cancel") and time.time() * 1000 - float(msg.get("ts") or 0) > 600_000:
+        return
+    if t == "bye":
+        app_gone("disconnected")
+        return
+    app_alive()
+    if t == "job":
+        threading.Thread(target=start_job, args=(msg,), daemon=True).start()
+    elif t == "cancel" and msg.get("id"):
+        cancel_app_job(msg["id"])
     elif t == "ping":
         hello()
 
@@ -239,55 +291,37 @@ def hello():
     send({"t": "hello", "gpu": prof.get("gpu"), "gpus": prof.get("gpus"), "vram_gb": prof.get("vram_gb"), "busy": busy})
 
 
-def gpu_line():
-    if not os.path.exists("/usr/bin/nvidia-smi") and not any(
-        os.path.exists(os.path.join(d, "nvidia-smi")) for d in os.environ.get("PATH", "").split(":")
-    ):
-        return "no GPU found: turn on a GPU accelerator in the notebook settings"
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=10,
-        ).stdout.strip()
-        return " | ".join(f"GPU{p[0]} {p[1].strip()}% {int(p[2]) / 1024:.1f} GB" for p in (l.split(",") for l in out.splitlines()))
-    except Exception:
-        return "(GPU status unavailable right now)"
-
-
 def heartbeat():
     n = 0
     while True:
         hello()
+        if app_seen["online"] and time.time() - app_seen["t"] > GONE_S:
+            app_gone("went quiet (closed, asleep or offline)")
         with lock:
             busy = bool(jobs)
-        if busy and n % 2 == 0:
+        if busy and n % 3 == 0:
             say("GPUs: " + gpu_line())
         n += 1
-        time.sleep(20)
+        time.sleep(BEAT_S)
 
 
 def listen():
-    """Follow the app's job channel. Only messages sent after the worker started count."""
-    since = str(int(time.time()) - 5)
+    after = relay.head()  # only what Studio sends from now on
+    errors = 0
     while True:
         try:
-            with urllib.request.urlopen(f"{RELAY}/{IN}/json?since={since}", timeout=90) as r:
-                for raw in r:
-                    try:
-                        ev = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if ev.get("event") == "keepalive":
-                        continue
-                    if ev.get("event") != "message":
-                        continue
-                    since = ev.get("id", since)
-                    try:
-                        handle(json.loads(ev.get("message", "{}")))
-                    except ValueError:
-                        pass
-        except Exception:
-            time.sleep(2)
+            for mid, msg in relay.poll(after):
+                after = max(after, mid)
+                if msg is not None:
+                    handle(msg)
+            errors = 0
+        except (RelayError, OSError) as e:
+            errors += 1
+            if errors in (3, 30):
+                say(f"Relay unreachable ({e}); retrying...")
+            time.sleep(min(10, errors))
+            continue
+        time.sleep(POLL_S)
 
 
 def main():
@@ -303,10 +337,10 @@ def main():
             time.sleep(1)
         else:
             sys.exit("The engine did not start. See ~/ecto_serve.log")
+    say("GPUs: " + gpu_line())
     for fn in (watch_engine, heartbeat):
         threading.Thread(target=fn, daemon=True).start()
-    say("GPUs: " + gpu_line())
-    say("Linked to your Ecto Studio. Make clips in the app; they are made here and sent back.")
+    say("Ready. Waiting for Ecto Studio (make clips in the app; they are made here and sent back).")
     say("Leave this cell running. Stop it with the stop button.")
     listen()
 
@@ -316,4 +350,4 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         send({"t": "bye"})
-        say("Worker stopped.")
+        say("Worker stopped. Studio has been told.")
