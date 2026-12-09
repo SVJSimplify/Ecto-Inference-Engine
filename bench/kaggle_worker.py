@@ -176,7 +176,10 @@ def handle(msg):
             if app in by_app:
                 return  # already running (replayed message)
         req = dict(msg.get("request") or {})
+        is_vace = req.get("preset") == "vace"
         req.update(json.loads(os.environ.get("ECTO_WORKER_OVERRIDE", "{}")))  # testing: force small settings
+        if is_vace and os.environ.get("ECTO_WORKER_VACE_MODEL"):  # testing: a local VACE model
+            req.update({"model": os.environ["ECTO_WORKER_VACE_MODEL"], "preset": "off"})
         req.pop("source_id", None)
         # Edits and Sharpen start from an earlier clip. If that file isn't here (a new Kaggle session), the app
         # attached its own saved copy: download it.

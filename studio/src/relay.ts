@@ -85,8 +85,9 @@ export async function relaySubmit(req: JobRequest): Promise<Job> {
   // Edits and Sharpen start from an earlier clip. Attach this computer's copy, in case Kaggle no longer has it.
   const files: Record<string, string> = {};
   if (req.source_id) {
-    const clip = req.init_video ? await getClip(req.source_id) : null;
-    if (clip) files.init_video = await upload(inT, clip, `${id}-source.mp4`);
+    const videoField = (["init_video", "continue_video", "vace_video", "trim_video"] as const).find((f) => req[f]);
+    const clip = videoField ? await getClip(req.source_id) : null;
+    if (clip && videoField) files[videoField] = await upload(inT, clip, `${id}-source.mp4`);
     const lat = req.decode_latents ? await getClip(`${req.source_id}.latents`) : null;
     if (lat) files.decode_latents = await upload(inT, lat, `${id}-source.latents.pt`);
   }

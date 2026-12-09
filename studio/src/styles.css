@@ -374,3 +374,17 @@ textarea::placeholder { color: rgba(242, 235, 227, 0.32); }
 .btn--accent { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .btn--accent:not(:disabled):hover { filter: brightness(1.06); }
 .note--muted { color: var(--muted); opacity: 1; margin: 0; }
+
+.boxpick { position: absolute; cursor: crosshair; touch-action: none; animation: fade-in 0.25s var(--ease); }
+.boxpick__shade { position: absolute; inset: 0; background: rgba(8, 10, 14, 0.55); pointer-events: none; }
+.boxpick__box {
+  position: absolute; border: 2px dashed var(--accent); border-radius: 6px; pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4); transition: left 0.06s, top 0.06s, width 0.06s, height 0.06s;
+}
+.boxpick__box span {
+  position: absolute; left: 6px; top: 6px; padding: 2px 7px; border-radius: 5px; font-size: 11px;
+  background: var(--accent); color: var(--accent-ink); font-weight: 600; white-space: nowrap;
+}
+.edit__trim { display: flex; flex-direction: column; gap: 8px; }
+.trimrow { display: grid; grid-template-columns: 44px 1fr 64px; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
+.trimrow b { color: var(--ink); font: 500 12px var(--mono); text-align: right; }

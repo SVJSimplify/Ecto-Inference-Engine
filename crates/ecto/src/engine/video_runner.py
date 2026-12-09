@@ -5721,6 +5721,38 @@ def save_clip_latents(z, video_path: str, args, family, fps: int, torch_mod) -> 
     return out
 
 
+def run_trim_only(args):
+    """Trim and/or re-time a finished clip with ffmpeg: no model is loaded. Instant, for Studio's Trim and Speed."""
+    ffmpeg_bin = resolve_ffmpeg_bin()
+    if not ffmpeg_bin:
+        raise RuntimeError("trimming needs ffmpeg")
+    src = str(args.trim_video)
+    if not Path(src).exists():
+        raise ValueError(f"The clip to trim is no longer on this machine ({Path(src).name}).")
+    cmd = [ffmpeg_bin, "-y", "-v", "error"]
+    start = end = None
+    if args.trim:
+        start, end = (float(v) for v in str(args.trim).split(","))
+        if end <= start:
+            raise ValueError("Trim: the end must be after the start.")
+        cmd += ["-ss", f"{max(0.0, start):.3f}", "-to", f"{end:.3f}"]
+    cmd += ["-i", src]
+    speed = float(args.speed or 1.0)
+    if not 0.25 <= speed <= 4.0:
+        raise ValueError("Speed must be between 0.25x and 4x.")
+    if speed != 1.0:
+        cmd += ["-filter:v", f"setpts=PTS/{speed:.4f}", "-an"]
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd += ["-c:v", "libx264", "-crf", "16", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)]
+    t0 = time.perf_counter()
+    subprocess.run(cmd, check=True, capture_output=True)
+    log(f"Trimmed {Path(src).name}"
+        + (f" to {start:.2f}-{end:.2f} s" if start is not None else "")
+        + (f" at {speed:g}x speed" if speed != 1.0 else "") + f" in {time.perf_counter() - t0:.2f}s -> {out}")
+    return {"mode": "trim", "saved_path": str(out), "trim": args.trim or None, "speed": speed}
+
+
 def run_decode_only(args, hw, torch_mod, diffusers_mod, np_mod, pil_image_mod) -> dict:
     """--decode-latents: load only the VAE and decode saved latents (Sharpen a preview without re-rendering)."""
     from types import SimpleNamespace
@@ -5964,7 +5996,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if comps:
             SERVE_STATE["te_cache"][te_key] = comps
     log(f"Stage 2/3: Pipeline loaded in {time.perf_counter() - t_load0:.1f}s ({_mem_debug_str(torch_mod)})")
-    if getattr(args, "image", "") or int(getattr(args, "extend", 0) or 0) > 0:
+    if getattr(args, "image", "") or int(getattr(args, "extend", 0) or 0) > 0 or getattr(args, "continue_video", "") or getattr(args, "vace_video", ""):
         pipe = to_conditioning_pipeline(pipe, diffusers_mod)
     family, spec = detect_family(pipe)
     is_video = is_video_pipeline(pipe)
@@ -6394,6 +6426,37 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         set_conditioning(pipe, call_kwargs, [input_image], frames, width, height, pil_image_mod)
         log(f"Image-to-video: conditioning on {args.image} ({type(pipe).__name__}).")
     extend_chunks = int(getattr(args, "extend", 0) or 0)
+    continue_src, continue_kept, vace_paste = None, 0, None
+    if getattr(args, "continue_video", ""):
+        if type(pipe).__name__ != "WanVACEPipeline":
+            raise SystemExit("[ecto video] --continue-video needs the VACE model (--preset vace).")
+        continue_src = read_video_rgb(args.continue_video, width, height, 100000, np_mod)
+        tail = [pil_image_mod.fromarray(f) for f in continue_src[-max(1, (frames - 1) // 4):]]
+        continue_kept = set_conditioning(pipe, call_kwargs, tail, frames, width, height, pil_image_mod)
+        log(f"Continue: {Path(args.continue_video).name} ({len(continue_src)} frames) + about {frames - continue_kept} new frames.")
+    if getattr(args, "vace_video", ""):
+        if type(pipe).__name__ != "WanVACEPipeline":
+            raise SystemExit("[ecto video] --vace-video needs the VACE model (--preset vace).")
+        src = read_video_rgb(args.vace_video, width, height, frames, np_mod)
+        if src.shape[0] < frames:
+            src = np_mod.concatenate([src, np_mod.repeat(src[-1:], frames - src.shape[0], axis=0)])
+        bx, by, bw, bh = (float(v) for v in str(args.vace_box).split(","))
+        x0, y0 = int(max(0.0, bx) * width), int(max(0.0, by) * height)
+        x1, y1 = int(min(1.0, bx + bw) * width), int(min(1.0, by + bh) * height)
+        masked = src.copy()
+        masked[:, y0:y1, x0:x1] = 127  # VACE reads grey as "fill this in"
+        m = np_mod.zeros((height, width), np_mod.uint8)
+        m[y0:y1, x0:x1] = 255
+        mask_img = pil_image_mod.fromarray(m, "L")
+        call_kwargs["video"] = [pil_image_mod.fromarray(f) for f in masked]
+        call_kwargs["mask"] = [mask_img] * frames
+        # Afterwards everything outside the box is pasted back from the original, with a soft edge.
+        from PIL import ImageFilter as _IF
+
+        feather = max(2, min(width, height) // 40)
+        soft = np_mod.asarray(mask_img.filter(_IF.GaussianBlur(feather)), dtype=np_mod.float32)[..., None] / 255.0
+        vace_paste = (src, soft)
+        log(f"Edit area: x {x0}-{x1}, y {y0}-{y1} of {width}x{height}, {frames} frames.")
 
     adaptive_prec = mode == "ecto" and args.adaptive_precision == "auto"
     timer = StageTimer(
@@ -6558,6 +6621,17 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                     undo_start()
             else:
                 result = call_pipe(call_kwargs)
+            if vace_paste is not None:
+                gen = frames_to_uint8_list(_result_frames(result), np_mod, pil_image_mod)
+                orig, alpha = vace_paste
+                out = [(orig[i].astype(np_mod.float32) * (1 - alpha) + g.astype(np_mod.float32) * alpha).round().astype(np_mod.uint8)
+                       for i, g in enumerate(gen[: len(orig)])]
+                result = SimpleNamespace(frames=[out])
+            if continue_src is not None:
+                new = frames_to_uint8_list(_result_frames(result), np_mod, pil_image_mod)
+                joined = [f for f in continue_src] + new[continue_kept:]
+                log(f"Continue: joined {len(continue_src)} + {len(new) - continue_kept} frames = {len(joined)}.")
+                result = SimpleNamespace(frames=[joined])
             if extend_chunks > 0:
                 # Continue the clip chunk by chunk from its own last frames (long video).
                 all_frames = frames_to_uint8_list(_result_frames(result), np_mod, pil_image_mod)
@@ -6847,6 +6921,14 @@ def build_parser():
     p.add_argument("--vram-limit", type=float, default=0.0,
                    help="Pretend the GPU has only this many GB (tests low-VRAM tiers on a big GPU)")
     p.add_argument("--image", default="", help="Input image (path or URL) for image-to-video: becomes the first frame")
+    p.add_argument("--trim-video", default="", help="Cut or re-time this video (no AI step): see --trim and --speed")
+    p.add_argument("--trim", default="", help="Keep from START to END seconds, e.g. 0.5,2.0 (with --trim-video)")
+    p.add_argument("--speed", type=float, default=1.0, help="Play speed with --trim-video: 0.5 = slow motion, 2 = twice as fast")
+    p.add_argument("--continue-video", default="",
+                   help="Make a clip longer: generate what happens next after this video (VACE model) and join them")
+    p.add_argument("--vace-video", default="", help="Edit this video inside --vace-box (VACE model): add or remove things")
+    p.add_argument("--vace-box", default="0.25,0.25,0.5,0.5",
+                   help="Area to change, as fractions of the frame: x,y,width,height (default: the middle)")
     p.add_argument("--extend", type=int, default=0,
                    help="Continue the clip N more times from its last frames (long video; needs an image-conditioned model)")
     p.add_argument("--interpolate", type=int, choices=[1, 2, 3, 4], default=1,
@@ -6875,7 +6957,7 @@ def build_parser():
                    help="Dynamically adjust token/CFG skipping from live latent velocity")
     p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
-    p.add_argument("--preset", choices=["off", "draft", "lightning", "lightning4", "fastwan", "turbo", "fast", "balanced", "quality"], default="off",
+    p.add_argument("--preset", choices=["off", "draft", "lightning", "lightning4", "fastwan", "vace", "turbo", "fast", "balanced", "quality"], default="off",
                    help="fast = CausVid 8 steps; balanced = CausVid 0.6 + CFG on 3 steps; quality = step skip 0.15 + full VAE (the defaults); fast/balanced use the light VAE")
     p.add_argument("--cfg-steps", type=int, default=0,
                    help="Use CFG only for the first N steps, then one pass per step (0 = every step)")
@@ -6957,6 +7039,7 @@ def build_parser():
 
 
 CAUSVID_LORA = "Kijai/WanVideo_comfy::Wan21_CausVid_bidirect2_T2V_1_3B_lora_rank32.safetensors"
+VACE_13B = "Wan-AI/Wan2.1-VACE-1.3B-diffusers"
 # Measured on a Kaggle T4 (Wan2.1 1.3B, 832x480x33). Times are denoise-only for 1 GPU.
 FASTWAN_13B = "FastVideo/FastWan2.1-T2V-1.3B-Diffusers::transformer/diffusion_pytorch_model.safetensors"
 STEPBRIDGE_2STEP_LORA = "VisualGenMi/StepBridge-2step-LoRA::smd-wan2.1-1.3b-2step/weights.safetensors"
@@ -6972,6 +7055,12 @@ PRESETS = {
     "balanced": {  # ~70 s: CausVid at 0.6 + light CFG on the first 3 steps; natural look
         "lora": CAUSVID_LORA, "lora_scale": 0.6, "steps": 8, "guidance_scale": 1.5, "cfg_steps": 3,
         "cache": "off", "vae": "tiny", "text_encoder": "int8",
+    },
+    # Video editing and continuing (Wan VACE 1.3B) with the CausVid LoRA for 8 steps. Used by Studio's
+    # "Longer", "Remove" and "Add" edits; the model is a separate 1.3B download (shares the text encoder).
+    "vace": {
+        "model": VACE_13B, "lora": CAUSVID_LORA, "lora_scale": 0.7, "steps": 8, "guidance_scale": 1.0,
+        "cache": "off", "vae": "full", "text_encoder": "int8",
     },
     "turbo": {  # ~10 s target on T4 (server mode / cached prompt): half-size CausVid + light VAE + upscale
         "lora": CAUSVID_LORA, "lora_scale": 0.95, "steps": 8, "guidance_scale": 1.0, "cache": "off", "vae": "tiny",
@@ -7040,11 +7129,14 @@ def apply_preset(args, argv):
     preset = getattr(args, "preset", "off")
     if preset == "off":
         return
+    given0 = {a.split("=", 1)[0][2:].replace("-", "_") for a in argv if a.startswith("--")}
+    if "model" in PRESETS[preset] and "model" not in given0:
+        args.model = PRESETS[preset]["model"]
     model = str(args.model).lower()
     if preset in NONCOMMERCIAL_PRESETS:
         log(f"NOTE: --preset {preset} uses weights from {NONCOMMERCIAL_PRESETS[preset]}: non-commercial use only.")
     needs_13b = "lora" in PRESETS[preset] or "transformer_weights" in PRESETS[preset]
-    if needs_13b and not ("wan" in model and "1.3b" in model and "t2v" in model):
+    if needs_13b and not ("wan" in model and "1.3b" in model and ("t2v" in model or "vace" in model)):
         raise SystemExit(f"--preset {preset} uses a Wan2.1 T2V 1.3B LoRA; use --preset quality for {args.model}.")
     given = {a.split("=", 1)[0][2:].replace("-", "_") for a in argv if a.startswith("--")}
     applied = {k: v for k, v in PRESETS[preset].items() if k not in given}
@@ -7167,7 +7259,7 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 raise ValueError(f"unknown argument(s): {', '.join(unknown)}")
             for k, v in req.items():
                 setattr(job_args, k.replace("-", "_"), v)
-            for k in ("init_video", "decode_latents"):
+            for k in ("init_video", "decode_latents", "continue_video", "vace_video", "trim_video"):
                 src = getattr(job_args, k, "") if k in {x.replace("-", "_") for x in req} else ""
                 if src and not Path(str(src)).exists():
                     raise ValueError(
@@ -7175,7 +7267,12 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                         "If this is a new Kaggle session, make the clip again first."
                     )
             if "preset" in req:
-                apply_preset(job_args, sys.argv[1:] + [f"--{k.replace('_', '-')}" for k in req if k != "preset"])
+                if "model" not in req and "model" in PRESETS.get(req["preset"], {}):
+                    job_args.model = PRESETS[req["preset"]]["model"]  # e.g. vace: the job brings its own model
+                elif "model" not in req:
+                    job_args.model = args.model
+                apply_preset(job_args, [a for a in sys.argv[1:] if not a.startswith("--model")]
+                             + [f"--{k.replace('_', '-')}" for k in req if k != "preset"])
             if getattr(job_args, "_neg_auto", False) and not any(k.replace("-", "_") == "negative_prompt" for k in req):
                 job_args.negative_prompt = ""  # auto-negatives belong to the job's own prompt
             resolve_nag(job_args)
@@ -7188,7 +7285,11 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
             if serve_cancel_requested():
                 raise _JobCancelled()
             job["output"] = job_args.output
-            if getattr(job_args, "decode_latents", ""):
+            if getattr(job_args, "trim_video", ""):
+                serve_event("stage", stage="trimming")
+                res = run_trim_only(job_args)
+                print("ECTO_METRICS_JSON:" + json.dumps({"ecto": res}), flush=True)
+            elif getattr(job_args, "decode_latents", ""):
                 serve_event("stage", stage="decoding")
                 res = run_decode_only(job_args, hw, torch, diffusers, np, Image)
                 print("ECTO_METRICS_JSON:" + json.dumps({"ecto": res}), flush=True)

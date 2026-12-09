@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { outputUrl, type Job, type JobRequest, type Profile, type Style } from "../engine";
 import { ClipActions, ClipThumb, STYLE_NAMES, took, isSharpen } from "../components/Clip";
 import { Seg } from "../components/Seg";
-import { EditPanel } from "../components/EditPanel";
+import { EditPanel, needsBox, type Box, type Kind } from "../components/EditPanel";
 import { projectVersions, recordVersion } from "../versions";
 import { Mark } from "../components/TitleBar";
 
@@ -62,6 +62,8 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState<Set<string>>(new Set());
+  const [kind, setKind] = useState<Kind>("look");
+  const [area, setArea] = useState<Box>({ x: 0.3, y: 0.3, w: 0.4, h: 0.4 });
   const box = useRef<HTMLTextAreaElement>(null);
   const onT4 = /T4/i.test(profile?.gpu ?? "");
 
@@ -118,6 +120,8 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
       <section className="stage" aria-label="Clip">
         <Stage
           job={shown}
+          box={needsBox(kind) ? area : null}
+          setBox={setArea}
           stopping={!!shown && stopping.has(shown.id)}
           onCancel={(id) => {
             setStopping((s) => new Set(s).add(id));
@@ -131,7 +135,7 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
               {isSharpen(shown) ? "Sharpened" : STYLE_NAMES[shown.request.preset ?? ""] ?? "Custom"} · made in {took(shown)}
             </p>
             <Versions job={shown} all={jobs} onPick={setSelected} />
-            <EditPanel job={shown} onEdit={(req, change) => void submit(req, change)} />
+            <EditPanel job={shown} kind={kind} setKind={setKind} box={area} onEdit={(req, change) => void submit(req, change)} />
             <ClipActions job={shown} onSubmit={(r, label) => void submit(r, label)} />
           </div>
         )}
@@ -223,7 +227,9 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
   );
 }
 
-function Stage({ job, stopping, onCancel }: { job?: Job; stopping: boolean; onCancel: (id: string) => void }) {
+function Stage({ job, stopping, onCancel, box, setBox }: {
+  job?: Job; stopping: boolean; onCancel: (id: string) => void; box: Box | null; setBox: (b: Box) => void;
+}) {
   if (!job) {
     return (
       <div className="screen screen--empty">
@@ -236,7 +242,8 @@ function Stage({ job, stopping, onCancel }: { job?: Job; stopping: boolean; onCa
   if (job.status === "done" && job.output) {
     return (
       <div className="screen">
-        <video key={job.id} src={outputUrl(job.output)} autoPlay loop muted playsInline controls />
+        <video key={job.id} src={outputUrl(job.output)} autoPlay loop muted playsInline controls={!box} />
+        {box && <BoxPicker box={box} setBox={setBox} />}
       </div>
     );
   }
@@ -292,6 +299,63 @@ function Versions({ job, all, onPick }: { job: Job; all: Job[]; onPick: (id: str
           <span>{v.change ?? "original"}</span>
         </button>
       ))}
+    </div>
+  );
+}
+
+/** Drag on the video to mark the area an Add or Remove edit may change. */
+function BoxPicker({ box, setBox }: { box: Box; setBox: (b: Box) => void }) {
+  const layer = useRef<HTMLDivElement>(null);
+  const [rect, setRect] = useState<{ l: number; t: number; w: number; h: number } | null>(null);
+  const drag = useRef<{ x: number; y: number } | null>(null);
+
+  // Match the area the video actually covers inside the black frame (object-fit: contain).
+  useLayoutEffect(() => {
+    const el = layer.current?.parentElement;
+    const video = el?.querySelector("video");
+    if (!el || !video) return;
+    const place = () => {
+      const W = el.clientWidth, H = el.clientHeight;
+      const a = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+      const w = Math.min(W, H * a), h = w / a;
+      setRect({ l: (W - w) / 2, t: (H - h) / 2, w, h });
+    };
+    place();
+    video.addEventListener("loadedmetadata", place);
+    const ro = new ResizeObserver(place);
+    ro.observe(el);
+    return () => {
+      video.removeEventListener("loadedmetadata", place);
+      ro.disconnect();
+    };
+  }, []);
+
+  const at = (e: React.PointerEvent) => {
+    const r = layer.current!.getBoundingClientRect();
+    return { x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) };
+  };
+
+  return (
+    <div
+      ref={layer}
+      className="boxpick"
+      style={rect ? { left: rect.l, top: rect.t, width: rect.w, height: rect.h } : { inset: 0 }}
+      onPointerDown={(e) => {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.current = at(e);
+      }}
+      onPointerMove={(e) => {
+        if (!drag.current) return;
+        const p = at(e), s = drag.current;
+        const w = Math.abs(p.x - s.x), h = Math.abs(p.y - s.y);
+        if (w > 0.02 && h > 0.02) setBox({ x: Math.min(p.x, s.x), y: Math.min(p.y, s.y), w, h });
+      }}
+      onPointerUp={() => (drag.current = null)}
+    >
+      <div className="boxpick__shade" style={{ clipPath: `polygon(0 0,100% 0,100% 100%,0 100%,0 ${box.y * 100}%,${box.x * 100}% ${box.y * 100}%,${box.x * 100}% ${(box.y + box.h) * 100}%,${(box.x + box.w) * 100}% ${(box.y + box.h) * 100}%,${(box.x + box.w) * 100}% ${box.y * 100}%,0 ${box.y * 100}%)` }} />
+      <div className="boxpick__box" style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` }}>
+        <span>This area changes</span>
+      </div>
     </div>
   );
 }

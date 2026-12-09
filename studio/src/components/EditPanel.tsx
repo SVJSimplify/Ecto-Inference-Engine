@@ -1,17 +1,21 @@
 // Work on one video: pick what to change, say how much, get a new version. Every edit starts from the
-// version on screen, so its layout and motion carry over.
+// version on screen. Colours/light redraw over it; Add/Remove change only the area you mark (VACE model);
+// Longer continues it; Trim & speed cut and re-time it without any AI step.
 import { useState } from "react";
-import type { Job, JobRequest } from "../engine";
+import { metricsOf, type Job, type JobRequest } from "../engine";
 import { Seg } from "./Seg";
 
-type Kind = "look" | "light" | "camera" | "remove" | "add" | "free";
+export type Kind = "look" | "light" | "camera" | "remove" | "add" | "longer" | "trim" | "free";
+export type Box = { x: number; y: number; w: number; h: number };
 
 const KINDS: { id: Kind; label: string; hint: string; ideas: string[] }[] = [
   { id: "look", label: "Colours", hint: "Colours, style, mood", ideas: ["warm golden colours", "cool blue tones", "black and white film", "vivid, saturated colours", "soft pastel look", "anime style"] },
   { id: "light", label: "Light & weather", hint: "Time of day, light, weather", ideas: ["at sunset", "at night with city lights", "foggy morning", "heavy rain", "snowing", "dramatic side light"] },
   { id: "camera", label: "Camera", hint: "Angle and movement (a new take of the same scene)", ideas: ["close-up shot", "wide shot", "seen from above, drone shot", "low angle shot", "slow pan to the left", "slow push in"] },
-  { id: "remove", label: "Remove", hint: "Take something out", ideas: ["people", "text and logos", "cars", "birds", "the boat"] },
-  { id: "add", label: "Add", hint: "Put something in", ideas: ["a small boat on the water", "birds in the sky", "falling leaves", "a person walking", "fireworks"] },
+  { id: "remove", label: "Remove", hint: "Mark the area on the video, then say what to take out", ideas: ["the person", "the car", "the text", "the bird", "the boat"] },
+  { id: "add", label: "Add", hint: "Mark where it goes on the video, then say what to add", ideas: ["a small boat", "a flock of birds", "a red kite", "a lantern", "a dog"] },
+  { id: "longer", label: "Longer", hint: "Continue the video: what happens next", ideas: [] },
+  { id: "trim", label: "Trim & speed", hint: "Cut the start or end, slow down or speed up (instant)", ideas: [] },
   { id: "free", label: "Anything", hint: "Describe any change", ideas: [] },
 ];
 
@@ -22,48 +26,74 @@ const AMOUNTS = [
 ] as const;
 type Amount = (typeof AMOUNTS)[number]["value"];
 
+export const needsBox = (k: Kind) => k === "remove" || k === "add";
+
+function sizeOf(r: JobRequest): Partial<JobRequest> {
+  return { size: r.size, width: r.width, height: r.height, upscale: r.upscale };
+}
+
+export function clipSeconds(job: Job): number {
+  const m = metricsOf(job) as { frames?: number; fps?: number };
+  if (m.frames) return m.frames / (m.fps || 16);
+  return job.request.seconds ?? 2;
+}
+
 /** Build the request for an edit of `job`. */
-export function editRequest(job: Job, kind: Kind, text: string, amount: Amount): JobRequest {
+export function editRequest(job: Job, kind: Kind, text: string, opts: { amount: Amount; box: Box; more: number; trim: [number, number]; speed: number }): JobRequest {
   const r = job.request;
+  const src = job.remote_output ?? job.output ?? undefined;
   const base: JobRequest = {
+    ...sizeOf(r),
     prompt: r.prompt,
     preset: r.preset,
-    size: r.size,
-    width: r.width,
-    height: r.height,
-    upscale: r.upscale,
     seconds: r.seconds,
     seed: r.seed,
     negative_prompt: r.negative_prompt,
     preview: true,
     source_id: job.id,
   };
-  const strength = AMOUNTS.find((a) => a.value === amount)!.strength;
-  const warm = { init_video: job.remote_output ?? job.output ?? undefined, init_strength: strength };
+  const strength = AMOUNTS.find((a) => a.value === opts.amount)!.strength;
+  const box = `${opts.box.x.toFixed(3)},${opts.box.y.toFixed(3)},${opts.box.w.toFixed(3)},${opts.box.h.toFixed(3)}`;
   switch (kind) {
     case "camera":
-      // A camera change can't keep the old layout: same scene and seed, new framing.
-      return { ...base, prompt: `${r.prompt}, ${text}` };
+      return { ...base, prompt: `${r.prompt}, ${text}` }; // a new take: same scene and seed, new framing
     case "remove":
-      return { ...base, ...warm, init_strength: Math.max(strength, 0.55), negative_prompt: [r.negative_prompt, text].filter(Boolean).join(", ") };
+      return { ...base, preset: "vace", vace_video: src, vace_box: box, prompt: `${r.prompt}, empty background where ${text} was`, negative_prompt: text };
     case "add":
-      return { ...base, ...warm, init_strength: Math.max(strength, 0.6), prompt: `${r.prompt}, with ${text}` };
+      return { ...base, preset: "vace", vace_video: src, vace_box: box, prompt: `${r.prompt}, ${text}` };
+    case "longer":
+      return { ...base, preset: "vace", continue_video: src, seconds: opts.more, prompt: text ? `${r.prompt}, then ${text}` : r.prompt };
+    case "trim":
+      return { prompt: r.prompt, source_id: job.id, trim_video: src, trim: `${opts.trim[0].toFixed(2)},${opts.trim[1].toFixed(2)}`, speed: opts.speed };
     default:
-      return { ...base, ...warm, prompt: `${r.prompt}, ${text}` };
+      return { ...base, init_video: src, init_strength: strength, prompt: `${r.prompt}, ${text}` };
   }
 }
 
-export function EditPanel({ job, onEdit }: { job: Job; onEdit: (req: JobRequest, change: string) => void }) {
-  const [kind, setKind] = useState<Kind>("look");
+interface Props {
+  job: Job;
+  kind: Kind;
+  setKind: (k: Kind) => void;
+  box: Box;
+  onEdit: (req: JobRequest, change: string) => void;
+}
+
+export function EditPanel({ job, kind, setKind, box, onEdit }: Props) {
   const [text, setText] = useState("");
   const [amount, setAmount] = useState<Amount>("medium");
+  const [more, setMore] = useState(2);
+  const len = Math.max(0.5, clipSeconds(job));
+  const [trim, setTrim] = useState<[number, number]>([0, len]);
+  const [speed, setSpeed] = useState(1);
   const k = KINDS.find((x) => x.id === kind)!;
 
   const apply = (value = text) => {
     const t = value.trim();
-    if (!t) return;
-    const label = kind === "remove" ? `remove ${t}` : kind === "add" ? `add ${t}` : t;
-    onEdit(editRequest(job, kind, t, amount), label);
+    if (kind !== "longer" && kind !== "trim" && !t) return;
+    const label =
+      kind === "remove" ? `remove ${t}` : kind === "add" ? `add ${t}` : kind === "longer" ? `+${more} s${t ? `: ${t}` : ""}`
+      : kind === "trim" ? `trim ${trim[0].toFixed(1)}-${trim[1].toFixed(1)} s${speed !== 1 ? `, ${speed}x` : ""}` : t;
+    onEdit(editRequest(job, kind, t, { amount, box, more, trim, speed }), label);
     setText("");
   };
 
@@ -76,6 +106,7 @@ export function EditPanel({ job, onEdit }: { job: Job; onEdit: (req: JobRequest,
           </button>
         ))}
       </div>
+      {needsBox(kind) && <p className="note note--muted">Drag on the video to mark the area. Only that area changes.</p>}
       {k.ideas.length > 0 && (
         <div className="edit__ideas" key={kind}>
           {k.ideas.map((i, n) => (
@@ -85,22 +116,58 @@ export function EditPanel({ job, onEdit }: { job: Job; onEdit: (req: JobRequest,
           ))}
         </div>
       )}
-      <div className="edit__row">
-        <input
-          className="input"
-          value={text}
-          placeholder={kind === "remove" ? "What to take out, e.g. the people" : kind === "add" ? "What to add, e.g. a red kite" : k.hint + "…"}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && apply()}
-        />
-        {kind !== "camera" && (
-          <Seg label="How much to change" value={amount} options={AMOUNTS.map((a) => ({ value: a.value, label: a.label }))} onChange={setAmount} />
-        )}
-        <button className="btn btn--accent" disabled={!text.trim()} onClick={() => apply()}>
-          Make new version
-        </button>
-      </div>
+
+      {kind === "trim" ? (
+        <div className="edit__trim">
+          <label className="trimrow">
+            <span>Start</span>
+            <input className="range" type="range" min={0} max={len} step={0.05} value={trim[0]}
+              style={{ ["--fill" as string]: `${(trim[0] / len) * 100}%` }}
+              onChange={(e) => setTrim([Math.min(Number(e.target.value), trim[1] - 0.25), trim[1]])} />
+            <b>{trim[0].toFixed(2)} s</b>
+          </label>
+          <label className="trimrow">
+            <span>End</span>
+            <input className="range" type="range" min={0} max={len} step={0.05} value={trim[1]}
+              style={{ ["--fill" as string]: `${(trim[1] / len) * 100}%` }}
+              onChange={(e) => setTrim([trim[0], Math.max(Number(e.target.value), trim[0] + 0.25)])} />
+            <b>{trim[1].toFixed(2)} s</b>
+          </label>
+          <div className="edit__row">
+            <Seg label="Speed" value={speed} onChange={setSpeed}
+              options={[{ value: 0.5, label: "0.5x slow" }, { value: 0.75, label: "0.75x" }, { value: 1, label: "1x" }, { value: 1.5, label: "1.5x" }, { value: 2, label: "2x fast" }]} />
+            <button className="btn btn--accent" onClick={() => apply()}>Make new version</button>
+          </div>
+        </div>
+      ) : (
+        <div className="edit__row">
+          <input
+            className="input"
+            value={text}
+            placeholder={
+              kind === "remove" ? "What to take out, e.g. the person" : kind === "add" ? "What to add, e.g. a red kite"
+              : kind === "longer" ? "What happens next (optional), e.g. the boat turns left" : k.hint + "…"
+            }
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && apply()}
+          />
+          {kind === "longer" ? (
+            <Seg label="How much longer" value={more} onChange={setMore}
+              options={[{ value: 2, label: "+2 s" }, { value: 3, label: "+3 s" }, { value: 5, label: "+5 s" }]} />
+          ) : (
+            kind !== "camera" && !needsBox(kind) && (
+              <Seg label="How much to change" value={amount} options={AMOUNTS.map((a) => ({ value: a.value, label: a.label }))} onChange={setAmount} />
+            )
+          )}
+          <button className="btn btn--accent" disabled={kind !== "longer" && !text.trim()} onClick={() => apply()}>
+            Make new version
+          </button>
+        </div>
+      )}
       {kind === "camera" && <p className="note note--muted">Camera changes make a new take of the same scene: details can differ.</p>}
+      {(kind === "longer" || needsBox(kind)) && (
+        <p className="note note--muted">Uses the video editing model (a one-time 3–4 GB download on each new Kaggle session).</p>
+      )}
     </div>
   );
 }

@@ -25,7 +25,7 @@ export function setEngineUrl(url: string) {
 
 export const isLocalEngine = () => /^(https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?)?$/.test(engineUrl());
 
-export type Style = "draft" | "lightning" | "fastwan" | "quality";
+export type Style = "draft" | "lightning" | "fastwan" | "quality" | "vace";
 
 export interface JobRequest {
   prompt: string;
@@ -40,6 +40,13 @@ export interface JobRequest {
   init_video?: string;
   init_strength?: number;
   decode_latents?: string;
+  continue_video?: string;
+  vace_video?: string;
+  vace_box?: string;
+  trim_video?: string;
+  trim?: string;
+  speed?: number;
+  model?: string;
   vae?: string;
   preview?: boolean;
   /** The earlier clip an edit or Sharpen starts from (app-side only; never sent to the engine). */
