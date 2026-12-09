@@ -7130,8 +7130,10 @@ def apply_preset(args, argv):
     if preset == "off":
         return
     given0 = {a.split("=", 1)[0][2:].replace("-", "_") for a in argv if a.startswith("--")}
-    if "model" in PRESETS[preset] and "model" not in given0:
-        args.model = PRESETS[preset]["model"]
+    if "model" in PRESETS[preset] and ("model" not in given0 or "vace" not in str(args.model).lower()):
+        if "vace" not in str(args.model).lower():
+            log(f"Preset '{preset}' uses its own model: {PRESETS[preset]['model']}.")
+        args.model = PRESETS[preset]["model"] if "vace" not in str(args.model).lower() else args.model
     model = str(args.model).lower()
     if preset in NONCOMMERCIAL_PRESETS:
         log(f"NOTE: --preset {preset} uses weights from {NONCOMMERCIAL_PRESETS[preset]}: non-commercial use only.")

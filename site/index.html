@@ -391,27 +391,29 @@
   <section class="section" id="studio" aria-labelledby="studio-h" style="--h: 1">
     <div class="wrap">
       <div class="section-head">
-        <h2 id="studio-h">Ecto Studio and checked clips. <span class="muted">Built, now in testing on a T4.</span></h2>
+        <h2 id="studio-h">Ecto Studio: make a clip, then keep changing it. <span class="muted">On your GPU, or a free Kaggle one.</span></h2>
       </div>
       <div class="grid">
         <article class="card card--row card--open span-6">
-          <h3>Type a prompt, get a clip</h3>
-          <p>ecto serve opens a studio in your browser: four presets, size and length, edit the last clip, pick the best of four. Every clip copies as a command.</p>
+          <h3>One video, many versions</h3>
+          <p>Change the colours, light or camera, add or remove something inside an area you mark, make it longer, trim it. Every edit is a new version you can go back to, and every version copies as a command.</p>
           <div class="panel">
             <div class="stage stage--fade-b"><div class="at-rise to-edge" style="--w:420px;--ay:48px">
               <div class="ui ui-panel ui-code" data-ui="code">
                 <div class="ui-code__tabs">
-                  <span class="ui-code__tab is-on"><i class="ui-code__lang">SH</i>first-clip.sh</span>
+                  <span class="ui-code__tab is-on"><i class="ui-code__lang">SH</i>lake.sh</span>
                   <span class="ui-spacer"></span>
                   <span class="ui-chip ui-chip--plain ui-code__chip" data-code-chip>127.0.0.1:7432</span>
                 </div>
-                <pre class="ui-code__pre"><code><span class="ui-code__ln" data-n="1" data-note="Measures your card once."><span class="f">ecto</span> doctor</span>
-<span class="ui-code__ln is-mark" data-n="2" data-note="Plain words: draft, fast, balanced, best."><span class="f">ecto</span> run <span class="n">"red fox in snow"</span> --preset draft</span>
-<span class="ui-code__ln" data-n="3"><span class="c">#   --size 720p --seconds 3</span></span>
-<span class="ui-code__ln" data-n="4" data-note="Re-uses the clip, runs a third of the steps."><span class="f">ecto</span> edit fox.mp4 <span class="n">"the same fox at night"</span></span>
-<span class="ui-code__ln" data-n="5"><span class="c"># or the studio in your browser</span></span>
-<span class="ui-code__ln" data-n="6"><span class="f">ecto</span> serve --workers auto</span></code></pre>
-                <div class="ui-code__hint" data-code-hint><span class="ui-dot"></span><span data-code-text>Studio open on port 7432.</span></div>
+                <pre class="ui-code__pre"><code><span class="ui-code__ln" data-n="1" data-note="v1: a quick draft in about 15 s."><span class="f">ecto</span> run <span class="n">"a lake at dawn"</span> --preset draft</span>
+<span class="ui-code__ln" data-n="2" data-note="Same scene, full detail, in seconds."><span class="f">ecto</span> sharpen lake.mp4</span>
+<span class="ui-code__ln" data-n="3"><span class="c"># v2: remove the boat, only inside the box</span></span>
+<span class="ui-code__ln is-mark" data-n="4" data-note="Everything outside the box stays as it was."><span class="f">ecto</span> run <span class="n">"a lake at dawn"</span> --preset vace \</span>
+<span class="ui-code__ln" data-n="5">  -- --vace-video lake.mp4 --vace-box .6,.4,.3,.3</span>
+<span class="ui-code__ln" data-n="6"><span class="c"># v3: three seconds more</span></span>
+<span class="ui-code__ln" data-n="7" data-note="Continues from the last frames."><span class="f">ecto</span> run <span class="n">"a lake at dawn"</span> --preset vace \</span>
+<span class="ui-code__ln" data-n="8">  -- --continue-video lake.mp4</span></code></pre>
+                <div class="ui-code__hint" data-code-hint><span class="ui-dot"></span><span data-code-text>Or click it all in Studio.</span></div>
               </div>
             </div></div>
           </div>
@@ -525,7 +527,7 @@
           <div class="faq__item"><h3>Which models can it run?</h3><p>Wan 2.1 1.3B, Wan 2.2 TI2V-5B and VACE for editing and extending clips.</p></div>
           <div class="faq__item"><h3>Does the speed cost quality?</h3><p>A little. Defaults keep 80% likeness to a plain run. Turn step skipping off for the exact plain result.</p></div>
           <div class="faq__item"><h3>Can a team share one machine?</h3><p>Yes. ecto serve takes jobs over HTTP and runs one worker on each GPU.</p></div>
-          <div class="faq__item"><h3>Is there an app?</h3><p>Ecto Studio runs in your browser from ecto serve. A desktop app that installs everything for you comes next.</p></div>
+          <div class="faq__item"><h3>Is there an app?</h3><p>Yes: Ecto Studio, for Windows, macOS and Linux. It makes and edits clips on your computer, or on a free Kaggle GPU you link in one cell, and updates itself.</p></div>
           <div class="faq__item"><h3>Does it run on Windows?</h3><p>Linux today. Windows is next.</p></div>
           <div class="faq__item"><h3>What does it cost?</h3><p>Nothing. Ecto is open source under Apache-2.0, so you can use it at work and build it into your own products.</p></div>
         </div>

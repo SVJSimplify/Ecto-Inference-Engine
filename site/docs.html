@@ -123,10 +123,12 @@ html { scroll-padding-top: 96px; }
     <a href="#presets">Presets</a>
     <a href="#two-gpus">Two GPUs</a>
     <a href="#studio">Ecto Studio</a>
+    <a href="#editing">Editing a video</a>
     <a href="#api">Job API</a>
     <a href="#options">Options</a>
     <a href="#memory">Low memory</a>
     <a href="#kaggle">Kaggle and Colab</a>
+    <a href="#kaggle-studio">Kaggle as your GPU</a>
     <a href="#troubleshooting">Troubleshooting</a>
     <a href="#licences">Licences</a>
   </nav>
@@ -161,13 +163,15 @@ ecto serve --workers auto                         # Ecto Studio and the job API<
         <thead><tr><th>Preset</th><th>What it uses</th><th>One T4</th><th>Look</th></tr></thead>
         <tbody>
           <tr><td><code>fastwan</code></td><td>FastWan, 3 steps</td><td class="n">29.8 s</td><td>Best of the fast presets; weights allow business use</td></tr>
-          <tr><td><code>draft</code></td><td>Lightning, 2 steps</td><td class="n">31.7 s</td><td>Quick look; repetitive water detail; non-commercial weights</td></tr>
+          <tr><td><code>draft</code></td><td>FastWan, 3 steps, tiny decoder; keeps the draft for Sharpen</td><td class="n">19.7 s</td><td>Quick look, a little soft; sharpen the keeper</td></tr>
+          <tr><td><code>lightning</code></td><td>StepBridge, 2 steps</td><td class="n">31.7 s</td><td>Fastest steps; repetitive water detail; non-commercial weights</td></tr>
           <tr><td><code>turbo</code></td><td>CausVid at half size, then upscaled</td><td class="n">39 s</td><td>Soft, for previews</td></tr>
           <tr><td><code>fast</code></td><td>CausVid, 8 steps</td><td class="n">75 s</td><td>Sharp, a little glossy</td></tr>
           <tr><td><code>balanced</code></td><td>CausVid, 8 steps, light guidance</td><td class="n">93 s</td><td>Natural</td></tr>
           <tr><td><code>best</code></td><td>Full model, 30 steps, step skipping</td><td class="n">176 s</td><td>Highest quality</td></tr>
         </tbody>
       </table></div>
+      <p><strong>Sharpen:</strong> <code>ecto sharpen clip.mp4</code> decodes a <code>draft</code> again with the full decoder in seconds. Same scene, more detail, no new render.</p>
       <p>Add <code>--vae tiny</code> to decode in about 1 s instead of 11 to 14 s, with slightly softer detail: <code>fastwan</code> then takes 19.7 s and <code>draft</code> 14.2 s on one T4.</p>
     </section>
 
@@ -183,10 +187,30 @@ ecto serve --workers auto                         # Ecto Studio and the job API<
 
     <section id="studio">
       <h2>Ecto Studio</h2>
-      <p>Studio is a page in your browser for making clips without the command line.</p>
-      <div class="code"><pre><code>ecto serve --workers auto
-# then open http://127.0.0.1:7432/</code></pre></div>
-      <p>Type a prompt, pick a preset and press Make it (or Ctrl+Enter). Replies edit the last clip and keep its scene. Each clip shows its quality checks and copies as the exact command. A desktop app is in progress.</p>
+      <p>Studio is the desktop app for Windows, macOS and Linux. It installs the engine for you and makes clips on this computer, or on a free Kaggle GPU.</p>
+      <ul>
+        <li><strong>Create:</strong> describe the clip, pick a style (Draft, Fast, Good, Best), a shape (wide, tall, square), a size from 360p to 1080p and a length from 1 to 10 seconds. A live preview sharpens step by step, and Stop works at any moment.</li>
+        <li><strong>Library:</strong> every clip you made, searchable, kept on your computer.</li>
+        <li><strong>Its own window:</strong> Ecto draws its own title bar and window buttons, and updates itself in the background (signed updates).</li>
+      </ul>
+      <p>Prefer the browser? <code>ecto serve</code> still serves a simple studio page at <code>http://127.0.0.1:7432/</code>.</p>
+    </section>
+
+    <section id="editing">
+      <h2>Editing a video</h2>
+      <p>Every finished clip can be edited again and again. Each edit makes a new version (v1, v2, v3...) from the one on screen, and you can go back to any version.</p>
+      <div class="tbl"><table>
+        <thead><tr><th>Edit</th><th>How it works</th><th>Command line</th></tr></thead>
+        <tbody>
+          <tr><td>Colours, light, weather, style</td><td>Redraws over the clip and keeps its layout and motion</td><td><code>--init-video clip.mp4 --init-strength 0.55</code></td></tr>
+          <tr><td>Camera</td><td>A new take of the same scene with the same seed</td><td>same <code>--seed</code>, new words</td></tr>
+          <tr><td>Add or remove something</td><td>Changes only the area you mark; everything else is copied from the original</td><td><code>--preset vace --vace-video clip.mp4 --vace-box 0.3,0.3,0.4,0.4</code></td></tr>
+          <tr><td>Longer</td><td>Continues the clip from its last frames and joins them</td><td><code>--preset vace --continue-video clip.mp4 --seconds 3</code></td></tr>
+          <tr><td>Trim and speed</td><td>Cuts or re-times the clip, instantly, with no model</td><td><code>--trim-video clip.mp4 --trim 0.5,2.0 --speed 0.5</code></td></tr>
+          <tr><td>Sharpen</td><td>Decodes a draft again with the full decoder</td><td><code>ecto sharpen clip.mp4</code></td></tr>
+        </tbody>
+      </table></div>
+      <p>From the command line, pass the edit options after <code>--</code>, for example <code>ecto run "a lake at dawn" --preset vace -- --continue-video lake.mp4</code>. Add, remove and longer use the Wan VACE 1.3B editing model, a separate download of about 3 to 4 GB the first time.</p>
     </section>
 
     <section id="api">
@@ -249,6 +273,17 @@ curl -N localhost:7432/v1/video/events</code></pre></div>
       <p>Update in a later cell:</p>
       <div class="code"><pre><code>!cd ~/.ecto/repo &amp;&amp; git fetch -q origin main &amp;&amp; git reset -q --hard origin/main</code></pre></div>
       <p>Kaggle wipes everything outside <code>/kaggle/working</code> when a session restarts, so install again after a restart. Ready-made speed tests live in <code>~/.ecto/repo/bench/</code> (for example <code>bash ~/.ecto/repo/bench/t4_twogpu.sh</code>).</p>
+    </section>
+
+    <section id="kaggle-studio">
+      <h2>Kaggle as your GPU</h2>
+      <p>Studio can send its clips to a Kaggle notebook (two free T4s, about 30 GPU hours a week). Nothing needs a public address: the app and the notebook pass jobs and finished clips through a private relay channel.</p>
+      <ol>
+        <li>In Studio, open Settings, then Kaggle, and press <strong>Link Kaggle</strong>. Studio shows a cell with your private link code.</li>
+        <li>In a Kaggle notebook with GPU T4 x2 and Internet on, run that cell and leave it running. It looks like this:</li>
+      </ol>
+      <div class="code"><pre><code>!cd ~/.ecto/repo &amp;&amp; git fetch -q origin main &amp;&amp; git reset -q --hard origin/main &amp;&amp; ECTO_LINK=your-code bash bench/kaggle_studio.sh</code></pre></div>
+      <p>Studio's top bar then shows <em>Kaggle · Tesla T4</em>. Make clips as usual: they are made on Kaggle, sent back, and saved on your computer. Edits work across Kaggle sessions, because Studio sends its own copy of the clip along. The code works like a password: keep the cell private. The first clip of a session downloads the models; after that the model stays loaded between clips.</p>
     </section>
 
     <section id="troubleshooting">
