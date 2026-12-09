@@ -896,6 +896,20 @@ def _serve_te_key(args, dtype):
     return (str(args.model), str(dtype), getattr(args, "quantize", "off"))
 
 
+def park_text_encoders(pipe, torch_mod):
+    """Move text encoders that sit on a GPU to RAM (once the prompt is encoded) and free the cache."""
+    moved = False
+    for name in TEXT_ENCODER_ATTRS:
+        te = getattr(pipe, name, None)
+        p = next(te.parameters(), None) if te is not None else None
+        if p is not None and p.is_cuda:
+            te.to("cpu")
+            moved = True
+    if moved and torch_mod.cuda.is_available():
+        torch_mod.cuda.empty_cache()
+    return moved
+
+
 def park_serve_components(torch_mod):
     """Between jobs: strip accelerate offload hooks from cached text encoders and keep them in CPU RAM."""
     for comps in SERVE_STATE["te_cache"].values():
@@ -1734,10 +1748,15 @@ def run_from_init_video(call_pipe, pipe, kw, args, torch_mod, gen_device, info, 
     p0 = next(vae.parameters())
     x = torch_mod.from_numpy(frames.copy()).to(p0.device).permute(3, 0, 1, 2).unsqueeze(0)
     x = x.to(p0.dtype).div(127.5).sub(1.0)
+    if x.is_cuda:
+        park_text_encoders(pipe, torch_mod)  # the prompt is already encoded
+    big = n_frames * w * h >= 33 * 480 * 832  # long or large clips: encode in tiles (also avoids a no-kernel path)
+    if big and hasattr(vae, "enable_tiling"):
+        vae.enable_tiling()
     try:
         with torch_mod.inference_mode():
             z = vae.encode(x).latent_dist.mode().float()
-    except torch_mod.OutOfMemoryError:
+    except (torch_mod.OutOfMemoryError, NotImplementedError):
         log("VAE encode ran out of video memory; retrying in tiles with the text encoder moved to RAM.")
         parked = []
         for name in TEXT_ENCODER_ATTRS:
@@ -1757,6 +1776,8 @@ def run_from_init_video(call_pipe, pipe, kw, args, torch_mod, gen_device, info, 
                 vae.disable_tiling()
             for te, dev in parked:
                 te.to(dev)
+    if big and hasattr(vae, "disable_tiling"):
+        vae.disable_tiling()
     del x
     cfg = vae.config
     mean = torch_mod.tensor(cfg.latents_mean, device=z.device).view(1, -1, 1, 1, 1)
@@ -6167,7 +6188,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 vae.enable_slicing()
             denoiser_vae_gb = sum(sizes.get(k, 0.0) for k in (*DENOISER_ATTRS, "vae"))
             tight_vram = device == "cuda" and (hw["free_vram_gb"] - denoiser_vae_gb) < max(4.0, reserve + 1.0)
-            if (plan in ("prefetch", "group", "sequential") or width * height >= 720 * 1280 or tight_vram) and hasattr(vae, "enable_tiling"):
+            long_clip = frames * width * height >= 49 * 480 * 832  # 3+ s at 480p: tiles keep decode memory flat
+            if (plan in ("prefetch", "group", "sequential") or width * height >= 720 * 1280 or tight_vram or long_clip) and hasattr(vae, "enable_tiling"):
                 vae.enable_tiling()
         if args.fast_steps and args.steps > 10:
             run_steps = max(8, round(args.steps * 0.80))
@@ -6465,6 +6487,15 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     )
     state = {}
     timer.wrap(pipe, "encode_prompt", "text_encode_s")
+    if getattr(pipe, "vae", None) is not None and device == "cuda" and plan in ("none", "resident"):
+        # The prompt is encoded by now: the text encoder (6+ GB) leaves the GPU so decoding a long clip fits.
+        _dec_before_park = pipe.vae.decode
+
+        def _decode_parked(*a, **kw):
+            park_text_encoders(pipe, torch_mod)
+            return _dec_before_park(*a, **kw)
+
+        pipe.vae.decode = _decode_parked
     if getattr(pipe, "vae", None) is not None:
         timer.wrap(pipe.vae, "decode", "vae_decode_s")
         if SERVE_STATE["active"]:
@@ -7296,14 +7327,18 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 res = run_decode_only(job_args, hw, torch, diffusers, np, Image)
                 print("ECTO_METRICS_JSON:" + json.dumps({"ecto": res}), flush=True)
             else:
+                oom = False
                 try:
                     run_job(job_args, hw, torch, diffusers, np, Image)
                 except Exception as exc:
                     if job.get("cancelled") or not _is_cuda_oom(exc, torch):
                         raise
+                    oom = True  # retried below, after this block lets go of the failed run's memory
+                if oom:
                     # One retry with memory saving: models wait in RAM and move to the GPU only while in use.
                     log("Ran out of GPU memory. Trying once more with memory saving on (slower).")
                     serve_event("stage", stage="retrying with less memory")
+                    sys.last_traceback = sys.last_value = None
                     park_serve_components(torch)
                     gc.collect()
                     torch.cuda.empty_cache()
