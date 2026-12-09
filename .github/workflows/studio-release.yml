@@ -68,8 +68,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           v="${GITHUB_REF_NAME#studio-v}"
-          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$GITHUB_REF_NAME" -f name="Ecto Studio $v" \
-            -F draft=true -f body="Download the installer for your computer below. Already installed? Ecto Studio updates itself." --jq .id)
+          # A release made on github.com (which creates the tag) is reused: hidden as a draft while it builds.
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq .id 2>/dev/null || true)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=true >/dev/null
+          else
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$GITHUB_REF_NAME" -f name="Ecto Studio $v" \
+              -F draft=true -f body="Download the installer for your computer below. Already installed? Ecto Studio updates itself." --jq .id)
+          fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
   build:
