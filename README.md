@@ -1,15 +1,32 @@
-# Ecto: fast open-source video generation on cheap GPUs
+# Ecto: open-source AI video generation and inference engine for cheap GPUs
 
-**Ecto** runs open text-to-video models (Wan2.1, Wan2.2 TI2V-5B, VACE, LTX-Video, CogVideoX) through Diffusers
-and stacks speedups on top: step skipping, few-step models, an int8 text encoder, memory plans down to 4 GB of
-video memory, two-GPU guidance, and a job server that keeps models loaded. It comes with a command line
-(Rust), a generation runtime (embedded Python/PyTorch), a local job API and a browser studio.
+[![Website](https://img.shields.io/badge/website-ecto--mu.vercel.app-ff8a3d)](https://ecto-mu.vercel.app)
+[![Download Ecto Studio](https://img.shields.io/github/v/release/SVJSimplify/Ecto-Inference-Engine?filter=studio-v*&label=Ecto%20Studio&color=ff8a3d)](https://ecto-mu.vercel.app/download)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Docs](https://img.shields.io/badge/docs-install%20%26%20guides-informational)](https://ecto-mu.vercel.app/docs)
+
+**Ecto** is a self-hosted, open-source inference engine for text-to-video models (Wan 2.1, Wan 2.2 TI2V-5B,
+VACE, LTX-Video, CogVideoX) built on Diffusers. It makes Wan 2.1 **2.6x faster on a Tesla T4** (176 s against
+452 s for stock Diffusers, same settings) with step skipping, few-step models, an int8 text encoder, memory
+plans down to **4 GB of video memory**, two-GPU attention and a job server that keeps models loaded. It comes
+with a command line (Rust), a generation runtime (Python/PyTorch), a local HTTP job API and **Ecto Studio**, a
+desktop app.
+
+**[Ecto Studio](https://ecto-mu.vercel.app)** (Windows, macOS, Linux; version 0.1, early release) makes
+clips on **Kaggle's free GPUs** from any computer, or on your own NVIDIA card on Linux. Then it edits the same
+clip: colours, light, camera, remove or add something in a marked area, make it longer, trim and speed, each as
+a version you can go back to. **[Download Ecto Studio](https://ecto-mu.vercel.app/download)**
+
+![Ecto Studio making an AI video clip](site/share.jpg)
 
 **Status: experimental.** Everything below marked *measured* was measured on Kaggle 2x Tesla T4 with
-Wan2.1 T2V 1.3B. Everything marked *untested on a T4* is built and passes the CPU tests but has not been timed
-on a GPU yet. Native Windows is not supported yet. Licensed under [Apache-2.0](LICENSE).
+Wan2.1 T2V 1.3B; the scripts are in [`bench/`](bench/). Everything marked *untested on a T4* is built and passes
+the CPU tests but has not been timed on a GPU yet. The engine runs on Linux and WSL2 with an NVIDIA GPU (native
+Windows is not supported yet; Studio on Windows and macOS uses Kaggle). Licensed under [Apache-2.0](LICENSE).
 
-Website: https://ecto-mu.vercel.app
+**Contents:** [Quick start](#quick-start) · [Results](#results-measured-kaggle-t4-wan21-t2v-13b-832x480-33-frames-30-steps-seed-42) ·
+[Ecto Studio](#ecto-studio) · [Job API](#job-api) · [Options](#options) · [Roadmap](#roadmap) ·
+[Website](https://ecto-mu.vercel.app) · [Docs](https://ecto-mu.vercel.app/docs)
 
 ## Quick start
 
@@ -93,10 +110,18 @@ new render: `ecto sharpen clip.mp4` (LightVAE; `--vae full` for the sharpest).
 
 ### Ecto Studio
 
-`ecto serve` serves a studio page at `http://127.0.0.1:7432/`: a chat box, the four presets, size and
-length, "edit last clip" (warm start), "pick best of 4" (judged drafts), live progress, a gallery with quality
-warnings, and "Copy as command" on every clip. A Tauri desktop shell around it is scaffolded in `studio/`
-(not built yet); see [`studio/README.md`](studio/README.md).
+The desktop app for Windows, macOS and Linux (Tauri; version 0.1, early release). [Download it](https://ecto-mu.vercel.app/download).
+
+- **Make clips:** describe the clip, pick a style (Draft, Fast, Good, Best), a shape (wide, tall, square), a size
+  from 360p to 1080p and a length from 1 to 10 seconds. Live preview, Stop at any moment.
+- **Edit the same clip:** colours, light, camera, remove or add in a marked box (VACE), longer, trim and speed.
+  Each edit is a version; Sharpen re-renders a draft at full quality.
+- **Where clips are made:** on Kaggle's free GPUs from any computer (one notebook cell; jobs and clips pass
+  through the Ecto relay, end-to-end encrypted with AES-256-GCM, deleted after 24 hours), or on this computer
+  with an NVIDIA card and the engine installed (Linux or WSL2).
+- **Updates itself** with signed updates.
+
+`ecto serve` also serves a simple studio page at `http://127.0.0.1:7432/`. Source: [`studio/`](studio/).
 
 ### Job API
 
@@ -233,7 +258,7 @@ python tests/serve_api_smoke.py     # job API + studio page (after cargo build)
 ## Roadmap
 
 1. T4 tests of everything marked *untested* above, then promote the winners to defaults
-2. Studio 0.1: desktop app (Tauri), first-run setup with `uv` and the right PyTorch for the detected GPU
+2. Studio 0.1: desktop app (Tauri), Kaggle link, editing with versions (first release). Next: first-run setup of the local engine with `uv` and the right PyTorch for the detected GPU, so local clips work without the install command
 3. Studio 0.2: extend, prompt enhancer (optional Gemma)
 4. Test fleet: the same benchmark on T4, P100, an RTX 3060, a 4090 and an AMD card
 5. Studio 0.3-0.4: timeline editor, audio, script-to-shots, consistent characters

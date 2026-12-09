@@ -3,25 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ecto Studio: free AI video generator that runs on a free GPU</title>
-<meta name="description" content="Make AI videos free with Ecto Studio. Text to video with Wan 2.1 on your NVIDIA card or a free Kaggle GPU, then edit the same clip: colours, light, camera, remove objects, make it longer. Open source, for Windows, macOS and Linux.">
+<title>Ecto Studio: free, open-source AI video generator (Wan 2.1)</title>
+<meta name="description" content="Free, open-source AI video generator. Run Wan 2.1 on Kaggle's free GPUs from any computer or on a 4 GB NVIDIA card, then edit the same clip.">
 <link rel="canonical" href="https://ecto-mu.vercel.app/">
 <meta name="robots" content="index, follow, max-image-preview:large">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Ecto">
 <meta property="og:url" content="https://ecto-mu.vercel.app/">
-<meta property="og:title" content="Ecto Studio: free AI video generator that runs on a free GPU">
-<meta property="og:description" content="Make AI videos free with Ecto Studio. Text to video with Wan 2.1 on your NVIDIA card or a free Kaggle GPU, then edit the same clip: colours, light, camera, remove objects, make it longer. Open source, for Windows, macOS and Linux.">
+<meta property="og:title" content="Ecto Studio: free, open-source AI video generator (Wan 2.1)">
+<meta property="og:description" content="Free, open-source AI video generator. Run Wan 2.1 on Kaggle's free GPUs from any computer or on a 4 GB NVIDIA card, then edit the same clip.">
 <meta property="og:image" content="https://ecto-mu.vercel.app/share.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Ecto Studio making an AI video clip of a lake at dawn">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Ecto Studio: free AI video generator that runs on a free GPU">
-<meta name="twitter:description" content="Make AI videos free with Ecto Studio. Text to video with Wan 2.1 on your NVIDIA card or a free Kaggle GPU, then edit the same clip: colours, light, camera, remove objects, make it longer. Open source, for Windows, macOS and Linux.">
+<meta name="twitter:title" content="Ecto Studio: free, open-source AI video generator (Wan 2.1)">
+<meta name="twitter:description" content="Free, open-source AI video generator. Run Wan 2.1 on Kaggle's free GPUs from any computer or on a 4 GB NVIDIA card, then edit the same clip.">
 <meta name="twitter:image" content="https://ecto-mu.vercel.app/share.jpg">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Ecto Studio", "applicationCategory": "MultimediaApplication", "applicationSubCategory": "AI video generator", "operatingSystem": "Windows 10, Windows 11, macOS, Linux", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "license": "https://www.apache.org/licenses/LICENSE-2.0", "url": "https://ecto-mu.vercel.app/", "downloadUrl": "https://ecto-mu.vercel.app/download", "image": "https://ecto-mu.vercel.app/share.jpg", "description": "Free, open-source desktop app that makes AI video clips with Wan 2.1 on your own NVIDIA GPU or a free Kaggle GPU, then edits the same clip: colours, light, camera, remove or add objects, make it longer, trim.", "codeRepository": "https://github.com/SVJSimplify/Ecto-Inference-Engine", "featureList": ["Text to video with Wan 2.1", "Edit colours, light and camera of a clip", "Remove or add objects in a marked area", "Extend a clip", "Trim and change speed", "Run on a free Kaggle GPU, end-to-end encrypted", "Runs on 4 GB NVIDIA cards"]}</script>
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "What does it cost?", "acceptedAnswer": {"@type": "Answer", "text": "Nothing. Ecto and Ecto Studio are open source under Apache-2.0. Kaggle's GPUs are free with a Kaggle account."}}, {"@type": "Question", "name": "Which computers does Studio run on?", "acceptedAnswer": {"@type": "Answer", "text": "Windows 10 and 11, macOS and Linux. To make clips on your own machine you need an NVIDIA card with 4 GB of video memory or more; otherwise use Kaggle."}}, {"@type": "Question", "name": "Which models does it use?", "acceptedAnswer": {"@type": "Answer", "text": "Wan 2.1 1.3B for new clips, and Wan 2.1 VACE for removing, adding and extending. Both run on a free Kaggle GPU."}}, {"@type": "Question", "name": "How long can a clip be?", "acceptedAnswer": {"@type": "Answer", "text": "Up to about 10 seconds in one go, and you can keep making it longer two seconds at a time."}}, {"@type": "Question", "name": "Who can see my prompts and clips?", "acceptedAnswer": {"@type": "Answer", "text": "On your own computer, nobody. Through Kaggle, they're encrypted with your link code before they leave your computer, and the relay deletes them after 24 hours."}}, {"@type": "Question", "name": "Does it update itself?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. Studio checks for new versions, downloads them in the background and checks each one's signature before it installs."}}]}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Ecto Studio", "applicationCategory": "MultimediaApplication", "applicationSubCategory": "AI video generator", "operatingSystem": "Windows 10, Windows 11, macOS, Linux", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "license": "https://www.apache.org/licenses/LICENSE-2.0", "url": "https://ecto-mu.vercel.app/", "downloadUrl": "https://ecto-mu.vercel.app/download", "image": "https://ecto-mu.vercel.app/share.jpg", "description": "Free, open-source desktop app that makes AI video clips with Wan 2.1 on Kaggle's free GPUs from any computer, or on your own NVIDIA GPU on Linux, then edits the same clip: colours, light, camera, remove or add objects, make it longer, trim.", "codeRepository": "https://github.com/SVJSimplify/Ecto-Inference-Engine", "featureList": ["Text to video with Wan 2.1", "Edit colours, light and camera of a clip", "Remove or add objects in a marked area", "Extend a clip", "Trim and change speed", "Run on a free Kaggle GPU, end-to-end encrypted", "Local engine on 4 GB NVIDIA cards (Linux, WSL2)"], "softwareVersion": "0.1.0"}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "What does it cost?", "acceptedAnswer": {"@type": "Answer", "text": "Nothing. Ecto and Ecto Studio are open source under Apache-2.0. Kaggle's GPUs are free with a phone-verified Kaggle account."}}, {"@type": "Question", "name": "Which computers does Studio run on?", "acceptedAnswer": {"@type": "Answer", "text": "The app runs on Windows 10 and 11, macOS 11 or newer and Linux, and makes clips on Kaggle's free GPUs from any of them. Making clips on your own computer needs an NVIDIA card with 4 GB of video memory or more, on Linux or on Windows through WSL2, with the Ecto engine installed (one command, see the docs). Native Windows and Macs make clips through Kaggle."}}, {"@type": "Question", "name": "Which models does it use?", "acceptedAnswer": {"@type": "Answer", "text": "Wan 2.1 1.3B for new clips, and Wan 2.1 VACE for removing, adding and extending. Both run on a free Kaggle GPU."}}, {"@type": "Question", "name": "How long can a clip be?", "acceptedAnswer": {"@type": "Answer", "text": "1 to 10 seconds in one go, and you can make it longer a few seconds at a time with Longer."}}, {"@type": "Question", "name": "Who can see my prompts and clips?", "acceptedAnswer": {"@type": "Answer", "text": "On your own computer, nobody. Through Kaggle, they are encrypted with your link code (AES-256-GCM) before they leave your computer; the relay only stores ciphertext and deletes it after 24 hours. They are decrypted inside your Kaggle notebook, so Kaggle's own terms apply there. Keep the code private, or store it in Kaggle Secrets."}}, {"@type": "Question", "name": "How does Ecto compare with ComfyUI and WanGP?", "acceptedAnswer": {"@type": "Answer", "text": "ComfyUI is a node editor for building your own workflows; WanGP is a web app for many models on low-VRAM cards. Ecto is a desktop app plus an engine focused on speed on cheap GPUs (measured on Tesla T4s), a free Kaggle option for people without a GPU, and versions of one clip. Use whichever fits; they run the same open models."}}, {"@type": "Question", "name": "Does it update itself?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. Studio checks for new versions, downloads them in the background and checks each one's signature before it installs."}}]}</script>
 <script type="application/ld+json">{"@context": "https://schema.org", "@type": "Organization", "name": "Ecto", "url": "https://ecto-mu.vercel.app/", "logo": "https://ecto-mu.vercel.app/favicon.svg", "sameAs": ["https://github.com/SVJSimplify/Ecto-Inference-Engine"]}</script>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <meta name="theme-color" content="#0e1016">
@@ -59,9 +59,9 @@
   <div class="hero__glow" aria-hidden="true"></div>
   <div class="wrap hero__in">
     <div class="hero__copy" data-enter>
-      <p class="eyebrow"><span class="dot"></span> Free and open source · Windows, macOS, Linux</p>
+      <p class="eyebrow"><span class="dot"></span> Version 0.1, early release · free and open source</p>
       <h1 id="hero-h">Make AI video on a free GPU. <span>Then keep editing the same clip.</span></h1>
-      <p class="lede">Ecto Studio writes a clip from one sentence, on your graphics card or a free Kaggle GPU. Then change its colours, light, camera or length and keep every version.</p>
+      <p class="lede">Ecto Studio is an open-source AI video generator for Windows, macOS and Linux. It runs Wan 2.1 on Kaggle's free GPUs from any computer, or on your own NVIDIA card on Linux. Then change a clip's colours, light, camera or length and keep every version.</p>
       <div class="hero__cta">
         <a class="btn btn--lg" href="/download">Download Ecto Studio</a>
         <a class="btn btn--ghost btn--lg" href="#kaggle">No GPU? Use Kaggle's</a>
@@ -81,7 +81,7 @@
           <label>Describe the clip</label>
           <div class="field">a lake at dawn, a small boat drifting past a wooden pier, mist on the water</div>
           <label>Style</label>
-          <div class="seg"><b>Draft</b><i>Balanced</i><i>Max</i></div>
+          <div class="seg"><b>Draft</b><i>Fast</i><i>Good</i><i>Best</i></div>
           <label>Shape</label>
           <div class="seg"><b>Wide</b><i>Tall</i><i>Square</i></div>
           <label>Length</label>
@@ -105,7 +105,7 @@
   <div class="wrap">
     <div class="head">
       <h2 id="edit-h">One clip, as many versions as you want</h2>
-      <p>Pick a change and Ecto remakes the same scene with it. Every edit is a new version, so you can always go back. Try it.</p>
+      <p>Pick a change and Ecto remakes the clip from the one you have. Remove and Add change only the area you mark. Every edit is a new version you can go back to. Try it.</p>
     </div>
     <div class="editor">
       <div class="editor__tools" role="group" aria-label="Edits">
@@ -136,7 +136,7 @@
   <div class="wrap split">
     <div>
       <h2 id="kaggle-h">No graphics card? Use Kaggle's two free GPUs</h2>
-      <p class="sub">Kaggle gives every account about 30 GPU hours a week. Studio links to it in one cell, sends your requests there and brings the clips back to your computer.</p>
+      <p class="sub">Kaggle gives phone-verified accounts about 30 free GPU hours a week. Studio links to it with one notebook cell, sends your requests there and brings the clips back. This is the way to make clips on Windows, a Mac or a laptop without an NVIDIA card.</p>
       <ol class="steps">
         <li><b>Link</b><span>In Studio, open Settings and press Link Kaggle.</span></li>
         <li><b>Run one cell</b><span>Paste the cell into a Kaggle notebook with GPU T4 ×2 and Internet on. It installs Ecto the first time. Leave it running.</span></li>
@@ -161,7 +161,7 @@
   <div class="wrap">
     <div class="big">
       <h2 id="speed-h"><span class="num" data-count="2.6">2.6</span>× faster</h2>
-      <p>The same Wan 2.1 model, prompt, size, seed and steps on one Tesla T4. Ecto plans the memory, skips repeat steps and compiles each block, so you wait less for every clip.</p>
+      <p>Measured on a Kaggle Tesla T4: the same Wan 2.1 1.3B model, prompt, size, seed and steps. Ecto plans the memory, skips repeat steps and compiles each block, so you wait less for every clip.</p>
     </div>
     <div class="bars" role="table" aria-label="Seconds for one clip on one Tesla T4">
       <div class="bars__row" role="row"><span role="cell">Stock Diffusers</span><span class="bars__track" role="cell"><i style="--w:100%"></i></span><b role="cell">452 s</b></div>
@@ -169,7 +169,7 @@
       <div class="bars__row bars__row--us" role="row"><span role="cell">Ecto defaults</span><span class="bars__track" role="cell"><i style="--w:38.9%"></i></span><b role="cell">176 s</b></div>
       <div class="bars__row bars__row--us" role="row"><span role="cell">Ecto on two T4s</span><span class="bars__track" role="cell"><i style="--w:27.9%"></i></span><b role="cell">126 s</b></div>
     </div>
-    <p class="fine">Wan 2.1 1.3B, 30 steps, 832×480. Step skipping keeps about 80% likeness to a plain run; turn it off for the exact plain result. <a href="/docs#presets">How we measured</a></p>
+    <p class="fine">Wan 2.1 1.3B, 30 steps, 832×480. Step skipping keeps about 80% likeness to a plain run; turn it off for the exact plain result. <a href="https://github.com/SVJSimplify/Ecto-Inference-Engine#readme">How we measured</a> (scripts in <code>bench/</code>)</p>
   </div>
 </section>
 
@@ -177,8 +177,8 @@
 <section class="sec" id="engine" aria-labelledby="engine-h">
   <div class="wrap split split--wide">
     <div>
-      <h2 id="engine-h">The engine underneath is yours to use</h2>
-      <p class="sub">Studio runs on Ecto, an open-source engine you can drive from a terminal or over HTTP.</p>
+      <h2 id="engine-h">An open-source Wan 2.1 inference engine for developers</h2>
+      <p class="sub">Studio runs on Ecto, a self-hosted video inference engine you can drive from a terminal or over HTTP. It runs on Linux and WSL2 with an NVIDIA GPU.</p>
       <ul class="facts">
         <li><b>4 GB cards</b><span>Layers stream onto the card just before they're needed: 239 s a clip on 4 GB.</span></li>
         <li><b>A local job API</b><span>Post a prompt, follow every step live, fetch the MP4. The model stays loaded.</span></li>
@@ -189,10 +189,10 @@
     </div>
     <div class="term" aria-label="Terminal">
       <div class="term__bar"><i></i><i></i><i></i><span>bash · Tesla T4</span></div>
-<pre><span class="p">$</span> ecto run "a lake at dawn" --preset draft
+<pre><span class="p">$</span> ecto run "a lake at dawn" --preset turbo
 <span class="ok">✓</span> memory plan     <span class="m">fits on the card</span>
-<span class="ok">✓</span> denoise         <span class="m">8 steps · repeats skipped</span>
-<span class="ok">✓</span> lake.mp4        <span class="m">saved in 41 s</span>
+<span class="ok">✓</span> denoise         <span class="m">few-step model</span>
+<span class="ok">✓</span> lake.mp4        <span class="m">saved in 39 s</span>
 <span class="p">$</span> ecto run "a lake at dawn, empty water" \
     --preset vace -- --vace-video lake.mp4 \
     --vace-box .45,.6,.2,.25
@@ -212,11 +212,12 @@
       <a class="link" href="/docs#troubleshooting">Fix a problem →</a>
     </div>
     <div class="faq">
-      <details open><summary>What does it cost?</summary><p>Nothing. Ecto and Ecto Studio are open source under Apache-2.0. Kaggle's GPUs are free with a Kaggle account.</p></details>
-      <details><summary>Which computers does Studio run on?</summary><p>Windows 10 and 11, macOS and Linux. To make clips on your own machine you need an NVIDIA card with 4 GB of video memory or more; otherwise use Kaggle.</p></details>
+      <details open><summary>What does it cost?</summary><p>Nothing. Ecto and Ecto Studio are open source under Apache-2.0. Kaggle's GPUs are free with a phone-verified Kaggle account.</p></details>
+      <details><summary>Which computers does Studio run on?</summary><p>The app runs on Windows 10 and 11, macOS 11 or newer and Linux, and makes clips on Kaggle's free GPUs from any of them. Making clips on your own computer needs an NVIDIA card with 4 GB of video memory or more, on Linux or on Windows through WSL2, with the Ecto engine installed (one command, see the docs). Native Windows and Macs make clips through Kaggle.</p></details>
       <details><summary>Which models does it use?</summary><p>Wan 2.1 1.3B for new clips, and Wan 2.1 VACE for removing, adding and extending. Both run on a free Kaggle GPU.</p></details>
-      <details><summary>How long can a clip be?</summary><p>Up to about 10 seconds in one go, and you can keep making it longer two seconds at a time.</p></details>
-      <details><summary>Who can see my prompts and clips?</summary><p>On your own computer, nobody. Through Kaggle, they're encrypted with your link code before they leave your computer, and the relay deletes them after 24 hours. Keep the code private, or store it in Kaggle Secrets.</p></details>
+      <details><summary>How long can a clip be?</summary><p>1 to 10 seconds in one go, and you can make it longer a few seconds at a time with Longer.</p></details>
+      <details><summary>Who can see my prompts and clips?</summary><p>On your own computer, nobody. Through Kaggle, they are encrypted with your link code (AES-256-GCM) before they leave your computer; the relay only stores ciphertext and deletes it after 24 hours. They are decrypted inside your Kaggle notebook, so Kaggle's own terms apply there. Keep the code private, or store it in Kaggle Secrets.</p></details>
+      <details><summary>How does Ecto compare with ComfyUI and WanGP?</summary><p>ComfyUI is a node editor for building your own workflows; WanGP is a web app for many models on low-VRAM cards. Ecto is a desktop app plus an engine focused on speed on cheap GPUs (measured on Tesla T4s), a free Kaggle option for people without a GPU, and versions of one clip. Use whichever fits; they run the same open models.</p></details>
       <details><summary>Does it update itself?</summary><p>Yes. Studio checks for new versions, downloads them in the background and checks each one's signature before it installs.</p></details>
     </div>
   </div>
@@ -226,11 +227,11 @@
 <section class="close" id="get" aria-labelledby="get-h">
   <div class="wrap close__in">
     <h2 id="get-h">Make your first clip tonight</h2>
-    <p>Free for Windows, macOS and Linux. No account needed.</p>
+    <p>Free for Windows, macOS and Linux. No sign-up with us; Kaggle's free GPUs need a Kaggle account.</p>
     <div class="dl">
-      <a class="dlb" href="/download"><b>Windows</b><small>10 and 11 · installer</small></a>
-      <a class="dlb" href="/download"><b>macOS</b><small>Apple silicon and Intel</small></a>
-      <a class="dlb" href="/download"><b>Linux</b><small>AppImage and .deb</small></a>
+      <a class="dlb" href="/download"><b>Windows</b><small>10 and 11 · clips on Kaggle</small></a>
+      <a class="dlb" href="/download"><b>macOS</b><small>Apple silicon and Intel · clips on Kaggle</small></a>
+      <a class="dlb" href="/download"><b>Linux</b><small>Kaggle or your NVIDIA card</small></a>
     </div>
     <p class="fine">Or install the engine: <code>git clone https://github.com/SVJSimplify/Ecto-Inference-Engine</code> · <a href="/docs#install">install guide</a></p>
   </div>

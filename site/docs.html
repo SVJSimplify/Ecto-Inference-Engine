@@ -3,22 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ecto docs: install, make AI video on a 4 GB GPU or Kaggle, presets and API</title>
-<meta name="description" content="How to install Ecto and Ecto Studio, make your first AI video clip with Wan 2.1, run on 4 GB cards or a free Kaggle GPU, edit clips, use two GPUs and the HTTP job API, and fix common errors.">
+<title>Ecto docs: install, Kaggle, 4 GB GPUs, presets and API</title>
+<meta name="description" content="Install Ecto, make AI video with Wan 2.1 on a 4 GB GPU or a free Kaggle GPU, edit clips, use two GPUs and the job API, and fix common errors.">
 <link rel="canonical" href="https://ecto-mu.vercel.app/docs">
 <meta name="robots" content="index, follow, max-image-preview:large">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Ecto">
 <meta property="og:url" content="https://ecto-mu.vercel.app/docs">
-<meta property="og:title" content="Ecto docs: install, make AI video on a 4 GB GPU or Kaggle, presets and API">
-<meta property="og:description" content="How to install Ecto and Ecto Studio, make your first AI video clip with Wan 2.1, run on 4 GB cards or a free Kaggle GPU, edit clips, use two GPUs and the HTTP job API, and fix common errors.">
+<meta property="og:title" content="Ecto docs: install, Kaggle, 4 GB GPUs, presets and API">
+<meta property="og:description" content="Install Ecto, make AI video with Wan 2.1 on a 4 GB GPU or a free Kaggle GPU, edit clips, use two GPUs and the job API, and fix common errors.">
 <meta property="og:image" content="https://ecto-mu.vercel.app/share.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Ecto Studio making an AI video clip of a lake at dawn">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Ecto docs: install, make AI video on a 4 GB GPU or Kaggle, presets and API">
-<meta name="twitter:description" content="How to install Ecto and Ecto Studio, make your first AI video clip with Wan 2.1, run on 4 GB cards or a free Kaggle GPU, edit clips, use two GPUs and the HTTP job API, and fix common errors.">
+<meta name="twitter:title" content="Ecto docs: install, Kaggle, 4 GB GPUs, presets and API">
+<meta name="twitter:description" content="Install Ecto, make AI video with Wan 2.1 on a 4 GB GPU or a free Kaggle GPU, edit clips, use two GPUs and the job API, and fix common errors.">
 <meta name="twitter:image" content="https://ecto-mu.vercel.app/share.jpg">
 <script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Ecto documentation", "about": "Ecto Studio and the Ecto video inference engine", "url": "https://ecto-mu.vercel.app/docs", "author": {"@type": "Organization", "name": "Ecto"}}</script>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
@@ -118,7 +118,7 @@ html { scroll-padding-top: 96px; }
       <div class="nav__item"><a class="nav__link" href="./#edit">Editing</a></div>
       <div class="nav__item"><a class="nav__link" href="./#kaggle">Free GPU</a></div>
       <div class="nav__item"><a class="nav__link" href="./#speed">Speed</a></div>
-      <div class="nav__item"><a class="nav__link" href="docs" aria-current="page">Docs</a></div>
+      <div class="nav__item"><a class="nav__link" href="/docs" aria-current="page">Docs</a></div>
     </nav>
     <div class="nav__actions">
       <a class="gh-star" href="https://github.com/SVJSimplify/Ecto-Inference-Engine" aria-label="Star Ecto on GitHub"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span data-gh-stars>Star</span></a>
@@ -202,7 +202,7 @@ ecto serve --workers auto                         # Ecto Studio and the job API<
 
     <section id="studio">
       <h2>Ecto Studio</h2>
-      <p>Studio is the desktop app for Windows, macOS and Linux. It installs the engine for you and makes clips on this computer, or on a free Kaggle GPU.</p>
+      <p>Studio is the desktop app for Windows, macOS and Linux (version 0.1, an early release). It makes clips on a free Kaggle GPU from any of them. To make clips on this computer instead you need an NVIDIA card and the engine installed with the command above, on Linux or WSL2; native Windows and Macs use Kaggle. <a href="/download">Download Studio</a>.</p>
       <ul>
         <li><strong>Create:</strong> describe the clip, pick a style (Draft, Fast, Good, Best), a shape (wide, tall, square), a size from 360p to 1080p and a length from 1 to 10 seconds. A live preview sharpens step by step, and Stop works at any moment.</li>
         <li><strong>Library:</strong> every clip you made, searchable, kept on your computer.</li>
