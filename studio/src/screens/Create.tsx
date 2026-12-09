@@ -102,6 +102,9 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
     const req: JobRequest = { prompt: text, preset: style, seconds, ...shapeRequest(shape, size) };
     if (editing?.output) {
       req.init_video = editing.remote_output ?? editing.output;
+      req.source_id = editing.id;
+      // The box holds the change ("at night", "no people"): keep the original scene and add it.
+      req.prompt = `${editing.request.prompt}. ${text}`;
       req.init_strength = 0.6;
     }
     submit(req).then((ok) => {

@@ -4310,7 +4310,8 @@ class WanSequenceParallel:
             p = next(rep.parameters())
             dim = int(rep.scale_shift_table.shape[-1])
             head = dim // int(rep.attn1.heads)
-            dev, dt = self.dev2, p.dtype
+            # Compute dtype comes from a linear layer: some small tables (scale_shift_table) stay float32.
+            dev, dt = self.dev2, getattr(getattr(getattr(rep, "attn1", None), "to_q", None), "weight", p).dtype
             with self.torch.inference_mode():
                 h = self.torch.zeros(1, tokens, dim, device=dev, dtype=dt)
                 enc = self.torch.zeros(1, 64, dim, device=dev, dtype=dt)
@@ -7140,6 +7141,13 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 raise ValueError(f"unknown argument(s): {', '.join(unknown)}")
             for k, v in req.items():
                 setattr(job_args, k.replace("-", "_"), v)
+            for k in ("init_video", "decode_latents"):
+                src = getattr(job_args, k, "") if k in {x.replace("-", "_") for x in req} else ""
+                if src and not Path(str(src)).exists():
+                    raise ValueError(
+                        f"The clip this job starts from is no longer on this machine ({Path(str(src)).name}). "
+                        "If this is a new Kaggle session, make the clip again first."
+                    )
             if "preset" in req:
                 apply_preset(job_args, sys.argv[1:] + [f"--{k.replace('_', '-')}" for k in req if k != "preset"])
             if getattr(job_args, "_neg_auto", False) and not any(k.replace("-", "_") == "negative_prompt" for k in req):

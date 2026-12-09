@@ -71,12 +71,28 @@ async function publish(topic: string, payload: unknown) {
   if (!r.ok) throw new Error(`The relay refused the message (${r.status}). Check your internet connection.`);
 }
 
-export function relaySubmit(req: JobRequest): Promise<Job> {
+async function upload(topic: string, blob: Blob, name: string): Promise<string> {
+  const r = await fetch(`${RELAY}/${topic}`, { method: "PUT", body: blob, headers: { Filename: name } });
+  if (!r.ok) throw new Error(`Could not send the earlier clip to Kaggle (${r.status}).`);
+  return (await r.json()).attachment.url as string;
+}
+
+export async function relaySubmit(req: JobRequest): Promise<Job> {
   const code = linkCode();
-  if (!code) return Promise.reject(new Error("Kaggle isn't linked. Link it in Settings."));
+  if (!code) throw new Error("Kaggle isn't linked. Link it in Settings.");
+  const { inT } = topics(code);
   const id = `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  // Edits and Sharpen start from an earlier clip. Attach this computer's copy, in case Kaggle no longer has it.
+  const files: Record<string, string> = {};
+  if (req.source_id) {
+    const clip = req.init_video ? await getClip(req.source_id) : null;
+    if (clip) files.init_video = await upload(inT, clip, `${id}-source.mp4`);
+    const lat = req.decode_latents ? await getClip(`${req.source_id}.latents`) : null;
+    if (lat) files.decode_latents = await upload(inT, lat, `${id}-source.latents.pt`);
+  }
   const job: Job = { id, status: "queued", request: req, stage: "sending to Kaggle", created_ms: Date.now() };
-  return publish(topics(code).inT, { t: "job", id, request: req }).then(() => job);
+  await publish(inT, { t: "job", id, request: req, files });
+  return job;
 }
 
 export function relayCancel(id: string): Promise<void> {
@@ -156,6 +172,12 @@ export function useRelay(enabled: boolean, linkKey: number) {
         case "done": {
           const url = msg.url as string;
           upsert({ id, status: "done", stage: null, output: url, remote_output: msg.path as string, metrics: msg.metrics as Job["metrics"], finished_ms: at || Date.now() });
+          const latUrl = msg.latents_url as string | undefined;
+          if (latUrl)
+            fetch(latUrl)
+              .then((r) => (r.ok ? r.blob() : Promise.reject()))
+              .then((blob) => putClip(`${id}.latents`, blob))
+              .catch(() => {});
           fetch(url)
             .then((r) => (r.ok ? r.blob() : Promise.reject()))
             .then(async (blob) => {

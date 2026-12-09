@@ -42,6 +42,8 @@ export interface JobRequest {
   decode_latents?: string;
   vae?: string;
   preview?: boolean;
+  /** The earlier clip an edit or Sharpen starts from (app-side only; never sent to the engine). */
+  source_id?: string;
 }
 
 export interface Job {
@@ -103,7 +105,8 @@ export const api = {
   health: () => call<unknown>("/v1/ecto/health"),
   profile: () => call<Profile>("/v1/ecto/profile"),
   jobs: async () => (await call<{ jobs: Job[] }>("/v1/video/jobs")).jobs ?? [],
-  submit: (req: JobRequest) => call<Job>("/v1/video/jobs", { method: "POST", body: JSON.stringify(req) }),
+  submit: ({ source_id: _drop, ...req }: JobRequest) =>
+    call<Job>("/v1/video/jobs", { method: "POST", body: JSON.stringify(req) }),
   cancel: (id: string) => call<Job>(`/v1/video/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
 };
 
@@ -155,7 +158,7 @@ export function applyFix(job: Job, fix: Fix): JobRequest {
   const m = metricsOf(job);
   const c = fix.change;
   if (c.sharpen && m.latents_path) {
-    return { prompt: r.prompt, decode_latents: m.latents_path, vae: c.sharpen };
+    return { prompt: r.prompt, decode_latents: m.latents_path, vae: c.sharpen, source_id: job.id };
   }
   const next: JobRequest = { prompt: r.prompt, preset: r.preset, size: r.size, seconds: r.seconds, preview: true };
   if (c.prompt_add) next.prompt = `${r.prompt}, ${c.prompt_add}`;
@@ -168,5 +171,5 @@ export function applyFix(job: Job, fix: Fix): JobRequest {
 /** Sharpen: decode the saved draft again with the better decoder. Same scene, no new render. */
 export function sharpenRequest(job: Job): JobRequest | null {
   const lat = metricsOf(job).latents_path;
-  return lat ? { prompt: job.request.prompt, decode_latents: lat, vae: "full" } : null;
+  return lat ? { prompt: job.request.prompt, decode_latents: lat, vae: "full", source_id: job.id } : null;
 }

@@ -130,7 +130,15 @@ def on_engine_job(j):
             try:
                 say(f"Clip {app} done, sending it to your app...")
                 url = send_file(engine_file(j["output"]), f"{app}.mp4")
-                send({"t": "done", "id": app, "url": url, "path": j["output"], "metrics": small_metrics(j.get("metrics"))})
+                metrics = small_metrics(j.get("metrics"))
+                lat, lat_url = metrics.get("latents_path"), None
+                if lat and os.path.exists(lat):  # keep Sharpen possible after this Kaggle session ends
+                    try:
+                        with open(lat, "rb") as f:
+                            lat_url = send_file(f.read(), f"{app}.latents.pt")
+                    except Exception as e:
+                        say(f"Draft for Sharpen not sent: {e}")
+                send({"t": "done", "id": app, "url": url, "path": j["output"], "latents_url": lat_url, "metrics": metrics})
                 say(f"Sent {app}.")
             except Exception as e:
                 send({"t": "error", "id": app, "error": str(e)})
@@ -169,6 +177,23 @@ def handle(msg):
                 return  # already running (replayed message)
         req = dict(msg.get("request") or {})
         req.update(json.loads(os.environ.get("ECTO_WORKER_OVERRIDE", "{}")))  # testing: force small settings
+        req.pop("source_id", None)
+        # Edits and Sharpen start from an earlier clip. If that file isn't here (a new Kaggle session), the app
+        # attached its own saved copy: download it.
+        for field, url in (msg.get("files") or {}).items():
+            path = req.get(field)
+            if path and os.path.exists(path):
+                continue
+            try:
+                os.makedirs(os.path.expanduser("~/.ecto/inputs"), exist_ok=True)
+                ext = ".latents.pt" if field == "decode_latents" else ".mp4"
+                dest = os.path.expanduser(f"~/.ecto/inputs/{app}-{field}{ext}")
+                with open(dest, "wb") as f:
+                    f.write(http(url, timeout=180))
+                req[field] = dest
+            except Exception as e:
+                send({"t": "error", "id": app, "error": f"Could not get the earlier clip from your app: {e}"})
+                return
         try:
             job = json.loads(http(f"{ENGINE}/v1/video/jobs", json.dumps(req).encode(), "POST", {"Content-Type": "application/json"}))
         except urllib.error.HTTPError as e:
@@ -180,6 +205,10 @@ def handle(msg):
         with lock:
             jobs[job["id"]] = {"app": app}
             by_app[app] = job["id"]
+        if req.get("decode_latents"):
+            say(f"Sharpen {app}: re-decoding the draft with the full decoder")
+            send({"t": "queued", "id": app})
+            return
         shape = req.get("size") or (f"{req.get('width')}x{req.get('height')}" if req.get("width") else "default size")
         say(f"New clip {app}: {req.get('prompt', '')[:60]}  [{req.get('preset', 'default')}, {shape}, {req.get('seconds', '?')} s]")
         send({"t": "queued", "id": app})
