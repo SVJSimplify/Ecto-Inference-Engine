@@ -292,13 +292,14 @@ curl -N localhost:7432/v1/video/events</code></pre></div>
 
     <section id="kaggle-studio">
       <h2>Kaggle as your GPU</h2>
-      <p>Studio can send its clips to a Kaggle notebook (two free T4s, about 30 GPU hours a week). Nothing needs a public address: the app and the notebook pass jobs and finished clips through a private relay channel.</p>
+      <p>Studio can send its clips to a Kaggle notebook (two free T4s, about 30 GPU hours a week). Nothing needs a public address: the app and the notebook pass jobs and finished clips through the Ecto relay, end-to-end encrypted with your link code. The relay can't read prompts or clips and deletes everything after 24 hours.</p>
       <ol>
         <li>In Studio, open Settings, then Kaggle, and press <strong>Link Kaggle</strong>. Studio shows a cell with your private link code.</li>
         <li>In a Kaggle notebook with GPU T4 x2 and Internet on, run that cell and leave it running. It looks like this:</li>
       </ol>
-      <div class="code"><pre><code>!cd ~/.ecto/repo &amp;&amp; git fetch -q origin main &amp;&amp; git reset -q --hard origin/main &amp;&amp; ECTO_LINK=your-code bash bench/kaggle_studio.sh</code></pre></div>
-      <p>Studio's top bar then shows <em>Kaggle · Tesla T4</em>. Make clips as usual: they are made on Kaggle, sent back, and saved on your computer. Edits work across Kaggle sessions, because Studio sends its own copy of the clip along. The code works like a password: keep the cell private. The first clip of a session downloads the models; after that the model stays loaded between clips.</p>
+      <div class="code"><pre><code>!curl -fsSL https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main/bench/kaggle_go.sh | ECTO_LINK=your-code bash</code></pre></div>
+      <p>The same cell works in a new session (it installs Ecto first, about 5 minutes) and in a running one (it updates and starts). To keep the code out of the notebook, add a Kaggle Secret named <code>ECTO_LINK</code> (Add-ons, then Secrets) and leave <code>ECTO_LINK=your-code</code> out of the cell. Studio offers both versions in Settings.</p>
+      <p>Studio then shows <em>Connected</em> and the top bar shows <em>Kaggle · Tesla T4</em>. Stopping the cell tells Studio right away; switching Studio to This computer, unlinking or closing it tells Kaggle, which stops your clips. If either side goes quiet, the other notices within 45 seconds. Clips sent to or from Kaggle can be up to 50 MB. Make clips as usual: they are made on Kaggle, sent back, and saved on your computer. Edits work across Kaggle sessions, because Studio sends its own copy of the clip along. The code works like a password: keep the cell private. The first clip of a session downloads the models; after that the model stays loaded between clips.</p>
     </section>
 
     <section id="troubleshooting">

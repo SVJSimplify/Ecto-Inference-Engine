@@ -139,7 +139,7 @@
       <p class="sub">Kaggle gives every account about 30 GPU hours a week. Studio links to it in one cell, sends your requests there and brings the clips back to your computer.</p>
       <ol class="steps">
         <li><b>Link</b><span>In Studio, open Settings and press Link Kaggle.</span></li>
-        <li><b>Run one cell</b><span>Paste the cell into a Kaggle notebook with GPU T4 ×2 on, and leave it running.</span></li>
+        <li><b>Run one cell</b><span>Paste the cell into a Kaggle notebook with GPU T4 ×2 and Internet on. It installs Ecto the first time. Leave it running.</span></li>
         <li><b>Make clips</b><span>Studio shows when Kaggle is ready. Clips arrive on your computer as they finish.</span></li>
       </ol>
       <p class="note"><span class="lock" aria-hidden="true">🔒</span> End-to-end encrypted with your link code. The relay in between can't read your prompts or clips and deletes them after 24 hours.</p>
@@ -150,10 +150,10 @@
       <div class="node node--mid"><b>Relay</b><small>sees only ciphertext</small></div>
       <div class="wire wire--back"><i></i><span>encrypted clip</span></div>
       <div class="node node--gpu"><b>Kaggle notebook</b><small>2× Tesla T4 · 15 GB each</small></div>
-      <pre class="cellcode"><span class="c"># Studio gives you this cell. Code in Kaggle Secrets.</span>
-!cd ~/.ecto/repo &amp;&amp; git fetch -q origin main \
-  &amp;&amp; git reset -q --hard origin/main \
-  &amp;&amp; bash bench/kaggle_studio.sh</pre>
+      <pre class="cellcode"><span class="c"># the whole setup: one cell, code kept in Kaggle Secrets</span>
+!curl -fsSL https://raw.githubusercontent.com/\
+SVJSimplify/Ecto-Inference-Engine/main/\
+bench/kaggle_go.sh | bash</pre>
     </div>
   </div>
 </section>
