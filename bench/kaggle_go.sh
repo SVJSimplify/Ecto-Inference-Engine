@@ -10,7 +10,10 @@ main() {
   local repo="$HOME/.ecto/repo" raw="https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main"
   if [ ! -d "$repo/.git" ] || ! command -v cargo >/dev/null 2>&1 || ! command -v ecto >/dev/null 2>&1; then
     echo "New Kaggle session: installing Ecto (about 5 minutes, once per session)..."
-    curl -fsSL "$raw/install.sh" | bash </dev/null || { echo "Install failed (see above). Is Internet on in the notebook settings?"; exit 1; }
+    local inst; inst=$(mktemp)
+    curl -fsSL "$raw/install.sh" -o "$inst" || { echo "Couldn't download the installer. Is Internet on in the notebook settings?"; exit 1; }
+    bash "$inst" </dev/null || { echo "Install failed (see above)."; exit 1; }
+    rm -f "$inst"
   elif ! { git -C "$repo" fetch -q --depth 1 origin main && git -C "$repo" reset -q --hard FETCH_HEAD; }; then
     echo "Could not update Ecto; using the copy already here."
   fi
