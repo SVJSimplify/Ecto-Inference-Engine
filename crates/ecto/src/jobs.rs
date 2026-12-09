@@ -450,6 +450,17 @@ impl JobManager {
                         finished = true;
                     }
                     WorkerMsg::Log(l) => {
+                        // Full log per job (the live view keeps only the last lines): ~/.ecto/jobs/<id>.log
+                        {
+                            use std::io::Write;
+                            if let Ok(mut f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(self.jobs_dir.join(format!("{}.log", id)))
+                            {
+                                let _ = writeln!(f, "{}", l);
+                            }
+                        }
                         self.update(&id, "log", |j| {
                             j.log_tail.push(l);
                             let n = j.log_tail.len();

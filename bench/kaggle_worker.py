@@ -99,14 +99,16 @@ def on_engine_job(j):
         return
     app = st["app"]
     status = j.get("status")
-    # Show the engine's own messages in the cell, so loading, downloads and errors are visible here.
-    tail = j.get("log_tail") or []
-    last = st.get("last_log")
-    start = (len(tail) - 1 - tail[::-1].index(last)) + 1 if last in tail else 0
-    for line in tail[start:]:
-        print("   " + line[:220], flush=True)
-    if tail:
-        st["last_log"] = tail[-1]
+    # Show every engine message in the cell (from the job's full log file, so nothing is skipped).
+    logf = os.path.expanduser(f"~/.ecto/jobs/{eid}.log")
+    try:
+        with open(logf, encoding="utf-8", errors="replace") as f:
+            f.seek(st.get("log_pos", 0))
+            for line in f:
+                print("   " + line.rstrip()[:240], flush=True)
+            st["log_pos"] = f.tell()
+    except OSError:
+        pass
     if status == "running":
         step, total = j.get("step"), j.get("total_steps")
         if step != st.get("step") or j.get("stage") != st.get("stage"):
@@ -206,6 +208,10 @@ def hello():
 
 
 def gpu_line():
+    if not os.path.exists("/usr/bin/nvidia-smi") and not any(
+        os.path.exists(os.path.join(d, "nvidia-smi")) for d in os.environ.get("PATH", "").split(":")
+    ):
+        return "no GPU found: turn on a GPU accelerator in the notebook settings"
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
@@ -213,7 +219,7 @@ def gpu_line():
         ).stdout.strip()
         return " | ".join(f"GPU{p[0]} {p[1].strip()}% {int(p[2]) / 1024:.1f} GB" for p in (l.split(",") for l in out.splitlines()))
     except Exception:
-        return "nvidia-smi not available: is a GPU accelerator turned on for this notebook?"
+        return "(GPU status unavailable right now)"
 
 
 def heartbeat():

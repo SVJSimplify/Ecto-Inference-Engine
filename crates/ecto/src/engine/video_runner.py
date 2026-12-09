@@ -5782,6 +5782,10 @@ def write_video(frames_u8, out_path: str, fps: int, pil_image_mod, prefer_nvenc:
     h, w, _ = frames_u8[0].shape
     w_even, h_even = w - (w % 2), h - (h % 2)
     ffmpeg_bin = resolve_ffmpeg_bin()
+    # The GPU video encoder needs a little free GPU memory for its own context; PyTorch's cache can hold it all.
+    _torch = sys.modules.get("torch")
+    if prefer_nvenc and _torch is not None and _torch.cuda.is_available():
+        _torch.cuda.empty_cache()
     if ffmpeg_bin and out.suffix.lower() in (".mp4", ".mov", ".webm", ".mkv"):
         use_nvenc = prefer_nvenc and out.suffix.lower() == ".mp4" and has_nvenc(ffmpeg_bin)
         codec_args = (
