@@ -900,7 +900,11 @@ def serve_cancel_requested() -> bool:
 
 
 def _serve_te_key(args, dtype):
-    return (str(args.model), str(dtype), getattr(args, "quantize", "off"))
+    # Wan 2.1 T2V and Wan 2.1 VACE ship the same umt5-xxl text encoder: share one loaded copy between them
+    # instead of holding two (about 11 GB each in RAM), which ran Kaggle out of memory on the first edit.
+    m = str(args.model).lower()
+    family = "wan2.1-umt5-xxl" if ("wan2.1" in m or "wan2_1" in m or "wan-2.1" in m) else str(args.model)
+    return (family, str(dtype), getattr(args, "quantize", "off"))
 
 
 def park_text_encoders(pipe, torch_mod):
@@ -2080,6 +2084,22 @@ def _move_pipeline_preserving_shards(pipe, target_device):
                 moved_any = True
     if not moved_any:
         pipe.to(target_device)
+
+
+def _ram_available_gb():
+    """Free RAM in GB (None if unknown). Reads /proc/meminfo so it needs no extra package."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1048576
+    except Exception:
+        pass
+    try:
+        import psutil
+        return psutil.virtual_memory().available / 1073741824
+    except Exception:
+        return None
 
 
 def _mem_debug_str(torch_mod) -> str:
@@ -6045,6 +6065,13 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         te_ids = sorted(f"{k}:{id(v)}" for k, v in ((reuse_te or skip_te) or {}).items()) if isinstance(reuse_te or skip_te, dict) else str(bool(skip_te))
         pipe_key = json.dumps([str(args.model), str(dtype), te_ids, bool(getattr(args, "local_files_only", False))])
     cached = SERVE_STATE.setdefault("pipe_cache", {}).get(pipe_key) if pipe_key else None
+    if cached is None and SERVE_STATE["pipe_cache"]:
+        # A different model: drop the spare copy of the old one before loading, or both (plus a new spare copy)
+        # sit in RAM at once and Kaggle kills the notebook for running out of memory.
+        SERVE_STATE["pipe_cache"] = {}
+        import gc
+        gc.collect()
+        log("Serve mode: switching models, freed the previous one from RAM.")
     if cached is not None:
         memo = {}
         for attr in TEXT_ENCODER_ATTRS:  # shared, never copied (they are big and never modified)
@@ -6062,6 +6089,10 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             local_files_only=getattr(args, "local_files_only", False),
             fast_shards=(mode == "ecto" and fast_shards_enabled),
         )
+        free_gb = _ram_available_gb()
+        if pipe_key and free_gb is not None and free_gb < 12:
+            log(f"Serve mode: only {free_gb:.0f} GB of RAM free, not keeping a spare copy of the model.")
+            pipe_key = None
         if pipe_key:
             try:
                 memo = {}
@@ -6075,7 +6106,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     if SERVE_STATE["active"] and not skip_te and te_key not in SERVE_STATE["te_cache"]:
         comps = {a: getattr(pipe, a) for a in TEXT_ENCODER_ATTRS if getattr(pipe, a, None) is not None}
         if comps:
-            SERVE_STATE["te_cache"][te_key] = comps
+            SERVE_STATE["te_cache"] = {te_key: comps}  # one text encoder kept at a time (they are 5-11 GB each)
     log(f"Stage 2/3: Pipeline loaded in {time.perf_counter() - t_load0:.1f}s ({_mem_debug_str(torch_mod)})")
     if getattr(args, "image", "") or int(getattr(args, "extend", 0) or 0) > 0 or getattr(args, "continue_video", "") or getattr(args, "vace_video", ""):
         pipe = to_conditioning_pipeline(pipe, diffusers_mod,
