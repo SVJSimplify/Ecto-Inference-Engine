@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import time
 import urllib.error
@@ -25,7 +26,7 @@ import urllib.request
 RELAY_URL = os.environ.get("ECTO_RELAY_URL", "https://dpfimpcrnazqaudwsbdj.supabase.co")
 RELAY_KEY = os.environ.get("ECTO_RELAY_KEY", "sb_publishable_4jQV2pr6uzxSfgFHX5BfRw_pVAnOGCZ")
 VERSION = "ecto-relay-v1"
-MAX_FILE = 100 * 1024 * 1024
+MAX_FILE = 50 * 1024 * 1024  # Supabase free plan: 50 MB per file
 
 
 def _aesgcm():
@@ -108,20 +109,20 @@ class Relay:
         return int(self._rpc("relay_head", {"p_channel": self.read_ch}) or 0)
 
     def poll(self, after: int):
-        """New messages after id `after`: list of (id, obj). Undecryptable messages are skipped."""
+        """New messages after id `after`: list of (id, obj, relay time). Undecryptable ones come as obj None."""
         rows = self._rpc("relay_poll", {"p_channel": self.read_ch, "p_after": after}, timeout=20) or []
         out = []
         for row in rows:
             try:
-                out.append((int(row["id"]), self.open(row["body"], self.read_ch)))
+                out.append((int(row["id"]), self.open(row["body"], self.read_ch), row.get("at")))
             except Exception:
-                out.append((int(row["id"]), None))  # not ours (wrong key or tampered): ignore
+                out.append((int(row["id"]), None, row.get("at")))  # not ours (wrong key or tampered): ignore
         return out
 
     # ---------------------------------------------------------------- files
     def put_file(self, data: bytes) -> str:
         if len(data) > MAX_FILE:
-            raise RelayError(f"file is {len(data) // (1024 * 1024)} MB; the relay takes up to 100 MB")
+            raise RelayError(f"file is {len(data) // (1024 * 1024)} MB; the relay takes up to 50 MB")
         path = f"{self.write_ch}/{secrets.token_urlsafe(18)}.bin"
         iv = secrets.token_bytes(12)
         blob = iv + self.gcm.encrypt(iv, data, f"file:{path}".encode())
@@ -137,7 +138,7 @@ class Relay:
         raise RelayError(f"upload failed: {last}")
 
     def get_file(self, path: str) -> bytes:
-        if not path or ".." in path or not path.endswith(".bin"):
+        if not re.fullmatch(r"[0-9a-f]{64}/[A-Za-z0-9_-]{16,80}\.bin", path or ""):
             raise RelayError("bad file path")
         blob = self._call(f"{RELAY_URL}/storage/v1/object/public/clips/{path}", None, "GET", timeout=300)
         return self.gcm.decrypt(blob[:12], blob[12:], f"file:{path}".encode())

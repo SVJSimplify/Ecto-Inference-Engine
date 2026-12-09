@@ -20,7 +20,7 @@ const VERSION = "ecto-relay-v1";
 const JOBS_KEY = "ecto.kaggleJobs";
 const BEAT_MS = 15_000;
 const GONE_MS = 45_000;
-const MAX_FILE = 100 * 1024 * 1024;
+const MAX_FILE = 50 * 1024 * 1024; // Supabase free plan: 50 MB per file
 
 function setting(key: string, fallback: string) {
   try {
@@ -136,8 +136,23 @@ async function sendMsg(link: Link, obj: Record<string, unknown>, keepalive = fal
   await rpc<number>("relay_send", { p_channel: link.inCh, p_body: body }, keepalive);
 }
 
+/** Send an already sealed message without awaiting anything first: the only kind that still leaves while the
+ *  window is closing (encryption is async, so a "bye" sealed on close would never be sent). */
+function sendSealedNow(link: Link, body: string) {
+  try {
+    void fetch(`${relayUrl()}/rest/v1/rpc/relay_send`, {
+      method: "POST",
+      headers: headers({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ p_channel: link.inCh, p_body: body }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    /* closing anyway: the worker notices the silence */
+  }
+}
+
 async function putFile(link: Link, blob: Blob): Promise<string> {
-  if (blob.size > MAX_FILE) throw new Error("This clip is over 100 MB, too big to send to Kaggle.");
+  if (blob.size > MAX_FILE) throw new Error("This clip is over 50 MB, too big to send to Kaggle.");
   const path = `${link.inCh}/${randomName()}.bin`;
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(
@@ -209,12 +224,17 @@ function saveJobs(jobs: Map<string, Job>) {
 const cursorKey = (ch: string) => `ecto.relayCursor.${ch.slice(0, 16)}`;
 
 // ---------------------------------------------------------------- public API
-let current: { link: Link; online: boolean } | null = null;
+let current: { link: Link; online: boolean; connecting: boolean } | null = null;
 
 export async function relaySubmit(req: JobRequest): Promise<Job> {
   const code = linkCode();
   if (!code) throw new Error("Kaggle isn't linked. Link it in Settings.");
-  if (current && !current.online) throw new Error("Kaggle is offline. Run the Ecto cell in your notebook, then try again.");
+  if (current && !current.online)
+    throw new Error(
+      current.connecting
+        ? "Still connecting to Kaggle. Make sure the Ecto cell is running in your notebook, then try again."
+        : "Kaggle is offline. Run the Ecto cell in your notebook, then try again.",
+    );
   const link = await deriveLink(code);
   const id = `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   // Edits start from an earlier clip: attach this computer's copy, in case Kaggle no longer has it.
@@ -292,7 +312,19 @@ export function useRelay(enabled: boolean, linkKey: number) {
     (async () => {
       const link = await deriveLink(code);
       if (stopped) return;
-      current = { link, online: false };
+      current = { link, online: false, connecting: true };
+      // Messages up to the current head are history (catch-up); only later ones say the notebook is live now.
+      // Uses the relay's message order, not clocks, so a computer with a wrong clock still connects.
+      let liveFrom = Number.MAX_SAFE_INTEGER;
+      for (let i = 0; i < 3 && liveFrom === Number.MAX_SAFE_INTEGER && !stopped; i++) {
+        try {
+          liveFrom = Number(await rpc<number>("relay_head", { p_channel: link.outCh })) || 0;
+        } catch (e) {
+          setRelayError(e instanceof Error ? e.message : String(e));
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      }
+      if (liveFrom === Number.MAX_SAFE_INTEGER) liveFrom = 0;
       let after = 0;
       try {
         after = Number(localStorage.getItem(cursorKey(link.outCh)) || 0);
@@ -300,15 +332,16 @@ export function useRelay(enabled: boolean, linkKey: number) {
         /* start from the beginning (the last 24 hours) */
       }
 
-      const handle = async (msg: Record<string, unknown>, rowAt: number) => {
+      const missing = new Map<string, number>(); // job id -> live hellos in a row that didn't list it
+      const handle = async (msg: Record<string, unknown>, rowAt: number, live: boolean) => {
         const id = msg.id as string;
-        const live = Date.now() - rowAt < 60_000;
         switch (msg.t) {
           case "hello":
             // Only a live hello counts: replayed ones are history.
             if (live) {
               setLastHello(Date.now());
               setBye(false);
+              if (Array.isArray(msg.jobs)) lostJobs(msg.jobs as string[]);
             }
             setProfile({ gpu: (msg.gpu as string) ?? undefined, gpus: msg.gpus as number, vram_gb: msg.vram_gb as number });
             break;
@@ -360,6 +393,32 @@ export function useRelay(enabled: boolean, linkKey: number) {
         }
       };
 
+      // A clip the notebook doesn't list in two check-ins in a row is gone (the notebook restarted mid-clip).
+      const lostJobs = (theirs: string[]) => {
+        const have = new Set(theirs);
+        setJobs((prev) => {
+          let next: Map<string, Job> | null = null;
+          for (const j of prev.values()) {
+            const waiting = (j.status === "queued" || j.status === "running") && !j.remote_output;
+            if (!waiting || have.has(j.id)) {
+              missing.delete(j.id);
+              continue;
+            }
+            const n = (missing.get(j.id) ?? 0) + 1;
+            missing.set(j.id, n);
+            if (n >= 2) {
+              next ??= new Map(prev);
+              next.set(j.id, { ...j, status: "error", stage: null, preview: null,
+                error: "Kaggle lost this clip (the notebook restarted or was stopped). Try again.", finished_ms: Date.now() });
+              missing.delete(j.id);
+            }
+          }
+          if (!next) return prev;
+          saveJobs(next);
+          return next;
+        });
+      };
+
       const poll = async () => {
         if (stopped) return;
         try {
@@ -367,7 +426,7 @@ export function useRelay(enabled: boolean, linkKey: number) {
           for (const row of rows ?? []) {
             after = Math.max(after, row.id);
             const msg = await openMsg(link, row.body, link.outCh);
-            if (msg) await handle(msg, Date.parse(row.at) || Date.now());
+            if (msg) await handle(msg, Date.parse(row.at) || Date.now(), row.id > liveFrom);
           }
           try {
             localStorage.setItem(cursorKey(link.outCh), String(after));
@@ -381,12 +440,28 @@ export function useRelay(enabled: boolean, linkKey: number) {
         if (!stopped) timer = window.setTimeout(poll, document.hidden ? 4000 : 1000);
       };
 
+      const sealBye = async () => {
+        byeBody = await seal(link, { t: "bye", ts: Date.now() }, link.inCh).catch(() => byeBody);
+      };
+      await sealBye();
+      setRelayError("");
+      current.connecting = true;
       await sendMsg(link, { t: "ping" }).catch(() => {}); // the worker answers right away if it's running
       poll();
-      beat = window.setInterval(() => sendMsg(link, { t: "hello" }).catch(() => {}), BEAT_MS);
+      beat = window.setInterval(() => {
+        sendMsg(link, { t: "hello" }).catch(() => {});
+        void sealBye();
+      }, BEAT_MS);
+      window.setTimeout(() => {
+        if (current) current.connecting = false;
+      }, GONE_MS);
     })();
 
-    const onUnload = () => void relayBye(code);
+    let byeBody = "";
+    const onUnload = () => {
+      const link = current?.link;
+      if (link && byeBody) sendSealedNow(link, byeBody);
+    };
     window.addEventListener("beforeunload", onUnload);
     const tick = window.setInterval(() => setNow(Date.now()), 3000);
     return () => {
@@ -400,7 +475,10 @@ export function useRelay(enabled: boolean, linkKey: number) {
   }, [enabled, linkKey, upsert]);
 
   const alive = !bye && now - lastHello < GONE_MS && lastHello > 0;
-  if (current) current.online = alive;
+  if (current) {
+    current.online = alive;
+    if (alive || bye) current.connecting = false;
+  }
   const status: EngineStatus = alive ? "ready" : lastHello || bye ? "down" : "connecting";
   return { status, profile, jobs, upsert, lastHello, relayError, stoppedByKaggle: bye };
 }

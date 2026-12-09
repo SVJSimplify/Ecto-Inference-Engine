@@ -25,7 +25,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http: https:; img-src 'self' data: http: https:; media-src 'self' http: https: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http: https:; img-src 'self' data: blob: http: https:; media-src 'self' http: https: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
     }
   },
   "bundle": {
@@ -87,7 +87,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERFOUY2M0I1NUUyMDQzMjkKUldRcFF5QmV0V09mM2xIUHFOUnR2emZNQzA0NmxkUXAxUVlHQTc3d3RVZHpXVXRBYW1IdmxGOUUK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA3RTBEQzYzNUUzRDQ3MTAKUldRUVJ6MWVZOXpnQjRyMU82V0RySExlWUJ3ZzU1YVI2V3QxY0h2ME9UR3BvVWV4OHJOOXBVWi8K",
       "endpoints": [
         "https://github.com/SVJSimplify/Ecto-Inference-Engine/releases/latest/download/latest.json"
       ],

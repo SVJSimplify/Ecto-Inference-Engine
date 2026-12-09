@@ -3,17 +3,22 @@
 # Starts the engine and a worker that stays running: it picks up the clips you ask for in the app,
 # makes them here and sends them back. No tunnel or address: both sides only make outgoing connections
 # to the Ecto relay, on private end-to-end encrypted channels derived from your link code. Leave it running.
+# Usually started by bench/kaggle_go.sh (the cell Studio shows), which installs or updates Ecto first.
 # Usage: ECTO_LINK=<code from Studio > Settings > Kaggle> bash bench/kaggle_studio.sh
 set -uo pipefail
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 REPO="$HOME/.ecto/repo"
+# Same build folder and revision file as install.sh, so a fresh install isn't built a second time.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.ecto/target}"
+REV_FILE="$HOME/.ecto/last_rust_rev"
+[ -d "$REPO/.git" ] || { echo "Ecto isn't installed in this session. Use the cell from Studio > Settings > Kaggle."; exit 1; }
 # Rebuild the engine when the code changed (the app needs the newest server). Incremental: about a minute.
 if command -v cargo >/dev/null 2>&1; then
   rev=$(git -C "$REPO" rev-parse HEAD 2>/dev/null)
-  if [ "$rev" != "$(cat "$HOME/.ecto/.studio_rev" 2>/dev/null)" ] || ! command -v ecto >/dev/null 2>&1; then
+  if [ "$rev" != "$(cat "$REV_FILE" 2>/dev/null)" ] || ! command -v ecto >/dev/null 2>&1; then
     echo "Updating the engine (about a minute)..."
     if cargo install -q --path "$REPO" --force; then
-      echo "$rev" > "$HOME/.ecto/.studio_rev"
+      echo "$rev" > "$REV_FILE"
       [ -w /usr/local/bin ] && ln -sf "$HOME/.cargo/bin/ecto" /usr/local/bin/ecto
     else
       echo "Engine update failed; using the installed one."

@@ -52,8 +52,10 @@ export function setTarget(t: Target) {
 }
 
 /** The cell when the code is kept in a Kaggle Secret named ECTO_LINK. */
-export const kaggleSecretCell =
-  "!cd ~/.ecto/repo && git fetch -q origin main && git reset -q --hard origin/main && bash bench/kaggle_studio.sh";
+// One cell for a fresh Kaggle session or a running one: bench/kaggle_go.sh installs Ecto if the session doesn't
+// have it yet (Kaggle wipes it on restart), otherwise updates it, then starts the worker.
+const GO = "!curl -fsSL https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main/bench/kaggle_go.sh";
+export const kaggleSecretCell = `${GO} | bash`;
 
 export const kaggleCell = (code: string) =>
-  `!cd ~/.ecto/repo && git fetch -q origin main && git reset -q --hard origin/main && ECTO_LINK=${code} bash bench/kaggle_studio.sh`;
+  `${GO} | ECTO_LINK=${code} bash`;

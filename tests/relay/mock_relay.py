@@ -1,8 +1,10 @@
 """Local stand-in for the Ecto relay (Supabase): the three RPCs and the clips bucket. For tests only."""
-import json, threading, time
+import json, sys, threading, time
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
-PORT = 8798
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8798
+state = {"down": False}  # POST /__down and /__up simulate a relay outage
 msgs, files, lock = [], {}, threading.Lock()
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -17,13 +19,17 @@ class H(BaseHTTPRequestHandler):
         return self.rfile.read(int(self.headers.get("Content-Length", 0)))
     def do_POST(self):
         p = urlparse(self.path).path
+        if p in ("/__down", "/__up"):
+            self.body(); state["down"] = p == "/__down"; return self.reply(200, b"{}")
+        if state["down"]:
+            self.body(); return self.reply(503, b'{"message":"relay down"}')
         if p.startswith("/rest/v1/rpc/"):
             a = json.loads(self.body() or b"{}"); fn = p.rsplit("/", 1)[1]; ch = a.get("p_channel", "")
             if len(ch) != 64: return self.reply(400, b'{"message":"bad channel"}')
             with lock:
                 if fn == "relay_send":
                     if len(a["p_body"]) > 12000: return self.reply(400, b'{"message":"message too large"}')
-                    msgs.append({"id": len(msgs) + 1, "channel": ch, "body": a["p_body"], "at": time.time()}); return self.reply(200, str(len(msgs)).encode())
+                    msgs.append({"id": len(msgs) + 1, "channel": ch, "body": a["p_body"], "at": datetime.now(timezone.utc).isoformat()}); return self.reply(200, str(len(msgs)).encode())
                 if fn == "relay_poll":
                     rows = [{"id": m["id"], "body": m["body"], "at": m["at"]} for m in msgs if m["channel"] == ch and m["id"] > (a.get("p_after") or 0)][:200]
                     return self.reply(200, json.dumps(rows).encode())
@@ -35,6 +41,8 @@ class H(BaseHTTPRequestHandler):
         self.reply(404, b"{}")
     def do_GET(self):
         p = urlparse(self.path).path
+        if state["down"]:
+            return self.reply(503, b'{"message":"relay down"}')
         if p.startswith("/storage/v1/object/public/clips/"):
             d = files.get(p[len("/storage/v1/object/public/clips/"):])
             return self.reply(200, d, "application/octet-stream") if d is not None else self.reply(404, b"{}")

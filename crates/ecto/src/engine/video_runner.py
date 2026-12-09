@@ -845,7 +845,10 @@ def emit_step_preview(latents, step: int, torch_mod):
 
 def _is_cuda_oom(exc, torch_mod) -> bool:
     oom = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
-    return (oom is not None and isinstance(exc, oom)) or "CUDA out of memory" in str(exc)
+    if oom is not None and isinstance(exc, oom):
+        return True
+    msg = str(exc).lower()  # also "CUDA error: out of memory", cuBLAS/cuDNN allocation failures
+    return "out of memory" in msg or "cublas_status_alloc_failed" in msg or "cudnn_status_alloc_failed" in msg
 
 
 def _start_cancel_watch(job):
@@ -861,7 +864,11 @@ def _start_cancel_watch(job):
             path = job.get("cancel_file")
             if path and os.path.exists(path):
                 job["cancelled"] = True
-                if not done.wait(1.5):  # give the step callback a moment to stop cleanly first
+                # Give the step callback a moment to stop cleanly first. An interrupt can be swallowed (it may
+                # land in a __del__ during loading, which Python ignores), so retry a few times.
+                for _ in range(4):
+                    if done.wait(1.5) or job.get("stopping"):
+                        return
                     _thread.interrupt_main()
                 return
 
@@ -3043,7 +3050,15 @@ def _tensor_version(t):
 NAG_BASE_NEGATIVE = "blurry, low resolution, static, distorted, deformed, oversaturated, watermark, text"
 _PERSON_WORDS = ("person", "people", "man", "men", "woman", "women", "girl", "boy", "child", "kid", "couple",
                  "family", "crowd", "human", "lady", "guy", "friends", "dancer", "player", "someone", "portrait",
-                 "face", "he", "she", "they", "his", "her")
+                 "face", "he", "she", "they", "his", "her", "him", "them", "children", "baby", "babies", "toddler",
+                 "teen", "teenager", "student", "mother", "father", "mom", "dad", "grandma", "grandpa", "bride",
+                 "groom", "astronaut", "soldier", "chef", "cook", "worker", "runner", "surfer", "skater", "skier",
+                 "hiker", "climber", "swimmer", "rider", "cyclist", "driver", "pilot", "sailor", "fisherman",
+                 "fishermen", "farmer", "doctor", "nurse", "scientist", "musician", "singer", "guitarist", "drummer",
+                 "athlete", "boxer", "fighter", "knight", "warrior", "samurai", "ninja", "pirate", "cowboy", "king",
+                 "queen", "prince", "princess", "wizard", "witch", "monk", "clown", "actor", "actress", "police",
+                 "policeman", "policemen", "firefighter", "tourist", "traveler", "explorer", "vendor", "pedestrian",
+                 "audience", "hand", "hands", "fingers", "selfie")
 
 
 def auto_negative_prompt(prompt: str) -> str:
@@ -5380,12 +5395,14 @@ def fit_image(img, width: int, height: int, pil_image_mod):
     return img.resize((width, height), resample)
 
 
-def to_conditioning_pipeline(pipe, diffusers_mod):
+def to_conditioning_pipeline(pipe, diffusers_mod, vace_only: bool = False):
     """Return a pipeline that accepts an input image (or VACE conditioning), sharing all loaded weights.
     Raises SystemExit with a clear message for models that cannot be conditioned on an image."""
     name = type(pipe).__name__
     if name in ("WanImageToVideoPipeline", "WanVACEPipeline", "LTXImageToVideoPipeline", "LTXConditionPipeline"):
         return pipe
+    if vace_only and name != "WanVACEPipeline":
+        raise SystemExit("[ecto video] Making a clip longer and removing or adding things need the VACE model (--preset vace).")
     if name == "WanPipeline":
         tr = getattr(pipe, "transformer", None)
         in_ch = int(getattr(getattr(tr, "config", None), "in_channels", 16) or 16)
@@ -5742,6 +5759,16 @@ def save_clip_latents(z, video_path: str, args, family, fps: int, torch_mod) -> 
     return out
 
 
+def _clip_seconds(ffmpeg_bin: str, path: str):
+    """Clip length in seconds from ffmpeg's header read, or None if it can't be told."""
+    try:
+        err = subprocess.run([ffmpeg_bin, "-hide_banner", "-i", str(path)], capture_output=True, text=True, timeout=30).stderr
+        m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", err)
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
+    except Exception:
+        return None
+
+
 def run_trim_only(args):
     """Trim and/or re-time a finished clip with ffmpeg: no model is loaded. Instant, for Studio's Trim and Speed."""
     ffmpeg_bin = resolve_ffmpeg_bin()
@@ -5753,9 +5780,15 @@ def run_trim_only(args):
     cmd = [ffmpeg_bin, "-y", "-v", "error"]
     start = end = None
     if args.trim:
-        start, end = (float(v) for v in str(args.trim).split(","))
+        try:
+            start, end = (float(v) for v in str(args.trim).split(","))
+        except ValueError:
+            raise ValueError("Trim must be START,END in seconds, e.g. 0.5,2.0.") from None
         if end <= start:
             raise ValueError("Trim: the end must be after the start.")
+        length = _clip_seconds(ffmpeg_bin, src)
+        if length is not None and start >= length - 0.02:
+            raise ValueError(f"Trim: the clip is only {length:.2f} s long, so it can't start at {start:.2f} s.")
         cmd += ["-ss", f"{max(0.0, start):.3f}", "-to", f"{end:.3f}"]
     cmd += ["-i", src]
     speed = float(args.speed or 1.0)
@@ -5767,7 +5800,11 @@ def run_trim_only(args):
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd += ["-c:v", "libx264", "-crf", "16", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)]
     t0 = time.perf_counter()
-    subprocess.run(cmd, check=True, capture_output=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError("Trimming failed: " + ((proc.stderr or "").strip().splitlines() or ["ffmpeg error"])[-1])
+    if not out.exists() or out.stat().st_size < 1024:
+        raise ValueError("Trim: nothing was left of the clip. Pick a start and end inside it.")
     log(f"Trimmed {Path(src).name}"
         + (f" to {start:.2f}-{end:.2f} s" if start is not None else "")
         + (f" at {speed:g}x speed" if speed != 1.0 else "") + f" in {time.perf_counter() - t0:.2f}s -> {out}")
@@ -5779,7 +5816,10 @@ def run_decode_only(args, hw, torch_mod, diffusers_mod, np_mod, pil_image_mod) -
     from types import SimpleNamespace
 
     t0 = time.perf_counter()
-    blob = torch_mod.load(args.decode_latents, map_location="cpu", weights_only=False)
+    try:
+        blob = torch_mod.load(args.decode_latents, map_location="cpu", weights_only=False)
+    except Exception:
+        blob = None
     if not isinstance(blob, dict) or blob.get("format") != "ecto-latents-1":
         raise SystemExit(f"[ecto video] {args.decode_latents} is not an Ecto latents file.")
     model = blob.get("model") or args.model
@@ -5935,7 +5975,27 @@ def compute_video_metrics(base_frames, ecto_frames, np_mod):
 # ---------------------------------------------------------------- one generation pass
 
 
+def parse_vace_box(box) -> tuple:
+    """"x,y,w,h" as fractions of the frame -> clamped (x, y, w, h). Clear errors for a box that can't work."""
+    try:
+        bx, by, bw, bh = (float(v) for v in str(box).split(","))
+    except ValueError:
+        raise ValueError("The edit area must be 4 numbers: x,y,width,height (fractions of the frame, e.g. 0.25,0.25,0.5,0.5).") from None
+    x0, y0 = max(0.0, bx), max(0.0, by)
+    x1, y1 = min(1.0, bx + bw), min(1.0, by + bh)
+    if x1 - x0 < 0.03 or y1 - y0 < 0.03:
+        raise ValueError("The edit area is too small or outside the frame. Draw a bigger box around what to change.")
+    return x0, y0, x1 - x0, y1 - y0
+
+
+def validate_edit_args(args):
+    """Fail in a second, before a model loads, when an edit can't work."""
+    if getattr(args, "vace_video", ""):
+        parse_vace_box(getattr(args, "vace_box", "") or "0,0,1,1")
+
+
 def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_image_mod):
+    validate_edit_args(args)
     device = hw["device"]
     precision = args.precision if mode == "ecto" or args.baseline_precision == "same" else args.baseline_precision
     dtype, dtype_reason = pick_dtype(torch_mod, hw, precision)
@@ -6018,7 +6078,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             SERVE_STATE["te_cache"][te_key] = comps
     log(f"Stage 2/3: Pipeline loaded in {time.perf_counter() - t_load0:.1f}s ({_mem_debug_str(torch_mod)})")
     if getattr(args, "image", "") or int(getattr(args, "extend", 0) or 0) > 0 or getattr(args, "continue_video", "") or getattr(args, "vace_video", ""):
-        pipe = to_conditioning_pipeline(pipe, diffusers_mod)
+        pipe = to_conditioning_pipeline(pipe, diffusers_mod,
+                                        vace_only=bool(getattr(args, "continue_video", "") or getattr(args, "vace_video", "")))
     family, spec = detect_family(pipe)
     is_video = is_video_pipeline(pipe)
     want_video = Path(args.output).suffix.lower() in VIDEO_EXTS
@@ -6077,6 +6138,10 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
 
     sizes = component_sizes(pipe)
     frames, height, width, shape_note = resolve_shape(args, spec)
+    if getattr(args, "continue_video", "") and spec:
+        # About a quarter of the chunk repeats the end of the old clip: generate that much more so the clip
+        # really gets the length asked for.
+        frames = snap_frames(frames + (frames - 1) // 3, spec["frame_mult"])
     up_factor = int(getattr(args, "upscale", 1) or 1) if mode == "ecto" else 1
     out_h, out_w = height, width
     if up_factor > 1:
@@ -6462,9 +6527,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         src = read_video_rgb(args.vace_video, width, height, frames, np_mod)
         if src.shape[0] < frames:
             src = np_mod.concatenate([src, np_mod.repeat(src[-1:], frames - src.shape[0], axis=0)])
-        bx, by, bw, bh = (float(v) for v in str(args.vace_box).split(","))
-        x0, y0 = int(max(0.0, bx) * width), int(max(0.0, by) * height)
-        x1, y1 = int(min(1.0, bx + bw) * width), int(min(1.0, by + bh) * height)
+        bx, by, bw, bh = parse_vace_box(getattr(args, "vace_box", "") or "0,0,1,1")
+        x0, y0 = int(bx * width), int(by * height)
+        x1, y1 = max(x0 + 1, int((bx + bw) * width)), max(y0 + 1, int((by + bh) * height))
         masked = src.copy()
         masked[:, y0:y1, x0:x1] = 127  # VACE reads grey as "fill this in"
         m = np_mod.zeros((height, width), np_mod.uint8)
@@ -6502,6 +6567,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             _timed_decode = pipe.vae.decode
 
             def _decode_with_event(*a, **kw):
+                if serve_cancel_requested():
+                    raise _JobCancelled()  # stopped mid-steps: don't spend time decoding a clip nobody wants
                 serve_event("stage", stage="decoding")
                 return _timed_decode(*a, **kw)
 
@@ -7343,17 +7410,26 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                     gc.collect()
                     torch.cuda.empty_cache()
                     job_args.offload = "model"
-                    run_job(job_args, hw, torch, diffusers, np, Image)
+                    try:
+                        run_job(job_args, hw, torch, diffusers, np, Image)
+                    except Exception as exc:
+                        if job.get("cancelled") or not _is_cuda_oom(exc, torch):
+                            raise
+                        raise RuntimeError("Not enough GPU memory for this clip, even with memory saving. "
+                                           "Try a shorter clip or a smaller size.") from None
+            job["stopping"] = True
             if job["cancelled"]:
                 raise _JobCancelled()
             print("ECTO_JOB_DONE " + json.dumps({"job": job["id"], "output": job_args.output, "wall_s": round(time.perf_counter() - t0, 2)}), flush=True)
         except _JobCancelled:
+            job["stopping"] = True
             try:
                 Path(job_args.output).unlink()
             except Exception:
                 pass
             print("ECTO_JOB_CANCELLED " + json.dumps({"job": job["id"]}), flush=True)
         except KeyboardInterrupt:
+            job["stopping"] = True
             if not job.get("cancelled"):
                 raise
             try:
@@ -7362,6 +7438,7 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 pass
             print("ECTO_JOB_CANCELLED " + json.dumps({"job": job["id"]}), flush=True)
         except BaseException as exc:  # SystemExit from validation must not kill the server
+            job["stopping"] = True
             if job.get("cancelled"):  # stopped mid-download or mid-load: whatever broke, the user asked to stop
                 print("ECTO_JOB_CANCELLED " + json.dumps({"job": job["id"]}), flush=True)
                 continue
@@ -7369,9 +7446,13 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 dump_debug(exc)
             print("ECTO_JOB_ERROR " + json.dumps({"job": job["id"], "error": f"{type(exc).__name__}: {exc}"}), flush=True)
         finally:
+            job["stopping"] = True
             _stop_cancel_watch(locals().get("watch"))
             SERVE_STATE["job"] = None
-            park_serve_components(torch)
+            try:
+                park_serve_components(torch)
+            except KeyboardInterrupt:  # a stop that arrived just as the job ended
+                park_serve_components(torch)
 
 
 def run_job(args, hw, torch, diffusers, np, Image):

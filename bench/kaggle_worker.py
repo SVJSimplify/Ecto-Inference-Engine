@@ -12,6 +12,9 @@ Usage: python3 kaggle_worker.py [link code]   (or ECTO_LINK=..., or a Kaggle Sec
 """
 import json
 import os
+import queue
+import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -24,8 +27,12 @@ from relay_client import Relay, RelayError  # noqa: E402
 
 ENGINE = os.environ.get("ECTO_ENGINE", "http://127.0.0.1:7432")
 BEAT_S = 15  # check-in interval (both sides)
-GONE_S = 45  # no check-in for this long = the other side is gone
+# Studio counts as gone after this much silence. Longer than Studio's 45 s for Kaggle: a minimised or background
+# app may only get to check in once a minute (browsers throttle timers), and a slow check-in must not stop clips.
+# Closing, unlinking or switching sends "bye", which stops them at once.
+GONE_S = 150
 POLL_S = 1.0
+STALE_S = 600  # jobs that sat on the relay longer than this (relay or worker was down) are skipped
 
 
 def link_code() -> str:
@@ -43,9 +50,16 @@ def link_code() -> str:
     return code.strip()
 
 
-relay = Relay(link_code(), side="worker")
+try:
+    relay = Relay(link_code(), side="worker")
+except RelayError as e:
+    sys.exit(f"That link code doesn't look right ({e}). Copy the cell again from Studio > Settings > Kaggle.")
+SESSION = secrets.token_hex(4)  # tells Studio when this worker restarted
 jobs = {}  # engine job id -> state for the app job
 by_app = {}  # app job id -> engine job id
+active = set()  # app job ids this worker owns (received, running or sending back)
+cancelled = set()  # app job ids stopped before they reached the engine
+todo = queue.Queue()  # app jobs, started one by one in the order Studio sent them
 lock = threading.Lock()
 app_seen = {"t": 0.0, "online": None}
 
@@ -141,31 +155,58 @@ def on_engine_job(j):
                 say(f"Preview skipped: {e}")
     elif status in ("done", "error", "cancelled"):
         with lock:
-            jobs.pop(eid, None)
+            if jobs.pop(eid, None) is None:
+                return  # already handled (the event stream and the check-up both saw it)
             by_app.pop(app, None)
-        if status == "done":
-            try:
-                say(f"Clip {app} done, sending it to your app...")
-                clip = relay.put_file(engine_file(j["output"]))
-                metrics = small_metrics(j.get("metrics"))
-                lat, lat_file = metrics.get("latents_path"), None
-                if lat and os.path.exists(lat):  # keeps Sharpen possible after this Kaggle session ends
-                    try:
-                        with open(lat, "rb") as f:
-                            lat_file = relay.put_file(f.read())
-                    except Exception as e:
-                        say(f"Draft for Sharpen not sent: {e}")
-                send({"t": "done", "id": app, "file": clip, "path": j["output"], "latents_file": lat_file, "metrics": metrics})
-                say(f"Sent {app}.")
-            except Exception as e:
-                send({"t": "error", "id": app, "error": f"Could not send the clip: {e}"})
-                say(f"Could not send {app}: {e}")
-        elif status == "error":
-            send({"t": "error", "id": app, "error": (j.get("error") or "unknown error")[-800:]})
-            say(f"Clip {app} failed: {(j.get('error') or '')[-200:]}")
-        else:
-            send({"t": "cancelled", "id": app})
-            say(f"Clip {app} stopped.")
+        # Sending a clip can take minutes: do it beside the event stream, not in it.
+        threading.Thread(target=finish_job, args=(app, status, j), daemon=True).start()
+
+
+def finish_job(app, status, j):
+    try:
+        _finish_job(app, status, j)
+    finally:
+        with lock:
+            active.discard(app)
+
+
+def _finish_job(app, status, j):
+    if status == "done":
+        try:
+            say(f"Clip {app} done, sending it to your app...")
+            clip = relay.put_file(engine_file(j["output"]))
+            metrics = small_metrics(j.get("metrics"))
+            lat, lat_file = metrics.get("latents_path"), None
+            if lat and os.path.exists(lat):  # keeps Sharpen possible after this Kaggle session ends
+                try:
+                    with open(lat, "rb") as f:
+                        lat_file = relay.put_file(f.read())
+                except Exception as e:
+                    say(f"Draft for Sharpen not sent: {e}")
+            send({"t": "done", "id": app, "file": clip, "path": j["output"], "latents_file": lat_file, "metrics": metrics})
+            say(f"Sent {app}.")
+        except Exception as e:
+            send({"t": "error", "id": app, "error": f"Could not send the clip ({e}). It is saved on Kaggle at {j.get('output')}."})
+            say(f"Could not send {app}: {e}")
+    elif status == "error":
+        send({"t": "error", "id": app, "error": (j.get("error") or "unknown error")[-800:]})
+        say(f"Clip {app} failed: {(j.get('error') or '')[-200:]}")
+    else:
+        send({"t": "cancelled", "id": app})
+        say(f"Clip {app} stopped.")
+
+
+def check_engine_jobs():
+    """Catch finished jobs whose event was missed while the event stream reconnected."""
+    with lock:
+        ids = list(jobs)
+    for eid in ids:
+        try:
+            j = json.loads(http(f"{ENGINE}/v1/video/jobs/{eid}", timeout=10))
+        except Exception:
+            continue
+        if j.get("status") in ("done", "error", "cancelled"):
+            on_engine_job(j)
 
 
 def watch_engine():
@@ -185,22 +226,46 @@ def watch_engine():
             time.sleep(2)
 
 
+def cancel_engine_job(eid):
+    try:
+        http(f"{ENGINE}/v1/video/jobs/{eid}/cancel", b"", "POST")
+    except Exception:
+        pass
+
+
 def cancel_app_job(app):
     with lock:
         eid = by_app.get(app)
+        if not eid:
+            cancelled.add(app)  # not on the engine yet: start_job drops it
+            mine = app in active
     if eid:
-        try:
-            http(f"{ENGINE}/v1/video/jobs/{eid}/cancel", b"", "POST")
-        except Exception:
-            pass
-    else:
+        cancel_engine_job(eid)
+    elif not mine:
         send({"t": "cancelled", "id": app})
+
+
+def job_runner():
+    while True:
+        msg = todo.get()
+        try:
+            start_job(msg)
+        except Exception as e:  # never let one bad job stop the worker
+            send({"t": "error", "id": msg.get("id"), "error": f"Worker error: {e}"})
+        finally:
+            with lock:
+                if msg.get("id") not in by_app:
+                    active.discard(msg.get("id"))
 
 
 def start_job(msg):
     app = msg.get("id")
     with lock:
         if app in by_app:
+            return
+        if app in cancelled:
+            cancelled.discard(app)
+            send({"t": "cancelled", "id": app})
             return
     req = dict(msg.get("request") or {})
     req.pop("source_id", None)
@@ -233,6 +298,11 @@ def start_job(msg):
     with lock:
         jobs[job["id"]] = {"app": app}
         by_app[app] = job["id"]
+        stop = app in cancelled
+        cancelled.discard(app)
+    if stop:  # Studio stopped it while it was being set up
+        cancel_engine_job(job["id"])
+        return
     if req.get("decode_latents"):
         say(f"Sharpen {app}")
     elif req.get("trim_video"):
@@ -256,25 +326,47 @@ def app_gone(reason):
     app_seen["online"] = False
     say(f"Studio {reason}.")
     with lock:
-        running = list(by_app)
+        running = list(active)
     for app in running:  # nobody is waiting for these any more
         say(f"Stopping clip {app}.")
         cancel_app_job(app)
 
 
-def handle(msg):
+def parse_at(at):
+    """Relay (server) time of a message, as a unix time; None if unknown."""
+    try:
+        from datetime import datetime
+
+        s = str(at).replace("Z", "+00:00")
+        if "." in s:  # Python 3.10 wants exactly 6 fraction digits
+            head, rest = s.split(".", 1)
+            i = next((k for k, c in enumerate(rest) if not c.isdigit()), len(rest))
+            s = f"{head}.{rest[:i][:6].ljust(6, '0')}{rest[i:]}"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def handle(msg, at=None):
     if not isinstance(msg, dict):
         return
     t = msg.get("t")
-    # Commands older than 10 minutes are stale (sent before this worker started or while the relay was down).
-    if t in ("job", "cancel") and time.time() * 1000 - float(msg.get("ts") or 0) > 600_000:
+    # Jobs that waited on the relay over 10 minutes (the relay or this worker was down) are stale. Uses the
+    # relay's clock, not the sender's: a computer with a wrong clock must not lose its clips.
+    sent = parse_at(at)
+    if t == "job" and sent and time.time() - sent > STALE_S:
+        send({"t": "error", "id": msg.get("id"), "error": "Kaggle got this request too late (over 10 minutes). Try again."})
         return
     if t == "bye":
         app_gone("disconnected")
         return
     app_alive()
-    if t == "job":
-        threading.Thread(target=start_job, args=(msg,), daemon=True).start()
+    if t == "job" and msg.get("id"):
+        with lock:
+            if msg["id"] in active:
+                return
+            active.add(msg["id"])
+        todo.put(msg)
     elif t == "cancel" and msg.get("id"):
         cancel_app_job(msg["id"])
     elif t == "ping":
@@ -287,8 +379,10 @@ def hello():
     except Exception:
         prof = {}
     with lock:
-        busy = len(jobs)
-    send({"t": "hello", "gpu": prof.get("gpu"), "gpus": prof.get("gpus"), "vram_gb": prof.get("vram_gb"), "busy": busy})
+        mine = sorted(active)[:100]
+    # "jobs" lets Studio spot clips this worker no longer has (it restarted mid-clip).
+    send({"t": "hello", "session": SESSION, "gpu": prof.get("gpu"), "gpus": prof.get("gpus"),
+          "vram_gb": prof.get("vram_gb"), "busy": len(mine), "jobs": mine})
 
 
 def heartbeat():
@@ -297,6 +391,7 @@ def heartbeat():
         hello()
         if app_seen["online"] and time.time() - app_seen["t"] > GONE_S:
             app_gone("went quiet (closed, asleep or offline)")
+        check_engine_jobs()
         with lock:
             busy = bool(jobs)
         if busy and n % 3 == 0:
@@ -306,14 +401,20 @@ def heartbeat():
 
 
 def listen():
-    after = relay.head()  # only what Studio sends from now on
+    while True:  # only what Studio sends from now on
+        try:
+            after = relay.head()
+            break
+        except (RelayError, OSError) as e:
+            say(f"Relay unreachable ({e}); retrying...")
+            time.sleep(5)
     errors = 0
     while True:
         try:
-            for mid, msg in relay.poll(after):
+            for mid, msg, at in relay.poll(after):
                 after = max(after, mid)
                 if msg is not None:
-                    handle(msg)
+                    handle(msg, at)
             errors = 0
         except (RelayError, OSError) as e:
             errors += 1
@@ -338,16 +439,29 @@ def main():
         else:
             sys.exit("The engine did not start. See ~/ecto_serve.log")
     say("GPUs: " + gpu_line())
-    for fn in (watch_engine, heartbeat):
+    for fn in (watch_engine, heartbeat, job_runner):
         threading.Thread(target=fn, daemon=True).start()
     say("Ready. Waiting for Ecto Studio (make clips in the app; they are made here and sent back).")
     say("Leave this cell running. Stop it with the stop button.")
     listen()
 
 
+def stop_all():
+    with lock:
+        ids = list(jobs)
+    for eid in ids:  # nobody will receive these any more
+        cancel_engine_job(eid)
+
+
+def _term(*_):
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _term)  # Kaggle stopping the session, or pkill
     try:
         main()
     except KeyboardInterrupt:
+        stop_all()
         send({"t": "bye"})
         say("Worker stopped. Studio has been told.")

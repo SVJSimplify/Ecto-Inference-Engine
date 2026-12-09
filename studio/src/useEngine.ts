@@ -3,6 +3,8 @@ import { api, watchJobs, type Job, type Profile } from "./engine";
 
 export type EngineStatus = "connecting" | "ready" | "down";
 
+const RANK: Record<Job["status"], number> = { queued: 0, running: 1, done: 2, error: 2, cancelled: 2 };
+
 /** Engine connection, this PC's profile, and every job (kept live through the event stream). */
 export function useEngine(engineKey: string) {
   const [status, setStatus] = useState<EngineStatus>("connecting");
@@ -12,8 +14,10 @@ export function useEngine(engineKey: string) {
 
   const upsert = useCallback((job: Job) => {
     setJobs((prev) => {
+      const old = prev.get(job.id);
       const next = new Map(prev);
-      next.set(job.id, { ...prev.get(job.id), ...job });
+      // A reply can arrive after newer events (a job that fails or finishes instantly): never move a job backwards.
+      next.set(job.id, old && RANK[old.status] > RANK[job.status] ? { ...job, ...old } : { ...old, ...job });
       return next;
     });
   }, []);
