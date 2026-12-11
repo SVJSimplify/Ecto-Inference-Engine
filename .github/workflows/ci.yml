@@ -55,8 +55,13 @@ jobs:
           python -m pip install -q diffusers transformers accelerate safetensors sentencepiece ftfy tokenizers \
             imageio imageio-ffmpeg pillow numpy peft scikit-image opencv-python-headless
           python -c "import torch, diffusers, transformers; print('torch', torch.__version__, '| diffusers', diffusers.__version__, '| transformers', transformers.__version__)"
-      - name: Runner compiles
-        run: python -m py_compile crates/ecto/src/engine/video_runner.py
+      - name: Runtime compiles, with no undefined names
+        run: |
+          python -m py_compile crates/ecto/src/engine/video_runner.py crates/ecto/src/engine/ecto_runtime/*.py
+          python -m pip install -q ruff
+          ruff check --select F821,F823,E9 crates/ecto/src/engine/video_runner.py crates/ecto/src/engine/ecto_runtime
+      - name: Runtime unit tests
+        run: python tests/runtime_units.py
       - name: Build the ecto binary
         run: cargo build --locked
       - name: Runner smoke test (tiny Wan, VACE and LTX on CPU)

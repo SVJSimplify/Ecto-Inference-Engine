@@ -137,6 +137,8 @@ if [ -f "Cargo.toml" ] && grep -q 'name = "ecto"' Cargo.toml 2>/dev/null; then
   [ -f "bench/compare_engines.py" ] && cp -f bench/compare_engines.py "$ECTO_HOME_DIR/bench/" || true
   [ -f "tests/runner_smoke.py" ] && cp -f tests/runner_smoke.py "$ECTO_HOME_DIR/tests/" || true
   [ -f "crates/ecto/src/engine/video_runner.py" ] && cp -f crates/ecto/src/engine/video_runner.py "$ECTO_HOME_DIR/src/engine/video_runner.py" || true
+  mkdir -p "$ECTO_HOME_DIR/src/engine/ecto_runtime"
+  cp -f crates/ecto/src/engine/ecto_runtime/*.py "$ECTO_HOME_DIR/src/engine/ecto_runtime/" 2>/dev/null || true
 else
   if [ -d "$REPO_SRC_DIR/.git" ]; then
     if ! (git -C "$REPO_SRC_DIR" fetch --depth 1 origin "$ECTO_BRANCH" && git -C "$REPO_SRC_DIR" reset --hard FETCH_HEAD); then
@@ -162,6 +164,8 @@ else
   cp -f "$REPO_SRC_DIR"/bench/*.py "$ECTO_HOME_DIR/bench/" 2>/dev/null || true
   cp -f "$REPO_SRC_DIR"/tests/*.py "$ECTO_HOME_DIR/tests/" 2>/dev/null || true
   [ -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" ] && cp -f "$REPO_SRC_DIR/crates/ecto/src/engine/video_runner.py" "$ECTO_HOME_DIR/src/engine/video_runner.py" || true
+  mkdir -p "$ECTO_HOME_DIR/src/engine/ecto_runtime"
+  cp -f "$REPO_SRC_DIR"/crates/ecto/src/engine/ecto_runtime/*.py "$ECTO_HOME_DIR/src/engine/ecto_runtime/" 2>/dev/null || true
 fi
 rm -f "$ECTO_HOME_DIR/runtime/patch_video_runner.py"
 

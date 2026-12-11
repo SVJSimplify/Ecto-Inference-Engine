@@ -4,6 +4,28 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const EMBEDDED_VIDEO_RUNNER: &str = include_str!("video_runner.py");
+/// The runtime package that video_runner.py loads, written next to it at run time.
+const EMBEDDED_RUNTIME: &[(&str, &str)] = &[
+    ("__init__.py", include_str!("ecto_runtime/__init__.py")),
+    ("attention.py", include_str!("ecto_runtime/attention.py")),
+    ("base.py", include_str!("ecto_runtime/base.py")),
+    ("cli.py", include_str!("ecto_runtime/cli.py")),
+    ("doctor.py", include_str!("ecto_runtime/doctor.py")),
+    ("guidance.py", include_str!("ecto_runtime/guidance.py")),
+    ("loading.py", include_str!("ecto_runtime/loading.py")),
+    ("local_models.py", include_str!("ecto_runtime/local_models.py")),
+    ("lora.py", include_str!("ecto_runtime/lora.py")),
+    ("memory.py", include_str!("ecto_runtime/memory.py")),
+    ("output.py", include_str!("ecto_runtime/output.py")),
+    ("parallel.py", include_str!("ecto_runtime/parallel.py")),
+    ("pipeline.py", include_str!("ecto_runtime/pipeline.py")),
+    ("quant.py", include_str!("ecto_runtime/quant.py")),
+    ("refine.py", include_str!("ecto_runtime/refine.py")),
+    ("state.py", include_str!("ecto_runtime/state.py")),
+    ("step_cache.py", include_str!("ecto_runtime/step_cache.py")),
+    ("text_encoders.py", include_str!("ecto_runtime/text_encoders.py")),
+    ("vae.py", include_str!("ecto_runtime/vae.py")),
+];
 /// Short names for video models that run well on 16 GB GPUs such as a Kaggle T4.
 const MODEL_ALIASES: &[(&str, &str)] = &[
     ("wan-1.3b", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"),
@@ -135,12 +157,23 @@ pub fn ensure_runner_script() -> Result<PathBuf, String> {
     if let Some(dir) = script_path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Failed creating runtime dir: {}", e))?;
     }
-    let current = fs::read(&script_path).unwrap_or_default();
-    if current != EMBEDDED_VIDEO_RUNNER.as_bytes() {
-        fs::write(&script_path, EMBEDDED_VIDEO_RUNNER)
-            .map_err(|e| format!("Failed writing embedded video runner: {}", e))?;
+    if let Some(dir) = script_path.parent() {
+        let pkg = dir.join("ecto_runtime");
+        fs::create_dir_all(&pkg).map_err(|e| format!("Failed creating runtime package dir: {}", e))?;
+        for (name, body) in EMBEDDED_RUNTIME {
+            write_if_changed(&pkg.join(name), body)?;
+        }
     }
+    // The entry script goes last, so it never runs against an older package.
+    write_if_changed(&script_path, EMBEDDED_VIDEO_RUNNER)?;
     Ok(script_path)
+}
+
+fn write_if_changed(path: &Path, body: &str) -> Result<(), String> {
+    if fs::read(path).unwrap_or_default() != body.as_bytes() {
+        fs::write(path, body).map_err(|e| format!("Failed writing {}: {}", path.display(), e))?;
+    }
+    Ok(())
 }
 
 /// Branch that `ecto update` follows: ECTO_BRANCH, else the one install.sh saved in ~/.ecto/branch, else main.
@@ -634,6 +667,20 @@ pub async fn execute_real_video_pipeline(opts: &VideoRunOptions<'_>) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_runtime_module_is_embedded() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/ecto/src/engine/ecto_runtime");
+        let mut on_disk: Vec<String> = fs::read_dir(&dir)
+            .expect("ecto_runtime dir")
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".py"))
+            .collect();
+        on_disk.sort();
+        let mut embedded: Vec<String> = EMBEDDED_RUNTIME.iter().map(|(n, _)| n.to_string()).collect();
+        embedded.sort();
+        assert_eq!(on_disk, embedded, "add new ecto_runtime modules to EMBEDDED_RUNTIME");
+    }
+
     use super::*;
 
     #[test]
@@ -747,14 +794,18 @@ mod tests {
 
     #[test]
     fn embedded_runner_is_the_real_video_runtime() {
-        assert!(EMBEDDED_VIDEO_RUNNER.contains("VIDEO_FAMILIES"));
-        assert!(EMBEDDED_VIDEO_RUNNER.contains("MotionGatedFFNController"));
-        assert!(EMBEDDED_VIDEO_RUNNER.contains("AsyncPredictiveStreamer"));
-        assert!(EMBEDDED_VIDEO_RUNNER.contains("SequenceSplitFFNController"));
-        assert!(EMBEDDED_VIDEO_RUNNER.contains("PromptEmbeddingCache"));
-        assert!(EMBEDDED_VIDEO_RUNNER.contains("StaticCrossAttnKVCache"));
-        assert!(EMBEDDED_VIDEO_RUNNER.contains("StaticRoPECache"));
-        assert!(EMBEDDED_VIDEO_RUNNER.contains("ScheduleAwareCacheWrapper"));
-        assert!(!EMBEDDED_VIDEO_RUNNER.contains("run.app"));
+        let all: String = std::iter::once(EMBEDDED_VIDEO_RUNNER)
+            .chain(EMBEDDED_RUNTIME.iter().map(|(_, b)| *b))
+            .collect();
+        assert!(EMBEDDED_VIDEO_RUNNER.contains("ecto_runtime"));
+        assert!(all.contains("VIDEO_FAMILIES"));
+        assert!(all.contains("MotionGatedFFNController"));
+        assert!(all.contains("AsyncPredictiveStreamer"));
+        assert!(all.contains("SequenceSplitFFNController"));
+        assert!(all.contains("PromptEmbeddingCache"));
+        assert!(all.contains("StaticCrossAttnKVCache"));
+        assert!(all.contains("StaticRoPECache"));
+        assert!(all.contains("ScheduleAwareCacheWrapper"));
+        assert!(!all.contains("run.app"));
     }
 }
