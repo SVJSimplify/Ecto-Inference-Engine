@@ -128,7 +128,7 @@ impl TierBudget {
     pub fn step_tier_source(&self, step: u32) -> &'static str {
         if self.vram_gb >= 16.0 {
             "VRAM"
-        } else if step % 2 == 0 || self.ram_gb >= 16.0 {
+        } else if step.is_multiple_of(2) || self.ram_gb >= 16.0 {
             "RAM-PREFETCH->VRAM"
         } else {
             "NVMe->RAM->VRAM"

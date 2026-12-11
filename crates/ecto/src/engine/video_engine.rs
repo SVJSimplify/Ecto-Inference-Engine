@@ -143,13 +143,33 @@ pub fn ensure_runner_script() -> Result<PathBuf, String> {
     Ok(script_path)
 }
 
+/// Branch that `ecto update` follows: ECTO_BRANCH, else the one install.sh saved in ~/.ecto/branch, else main.
+pub fn install_branch() -> String {
+    let saved = fs::read_to_string(ecto_home_dir().join("branch")).ok();
+    pick_branch(std::env::var("ECTO_BRANCH").ok(), saved)
+}
+
+fn pick_branch(env: Option<String>, saved: Option<String>) -> String {
+    [env, saved]
+        .into_iter()
+        .flatten()
+        .map(|b| b.trim().to_string())
+        .find(|b| is_valid_branch(b))
+        .unwrap_or_else(|| "main".to_string())
+}
+
+fn is_valid_branch(b: &str) -> bool {
+    !b.is_empty() && !b.starts_with('-') && b.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
+}
+
 fn sync_git_repo(repo_url: &str, repo_dir: &Path) -> Result<(), String> {
-    println!("[ecto] Syncing {} into {}...", repo_url, repo_dir.display());
+    let branch = install_branch();
+    println!("[ecto] Syncing {} (branch {}) into {}...", repo_url, branch, repo_dir.display());
     if repo_dir.join(".git").is_dir() {
         let fetch_ok = Command::new("git")
             .arg("-C")
             .arg(repo_dir)
-            .args(["fetch", "--depth", "1", "origin"])
+            .args(["fetch", "--depth", "1", "origin", &branch])
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
@@ -171,7 +191,7 @@ fn sync_git_repo(repo_url: &str, repo_dir: &Path) -> Result<(), String> {
     }
     let _ = fs::remove_dir_all(repo_dir);
     let clone_status = Command::new("git")
-        .args(["clone", "--depth", "1", repo_url])
+        .args(["clone", "--depth", "1", "--branch", &branch, repo_url])
         .arg(repo_dir)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -615,6 +635,15 @@ pub async fn execute_real_video_pipeline(opts: &VideoRunOptions<'_>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_branch_prefers_env_then_saved_then_main() {
+        assert_eq!(pick_branch(Some("ecto-next".into()), Some("other".into())), "ecto-next");
+        assert_eq!(pick_branch(None, Some("ecto-next\n".into())), "ecto-next");
+        assert_eq!(pick_branch(None, None), "main");
+        assert_eq!(pick_branch(Some("--upload-pack=x".into()), None), "main");
+        assert_eq!(pick_branch(Some("bad branch".into()), Some("feat/x".into())), "feat/x");
+    }
 
     #[test]
     fn aliases_resolve_case_insensitively() {

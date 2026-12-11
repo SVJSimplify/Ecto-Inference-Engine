@@ -18,6 +18,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once at startup; boxing the variants would only add noise
 enum Commands {
     /// Start the Ecto HTTP streaming daemon (supports headless Kaggle/Colab Linux nodes)
     Serve {

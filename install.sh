@@ -6,6 +6,16 @@ set -euo pipefail
 REPO_URL="${ECTO_REPO_URL:-https://github.com/SVJSimplify/Ecto-Inference-Engine}"
 ECTO_HOME_DIR="${ECTO_HOME:-$HOME/.ecto}"
 REPO_SRC_DIR="${ECTO_SRC_DIR:-$ECTO_HOME_DIR/repo}"
+# Branch to install. Saved in ~/.ecto/branch so `ecto update` keeps following it.
+# Test a branch:  curl -fsSL https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/BRANCH/install.sh | ECTO_BRANCH=BRANCH bash
+# Back to main:   curl -fsSL https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main/install.sh | ECTO_BRANCH=main bash
+ECTO_BRANCH="${ECTO_BRANCH:-$(cat "$ECTO_HOME_DIR/branch" 2>/dev/null || echo main)}"
+case "$ECTO_BRANCH" in
+  ""|-*|*[!A-Za-z0-9._/-]*) echo "Invalid ECTO_BRANCH '$ECTO_BRANCH'"; exit 1 ;;
+esac
+mkdir -p "$ECTO_HOME_DIR"
+printf '%s\n' "$ECTO_BRANCH" > "$ECTO_HOME_DIR/branch"
+echo "Installing Ecto from branch: $ECTO_BRANCH"
 
 echo "[1/5] Checking Rust toolchain & system GPU dependencies..."
 if ! command -v cargo >/dev/null 2>&1; then
@@ -129,13 +139,13 @@ if [ -f "Cargo.toml" ] && grep -q 'name = "ecto"' Cargo.toml 2>/dev/null; then
   [ -f "crates/ecto/src/engine/video_runner.py" ] && cp -f crates/ecto/src/engine/video_runner.py "$ECTO_HOME_DIR/src/engine/video_runner.py" || true
 else
   if [ -d "$REPO_SRC_DIR/.git" ]; then
-    if ! (git -C "$REPO_SRC_DIR" fetch --depth 1 origin && git -C "$REPO_SRC_DIR" reset --hard FETCH_HEAD); then
+    if ! (git -C "$REPO_SRC_DIR" fetch --depth 1 origin "$ECTO_BRANCH" && git -C "$REPO_SRC_DIR" reset --hard FETCH_HEAD); then
       rm -rf "$REPO_SRC_DIR"
-      git clone --depth 1 "$REPO_URL" "$REPO_SRC_DIR"
+      git clone --depth 1 --branch "$ECTO_BRANCH" "$REPO_URL" "$REPO_SRC_DIR"
     fi
   else
     rm -rf "$REPO_SRC_DIR"
-    git clone --depth 1 "$REPO_URL" "$REPO_SRC_DIR"
+    git clone --depth 1 --branch "$ECTO_BRANCH" "$REPO_URL" "$REPO_SRC_DIR"
   fi
   NEW_REV="$(git -C "$REPO_SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
   PREV_REV="$(cat "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true)"

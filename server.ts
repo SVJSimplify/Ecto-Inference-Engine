@@ -839,8 +839,10 @@ export async function startEctoServer(port = Number(process.env.PORT || 3000)) {
     });
   }
 
-  return app.listen(port, '0.0.0.0', () => {
-    console.log(`Ecto daemon listening on http://0.0.0.0:${port}`);
+  // Private to this machine unless HOST says otherwise: these routes download and register files.
+  const host = process.env.HOST ?? '127.0.0.1';
+  return app.listen(port, host, () => {
+    console.log(`Ecto daemon listening on http://${host}:${port}`);
   });
 }
 

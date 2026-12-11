@@ -7,7 +7,7 @@ use crate::jobs::JobManager;
 use axum::{
     body::Body,
     extract::{Path as UrlPath, Query, State},
-    http::{header, StatusCode},
+    http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -17,20 +17,6 @@ use std::convert::Infallible;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
-
-#[derive(Deserialize)]
-pub struct InferRequest {
-    pub model: String,
-    pub prompt: String,
-    #[serde(default = "default_steps")]
-    pub steps: u32,
-    #[serde(default = "default_frames")]
-    pub frames: u32,
-    #[serde(default = "default_threshold")]
-    pub frame_cache_threshold: f32,
-    #[serde(default = "default_true")]
-    pub stream: bool,
-}
 
 #[derive(Deserialize)]
 pub struct PullRequest {
@@ -50,19 +36,6 @@ pub struct ScanRequest {
 pub struct ImportRequest {
     pub path: String,
     pub name: Option<String>,
-}
-
-fn default_steps() -> u32 {
-    8
-}
-fn default_frames() -> u32 {
-    24
-}
-fn default_threshold() -> f32 {
-    0.07
-}
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Serialize)]
@@ -131,10 +104,6 @@ async fn studio_cors(req: axum::extract::Request, next: axum::middleware::Next) 
     res
 }
 
-pub async fn serve_http(runtime: Arc<EctoRuntime>, port: u16) {
-    serve_http_on(runtime, "0.0.0.0", port, "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "1").await
-}
-
 pub async fn serve_http_on(runtime: Arc<EctoRuntime>, host: &str, port: u16, default_model: &str, workers: &str) {
     let jobs = JobManager::with_workers(default_model, crate::jobs::worker_gpus(workers));
     tokio::spawn(jobs.clone().run());
@@ -147,7 +116,6 @@ pub async fn serve_http_on(runtime: Arc<EctoRuntime>, host: &str, port: u16, def
         .route("/v1/ecto/models/pull", post(pull_model_route))
         .route("/v1/ecto/models/scan", post(scan_models_route))
         .route("/v1/ecto/models/import", post(import_model_route))
-        .route("/v1/ecto/infer", post(infer_ndjson))
         .with_state(runtime)
         .merge(video_router(jobs))
         .layer(axum::middleware::from_fn(studio_cors));
@@ -232,26 +200,6 @@ async fn import_model_route(Json(req): Json<ImportRequest>) -> (StatusCode, Json
     }
 }
 
-async fn infer_ndjson(
-    State(rt): State<Arc<EctoRuntime>>,
-    Json(req): Json<InferRequest>,
-) -> Response {
-    let payload = rt
-        .execute_ndjson_frames(
-            &req.model,
-            &req.prompt,
-            req.steps,
-            req.frames,
-            req.frame_cache_threshold,
-        )
-        .await;
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/x-ndjson")
-        .body(Body::from(payload))
-        .unwrap()
-}
-
 async fn submit_job(State(jobs): State<Arc<JobManager>>, Json(req): Json<serde_json::Value>) -> Response {
     match jobs.submit(req).await {
         Ok(job) => (StatusCode::CREATED, Json(serde_json::json!(job))).into_response(),
@@ -293,7 +241,7 @@ async fn job_events(
             match rx.recv().await {
                 Ok(msg) => {
                     if let Some(f) = &filter {
-                        if !msg.contains(&format!("\"id\":\"{}\"", f)) {
+                        if !event_is_for_job(&msg, f) {
                             continue;
                         }
                     }
@@ -307,16 +255,41 @@ async fn job_events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-async fn get_output(State(jobs): State<Arc<JobManager>>, UrlPath(file): UrlPath<String>) -> Response {
-    let safe = !file.is_empty() && file.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !file.starts_with('.');
-    let path = jobs.outputs_dir.join(&file);
-    match (safe, tokio::fs::read(&path).await) {
-        (true, Ok(bytes)) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "video/mp4")
-            .body(Body::from(bytes))
-            .unwrap(),
-        _ => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "no such output" }))).into_response(),
+/// True when a job event (`{"kind": ..., "job": {"id": ...}}`) belongs to job `id`.
+/// Compares the job's own id field, so text elsewhere in the event (such as the request) can't match.
+pub fn event_is_for_job(msg: &str, id: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(msg)
+        .ok()
+        .and_then(|v| v.get("job")?.get("id")?.as_str().map(|j| j == id))
+        .unwrap_or(false)
+}
+
+/// Output names are plain file names made by the job server: no paths, no hidden files.
+pub fn is_safe_output_name(file: &str) -> bool {
+    !file.is_empty()
+        && !file.starts_with('.')
+        && file.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// Streams an output file from disk. Supports HTTP Range requests, so a player can seek in a clip
+/// without the whole file being loaded into memory first.
+async fn get_output(
+    State(jobs): State<Arc<JobManager>>,
+    UrlPath(file): UrlPath<String>,
+    req: axum::extract::Request,
+) -> Response {
+    serve_output(&jobs.outputs_dir, &file, req).await
+}
+
+/// Serves `dir/file` with Range support, or 404 for unsafe names and missing files.
+pub async fn serve_output(dir: &std::path::Path, file: &str, req: axum::extract::Request) -> Response {
+    let path = dir.join(file);
+    if !is_safe_output_name(file) || !path.is_file() {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "no such output" }))).into_response();
+    }
+    match tower::ServiceExt::oneshot(tower_http::services::ServeFile::new(&path), req).await {
+        Ok(res) => res.map(Body::new).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "could not read output" }))).into_response(),
     }
 }
 
@@ -335,4 +308,58 @@ async fn list_loras() -> Json<serde_json::Value> {
         }
     }
     Json(serde_json::json!({ "dir": dir, "loras": loras }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{header, Request};
+
+    #[test]
+    fn job_event_filter_matches_only_the_job_id() {
+        let ev = serde_json::json!({ "kind": "update", "job": { "id": "7", "request": { "id": "9" } } }).to_string();
+        assert!(event_is_for_job(&ev, "7"));
+        assert!(!event_is_for_job(&ev, "9"), "an id inside the request must not match");
+        assert!(!event_is_for_job("not json", "7"));
+    }
+
+    #[test]
+    fn output_names_reject_paths_and_hidden_files() {
+        assert!(is_safe_output_name("job_12.mp4"));
+        for bad in ["", ".env", "../x.mp4", "a/b.mp4", "a\\b.mp4", "x y.mp4"] {
+            assert!(!is_safe_output_name(bad), "{bad:?} should be rejected");
+        }
+    }
+
+    fn temp_outputs(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ecto-test-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clip.mp4"), b"0123456789").unwrap();
+        dir
+    }
+
+    async fn body_bytes(res: Response) -> Vec<u8> {
+        axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()
+    }
+
+    #[tokio::test]
+    async fn outputs_stream_whole_files_and_ranges() {
+        let dir = temp_outputs("range");
+        let full = serve_output(&dir, "clip.mp4", Request::new(axum::body::Body::empty())).await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(body_bytes(full).await, b"0123456789");
+
+        let req = Request::builder().header(header::RANGE, "bytes=2-5").body(axum::body::Body::empty()).unwrap();
+        let part = serve_output(&dir, "clip.mp4", req).await;
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body_bytes(part).await, b"2345");
+
+        let missing = serve_output(&dir, "nope.mp4", Request::new(axum::body::Body::empty())).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let unsafe_name = serve_output(&dir, "../clip.mp4", Request::new(axum::body::Body::empty())).await;
+        assert_eq!(unsafe_name.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

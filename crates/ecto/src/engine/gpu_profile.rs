@@ -5,7 +5,6 @@ use crate::engine::frame_cache::TemporalFrameCache;
 use crate::engine::memory_tier::TierBudget;
 use crate::engine::video_engine::{execute_real_video_pipeline, RunnerTuning, VideoRunOptions};
 use clap::ValueEnum;
-use rayon::prelude::*;
 use std::path::Path;
 use std::time::Instant;
 
@@ -327,39 +326,6 @@ impl EctoRuntime {
         );
     }
 
-    pub async fn execute_ndjson_frames(
-        &self,
-        model: &str,
-        _prompt: &str,
-        steps: u32,
-        frames: u32,
-        threshold: f32,
-    ) -> String {
-        let mut out = String::new();
-        let mut cache = TemporalFrameCache::new(threshold);
-        let format_hint = Self::resolve_model_record(model)
-            .map(|r| r.format.as_str().to_string())
-            .unwrap_or_else(|| "profile".to_string());
-        out.push_str(&format!(
-            "{{\"type\":\"init\",\"model\":\"{}\",\"format\":\"{}\",\"shaderProfile\":\"{}\"}}\n",
-            model,
-            format_hint,
-            self.shader_profile_name()
-        ));
-        for s in 1..=steps {
-            let hit = cache.should_reuse_step(s, 0.11);
-            out.push_str(&format!(
-                "{{\"type\":\"step\",\"step\":{},\"totalSteps\":{},\"frames\":{},\"cacheReused\":{}}}\n",
-                s, steps, frames, hit
-            ));
-        }
-        out.push_str(&format!(
-            "{{\"type\":\"done\",\"model\":\"{}\"}}\n",
-            model
-        ));
-        out
-    }
-
     pub async fn run_benchmark(&self, model: &str, compare: bool, gpu_target: GpuTargetArg) {
         println!("[ecto bench] Detected Adapter : {}", self.adapter_label);
         println!("[ecto bench] Shader Mode      : {}", self.shader_profile_name());
@@ -405,29 +371,11 @@ impl EctoRuntime {
             return;
         }
 
-        if let (Some(_dev), Some(_q)) = (&self.device, &self.queue) {
-            println!(
-                "[ecto bench] Dispatching WGSL fused kernels (compare={}) for {}...",
-                compare, model
-            );
-        } else {
-            let t0 = Instant::now();
-            let checksum: f32 = (0..65536usize)
-                .into_par_iter()
-                .map(|i| {
-                    let x = ((i % 256) as f32) * 0.015;
-                    let norm = x / (x * x + 1e-5).sqrt();
-                    0.5 * norm * (1.0 + (0.79788456 * (norm + 0.044715 * norm * norm * norm)).tanh())
-                })
-                .sum();
-            println!(
-                "[ecto bench] CPU Rayon parallel fallback completed 65,536 fused ops in {:.2} ms (checksum={:.2}) for {} (compare={}).",
-                t0.elapsed().as_secs_f64() * 1000.0,
-                checksum,
-                model,
-                compare
-            );
-        }
+        println!(
+            "[ecto bench] '{}' is a sizing preset with no weights, so there is nothing to benchmark (wgpu device: {}).",
+            model,
+            if self.device.is_some() && self.queue.is_some() { "available" } else { "not available" }
+        );
         println!(
             "[ecto bench] Tip: pass a real video model/alias to benchmark full video generation:\n  ecto bench --model wan-1.3b"
         );

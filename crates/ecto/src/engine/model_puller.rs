@@ -50,7 +50,7 @@ pub async fn pull_model(
         };
         let file_name = direct_url
             .split('/')
-            .last()
+            .next_back()
             .filter(|s| !s.is_empty())
             .unwrap_or("model.gguf")
             .split('?')
@@ -225,8 +225,7 @@ async fn download_file(
         let bytes = chunk.map_err(|e| format!("Stream read error: {}", e))?;
         file.write_all(&bytes).map_err(|e| e.to_string())?;
         downloaded += bytes.len() as u64;
-        if total > 0 {
-            let pct = (downloaded * 100) / total;
+        if let Some(pct) = (downloaded * 100).checked_div(total) {
             if pct >= last_pct + 20 || pct == 100 {
                 last_pct = pct;
                 println!(
