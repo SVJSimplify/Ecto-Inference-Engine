@@ -20,6 +20,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
+from .catalog import apply_catalog  # noqa: F401
 from .base import (  # noqa: F401
     GB,
     _quiet,
@@ -188,6 +189,8 @@ def build_parser():
                    help="Use cosine schedule-aware FirstBlockCache thresholds")
     p.add_argument("--fast-shards", choices=["auto", "on", "off"], default="auto",
                    help="Warm safetensors shards in parallel CPU threads and pin offloaded RAM buffers")
+    p.add_argument("--accept-licence", "--accept-license", dest="accept_licence", action="store_true",
+                   help="You have read and accept the model licence (needed once for models whose licence asks for it).")
     p.add_argument("--local-files-only", action="store_true",
                    help="Load strictly from local snapshot cache without remote Hugging Face checks")
     p.add_argument("--lora", default="",
@@ -548,6 +551,7 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
 
 
 def run_job(args, hw, torch, diffusers, np, Image):
+    apply_catalog(args, hw)
     ecto_res = run_single_pass("ecto", args, hw, torch, diffusers, np, Image)
     per_gpu = ecto_res.get("peak_vram_per_gpu_mb") or []
     vram_label = (

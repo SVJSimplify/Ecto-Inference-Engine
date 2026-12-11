@@ -89,6 +89,7 @@ from .output import (  # noqa: F401
     set_conditioning,
     to_conditioning_pipeline,
     upscale_frames,
+    mux_audio,
     write_video,
 )
 from .parallel import (  # noqa: F401
@@ -972,6 +973,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         raw_frames = getattr(result, "images", None)
     if raw_frames is None:
         raw_frames = result[0]
+    audio_track = getattr(result, "audio", None) if spec and spec.get("audio") else None
     frames_u8 = frames_to_uint8_list(raw_frames, np_mod, pil_image_mod)
     upscale_info = None
     if up_factor > 1 and frames_u8:
@@ -1022,6 +1024,10 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     t_exp0 = time.perf_counter()
     serve_event("stage", stage="saving")
     saved_path = write_video(frames_u8, out_file, fps, pil_image_mod, prefer_nvenc=(device == "cuda"))
+    if audio_track is not None:
+        rate = int(getattr(getattr(getattr(pipe, "vocoder", None), "config", None), "output_sampling_rate", 24000) or 24000)
+        if mux_audio(saved_path, audio_track[0] if isinstance(audio_track, (list, tuple)) else audio_track, rate, np_mod):
+            log(f"Soundtrack added ({rate} Hz).")
     export_s = time.perf_counter() - t_exp0
     latents_path = None
     if lat_box:

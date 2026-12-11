@@ -9,6 +9,7 @@ const EMBEDDED_RUNTIME: &[(&str, &str)] = &[
     ("__init__.py", include_str!("ecto_runtime/__init__.py")),
     ("attention.py", include_str!("ecto_runtime/attention.py")),
     ("base.py", include_str!("ecto_runtime/base.py")),
+    ("catalog.py", include_str!("ecto_runtime/catalog.py")),
     ("cli.py", include_str!("ecto_runtime/cli.py")),
     ("doctor.py", include_str!("ecto_runtime/doctor.py")),
     ("guidance.py", include_str!("ecto_runtime/guidance.py")),
@@ -16,6 +17,7 @@ const EMBEDDED_RUNTIME: &[(&str, &str)] = &[
     ("local_models.py", include_str!("ecto_runtime/local_models.py")),
     ("lora.py", include_str!("ecto_runtime/lora.py")),
     ("memory.py", include_str!("ecto_runtime/memory.py")),
+    ("models.json", MODEL_CATALOG_JSON),
     ("output.py", include_str!("ecto_runtime/output.py")),
     ("parallel.py", include_str!("ecto_runtime/parallel.py")),
     ("pipeline.py", include_str!("ecto_runtime/pipeline.py")),
@@ -26,15 +28,54 @@ const EMBEDDED_RUNTIME: &[(&str, &str)] = &[
     ("text_encoders.py", include_str!("ecto_runtime/text_encoders.py")),
     ("vae.py", include_str!("ecto_runtime/vae.py")),
 ];
-/// Short names for video models that run well on 16 GB GPUs such as a Kaggle T4.
-const MODEL_ALIASES: &[(&str, &str)] = &[
-    ("wan-1.3b", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"),
-    ("wan2.1-1.3b", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"),
-    ("wan2.2-5b", "Wan-AI/Wan2.2-TI2V-5B-Diffusers"),
-    ("ltx", "Lightricks/LTX-Video"),
-    ("ltx-video", "Lightricks/LTX-Video"),
-    ("cogvideox-2b", "THUDM/CogVideoX-2b"),
-];
+/// The model catalog shared with the Python runtime: aliases, licences, memory needs.
+pub const MODEL_CATALOG_JSON: &str = include_str!("ecto_runtime/models.json");
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CatalogLicence {
+    pub id: String,
+    #[serde(default)]
+    pub accept: bool,
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CatalogModel {
+    pub aliases: Vec<String>,
+    pub repo: String,
+    pub family: String,
+    pub licence: CatalogLicence,
+    pub min_vram_gb: f64,
+    pub t4: String,
+    pub speedups: String,
+    pub runnable: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Catalog {
+    models: Vec<CatalogModel>,
+}
+
+/// Every model Ecto knows by name (parsed once from the embedded models.json).
+pub fn model_catalog() -> &'static [CatalogModel] {
+    static CATALOG: std::sync::OnceLock<Vec<CatalogModel>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str::<Catalog>(MODEL_CATALOG_JSON)
+            .expect("models.json is valid (checked by tests)")
+            .models
+    })
+}
+
+/// The catalog entry for an alias or repo id, case-insensitive.
+pub fn catalog_entry(model: &str) -> Option<&'static CatalogModel> {
+    let lower = model.to_ascii_lowercase();
+    model_catalog()
+        .iter()
+        .find(|m| m.repo.to_ascii_lowercase() == lower || m.aliases.contains(&lower))
+}
 
 /// Runner settings that pass straight through to video_runner.py.
 #[derive(Debug, Clone)]
@@ -125,10 +166,10 @@ pub struct VideoRunOptions<'a> {
 
 pub fn resolve_model_alias(model: &str) -> &str {
     let lower = model.to_ascii_lowercase();
-    MODEL_ALIASES
+    model_catalog()
         .iter()
-        .find(|(alias, _)| *alias == lower)
-        .map(|(_, repo)| *repo)
+        .find(|m| m.aliases.contains(&lower))
+        .map(|m| m.repo.as_str())
         .unwrap_or(model)
 }
 
@@ -673,7 +714,7 @@ mod tests {
         let mut on_disk: Vec<String> = fs::read_dir(&dir)
             .expect("ecto_runtime dir")
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .filter(|n| n.ends_with(".py"))
+            .filter(|n| n.ends_with(".py") || n.ends_with(".json"))
             .collect();
         on_disk.sort();
         let mut embedded: Vec<String> = EMBEDDED_RUNTIME.iter().map(|(n, _)| n.to_string()).collect();
@@ -682,6 +723,36 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn catalog_keeps_the_old_aliases_and_is_consistent() {
+        for (alias, repo) in [
+            ("wan-1.3b", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"),
+            ("wan2.1-1.3b", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"),
+            ("wan2.2-5b", "Wan-AI/Wan2.2-TI2V-5B-Diffusers"),
+            ("ltx", "Lightricks/LTX-Video"),
+            ("ltx-video", "Lightricks/LTX-Video"),
+            ("cogvideox-2b", "THUDM/CogVideoX-2b"),
+            ("WAN-1.3B", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"),
+        ] {
+            assert_eq!(resolve_model_alias(alias), repo);
+        }
+        assert_eq!(resolve_model_alias("some/other-repo"), "some/other-repo");
+        let mut seen = std::collections::HashSet::new();
+        for m in model_catalog() {
+            assert!(!m.aliases.is_empty(), "{} has no alias", m.repo);
+            for a in &m.aliases {
+                assert_eq!(*a, a.to_ascii_lowercase(), "aliases are lower case");
+                assert!(seen.insert(a.clone()), "alias {a} used twice");
+            }
+            assert!(["tested", "untested", "too_big"].contains(&m.t4.as_str()), "{}: t4", m.repo);
+            assert!(["full", "plain"].contains(&m.speedups.as_str()), "{}: speedups", m.repo);
+            assert!(m.min_vram_gb > 0.0);
+            assert!(!m.licence.accept || m.licence.url.starts_with("https://"), "{}: licence url", m.repo);
+            assert!(m.runnable || !m.note.is_empty(), "{}: say why it isn't runnable", m.repo);
+        }
+        assert_eq!(catalog_entry("Kandinsky5-Lite").map(|m| m.family.as_str()), Some("kandinsky5"));
+    }
 
     #[test]
     fn update_branch_prefers_env_then_saved_then_main() {

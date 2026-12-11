@@ -1,0 +1,96 @@
+{
+  "_about": "Video models Ecto knows by name. Read by the Rust CLI (aliases, ecto pull) and the Python runtime (licence and memory checks). min_vram_gb is the least GPU memory the model needs with Ecto's offloading on. t4: tested = run on a Kaggle T4 and timed; untested = expected to fit, not yet proven; too_big = needs more than a 16 GB T4. speedups: full = all Ecto speedups; plain = stock Diffusers path until the speedups are checked on this family.",
+  "models": [
+    {
+      "aliases": ["wan-1.3b", "wan2.1-1.3b"],
+      "repo": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+      "family": "wan",
+      "licence": {"id": "apache-2.0", "accept": false},
+      "min_vram_gb": 8,
+      "t4": "tested",
+      "speedups": "full",
+      "runnable": true
+    },
+    {
+      "aliases": ["wan2.2-5b"],
+      "repo": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+      "family": "wan",
+      "licence": {"id": "apache-2.0", "accept": false},
+      "min_vram_gb": 12,
+      "t4": "tested",
+      "speedups": "full",
+      "runnable": true
+    },
+    {
+      "aliases": ["wan2.2-a14b"],
+      "repo": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+      "family": "wan",
+      "licence": {"id": "apache-2.0", "accept": false},
+      "min_vram_gb": 24,
+      "t4": "too_big",
+      "speedups": "full",
+      "runnable": true
+    },
+    {
+      "aliases": ["ltx", "ltx-video"],
+      "repo": "Lightricks/LTX-Video",
+      "family": "ltx",
+      "licence": {"id": "ltx-video (see model card)", "accept": false},
+      "min_vram_gb": 8,
+      "t4": "tested",
+      "speedups": "full",
+      "runnable": true
+    },
+    {
+      "aliases": ["cogvideox-2b"],
+      "repo": "THUDM/CogVideoX-2b",
+      "family": "cogvideox",
+      "licence": {"id": "apache-2.0", "accept": false},
+      "min_vram_gb": 8,
+      "t4": "untested",
+      "speedups": "full",
+      "runnable": true
+    },
+    {
+      "aliases": ["hunyuan1.5", "hunyuanvideo-1.5"],
+      "repo": "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+      "family": "hunyuan",
+      "licence": {"id": "tencent-hunyuan-community", "accept": true, "url": "https://huggingface.co/tencent/HunyuanVideo-1.5"},
+      "min_vram_gb": 14,
+      "t4": "untested",
+      "speedups": "plain",
+      "runnable": true
+    },
+    {
+      "aliases": ["kandinsky5-lite", "kandinsky-5-lite"],
+      "repo": "kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers",
+      "family": "kandinsky5",
+      "licence": {"id": "mit", "accept": false},
+      "min_vram_gb": 12,
+      "t4": "untested",
+      "speedups": "plain",
+      "runnable": true
+    },
+    {
+      "aliases": ["ltx-2.5", "ltx2.5"],
+      "repo": "Lightricks/LTX-2.5-Diffusers",
+      "family": "ltx2",
+      "licence": {"id": "ltx-2.x-community-license-agreement", "accept": true, "url": "https://huggingface.co/Lightricks/LTX-2.5-Diffusers"},
+      "min_vram_gb": 24,
+      "t4": "too_big",
+      "speedups": "plain",
+      "runnable": true
+    },
+    {
+      "aliases": ["minimax-h3"],
+      "repo": "MiniMaxAI/MiniMax-H3",
+      "family": "minimax",
+      "licence": {"id": "minimax-h3-community", "accept": true, "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3"},
+      "min_vram_gb": 80,
+      "t4": "too_big",
+      "speedups": "plain",
+      "runnable": false,
+      "note": "33B model. Not wired into Ecto yet and not tested."
+    }
+  ]
+}

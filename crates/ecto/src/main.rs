@@ -158,6 +158,9 @@ enum Commands {
         /// Load strictly from local cached snapshots without Hugging Face Hub HTTP calls
         #[arg(long, default_value_t = false)]
         local_files_only: bool,
+        /// You have read and accept the model's licence (asked once for models whose licence needs it)
+        #[arg(long = "accept-licence", alias = "accept-license", default_value_t = false)]
+        accept_licence: bool,
         /// Optional few-step distilled LoRA repo or .safetensors path
         #[arg(long, default_value = "")]
         lora: String,
@@ -388,6 +391,7 @@ async fn main() {
             schedule_cache,
             fast_shards,
             local_files_only,
+            accept_licence,
             lora,
             lora_scale,
             scheduler,
@@ -413,6 +417,9 @@ async fn main() {
             }
             if seconds > 0.0 {
                 extra.splice(0..0, ["--seconds".to_string(), seconds.to_string()]);
+            }
+            if accept_licence {
+                extra.push("--accept-licence".to_string());
             }
             let plan_only = plan_only || explain;
             let tuning = RunnerTuning {

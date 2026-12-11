@@ -19,4 +19,4 @@ What Ecto adds on top of a plain Diffusers call:
 """
 
 # Every module of the package. Imports between them form no cycle (checked by tests/runtime_units.py).
-MODULES = ("base", "vae", "local_models", "state", "loading", "quant", "doctor", "attention", "refine", "memory", "step_cache", "guidance", "parallel", "text_encoders", "lora", "output", "pipeline", "cli")
+MODULES = ("base", "catalog", "vae", "local_models", "state", "loading", "quant", "doctor", "attention", "refine", "memory", "step_cache", "guidance", "parallel", "text_encoders", "lora", "output", "pipeline", "cli")

@@ -118,6 +118,48 @@ def test_cli():
           all(hasattr(args, k) for spec in c.PRESETS.values() for k in spec))
 
 
+def test_catalog():
+    import tempfile
+
+    cat = mod("catalog")
+    t4 = {"device": "cuda", "name": "Tesla T4", "total_vram_gb": 14.6}
+    check("catalog: aliases and repos resolve", cat.catalog_entry("WAN-1.3B")["repo"] == "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+          and cat.catalog_entry("kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers")["family"] == "kandinsky5")
+    check("catalog: unknown models pass through", cat.apply_catalog(NS(model="/my/local/model"), t4) is None)
+    families = set(mod("base").VIDEO_FAMILIES) | {"minimax"}
+    check("catalog: every family is known to the runtime", all(e["family"] in families for e in cat.load_catalog()))
+
+    def refused(fn):
+        try:
+            fn()
+        except SystemExit as exc:
+            return str(exc)
+        return ""
+
+    with tempfile.TemporaryDirectory() as home:
+        os.environ["ECTO_HOME"] = home
+        msg = refused(lambda: cat.apply_catalog(NS(model="ltx-2.5", accept_licence=False), t4))
+        check("catalog: licence must be accepted first", "--accept-licence" in msg)
+        msg = refused(lambda: cat.apply_catalog(NS(model="ltx-2.5", accept_licence=True), t4))
+        check("catalog: T4 gets a clear memory error", "24 GB" in msg and "wan-1.3b" in msg)
+        check("catalog: acceptance is remembered", "Lightricks/LTX-2.5-Diffusers" in (Path(home) / "licences.json").read_text())
+        check("catalog: not-runnable models are refused", "isn't supported" in refused(lambda: cat.apply_catalog(NS(model="minimax-h3"), t4)))
+        args = NS(model="kandinsky5-lite", accept_licence=False, cache="fbc", compile="auto", attn="auto", parallel_mode="auto")
+        cat.apply_catalog(args, t4)
+        check("catalog: new families run plain", (args.cache, args.compile, args.attn, args.parallel_mode) == ("off", "off", "sdpa", "single"))
+        args = NS(model="wan-1.3b", cache="fbc")
+        cat.apply_catalog(args, t4)
+        check("catalog: checked families keep their speedups", args.cache == "fbc")
+        os.environ.pop("ECTO_HOME")
+    try:
+        import numpy as np
+    except ImportError:
+        print("SKIP audio test (numpy not installed)")
+        return
+    pcm = mod("output").audio_to_pcm16(np.array([[0.0, 0.5, 2.0], [0.0, -0.5, -2.0]], dtype=np.float32), np)
+    check("output: stereo audio becomes int16 samples x channels", pcm.shape == (3, 2) and pcm[2, 0] == 32767 and pcm[2, 1] == -32767)
+
+
 def test_torch_parts():
     try:
         import torch
@@ -133,7 +175,7 @@ def test_torch_parts():
 
 if __name__ == "__main__":
     for t in (test_package_layout, test_loading, test_base_and_memory, test_guidance_and_text,
-              test_parallel_and_output, test_cli, test_torch_parts):
+              test_parallel_and_output, test_cli, test_catalog, test_torch_parts):
         t()
     print(f"{len(FAILS)} failed" if FAILS else "all passed")
     sys.exit(1 if FAILS else 0)

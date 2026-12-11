@@ -484,6 +484,47 @@ def resolve_ffmpeg_bin() -> str | None:
     return None
 
 
+def audio_to_pcm16(audio, np_mod):
+    """A model's audio (tensor or array, [ch, n] or [n] or [1, ch, n], floats in -1..1) -> int16 [n, ch]."""
+    if hasattr(audio, "detach"):
+        audio = audio.detach().float().cpu().numpy()
+    a = np_mod.asarray(audio, dtype=np_mod.float32)
+    while a.ndim > 2:
+        a = a[0]
+    if a.ndim == 1:
+        a = a[:, None]
+    elif a.shape[0] <= 2 < a.shape[1]:
+        a = a.T  # channels first -> samples first
+    return (np_mod.clip(a, -1.0, 1.0) * 32767.0).astype(np_mod.int16)
+
+
+def mux_audio(video_path: str, audio, sample_rate: int, np_mod) -> bool:
+    """Add a model's soundtrack to the written clip. Keeps the silent clip if anything fails."""
+    import wave
+
+    ff = resolve_ffmpeg_bin()
+    if not ff or not str(video_path).lower().endswith(".mp4"):
+        return False
+    pcm = audio_to_pcm16(audio, np_mod)
+    vid = Path(video_path)
+    wav, tmp = vid.with_suffix(".audio.wav"), vid.with_suffix(".muxing.mp4")
+    try:
+        with wave.open(str(wav), "wb") as w:
+            w.setnchannels(int(pcm.shape[1]))
+            w.setsampwidth(2)
+            w.setframerate(int(sample_rate))
+            w.writeframes(pcm.tobytes())
+        cmd = [ff, "-y", "-loglevel", "error", "-i", str(vid), "-i", str(wav), "-c:v", "copy", "-c:a", "aac", "-shortest", str(tmp)]
+        if subprocess.run(cmd, capture_output=True).returncode != 0 or not tmp.exists():
+            log("Could not add the soundtrack; the clip is saved without sound.")
+            return False
+        tmp.replace(vid)
+        return True
+    finally:
+        wav.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
+
+
 def has_nvenc(ffmpeg_bin: str) -> bool:
     if ffmpeg_bin in _NVENC_CACHE:
         return _NVENC_CACHE[ffmpeg_bin]
