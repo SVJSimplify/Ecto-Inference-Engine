@@ -759,7 +759,7 @@ def _analyze_and_prefetch_model_shards(model_dir: str, skip_attrs=None, fast_sha
 # --serve keeps the process (and the text encoder, ~75 s of each cold load on Wan) alive between jobs.
 # Only text encoders are reused: they are never wrapped by Ecto's speed hooks, so reusing them cannot
 # leak per-job state. Denoiser and VAE reload per job (a few seconds from the page cache).
-SERVE_STATE = {"active": False, "te_cache": {}, "job": None}
+SERVE_STATE = {"active": False, "te_cache": {}, "pipe_cache": {}, "job": None}
 
 
 DEBUG_STATE = {"stage": "startup", "plan": None, "sizes": None, "torch": None}
@@ -6065,7 +6065,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         te_ids = sorted(f"{k}:{id(v)}" for k, v in ((reuse_te or skip_te) or {}).items()) if isinstance(reuse_te or skip_te, dict) else str(bool(skip_te))
         pipe_key = json.dumps([str(args.model), str(dtype), te_ids, bool(getattr(args, "local_files_only", False))])
     cached = SERVE_STATE.setdefault("pipe_cache", {}).get(pipe_key) if pipe_key else None
-    if cached is None and SERVE_STATE["pipe_cache"]:
+    if cached is None and SERVE_STATE.get("pipe_cache"):
         # A different model: drop the spare copy of the old one before loading, or both (plus a new spare copy)
         # sit in RAM at once and Kaggle kills the notebook for running out of memory.
         SERVE_STATE["pipe_cache"] = {}
