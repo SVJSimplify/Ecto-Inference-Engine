@@ -63,6 +63,8 @@ jobs:
           ruff check --select F821,F823,E9 crates/ecto/src/engine/video_runner.py crates/ecto/src/engine/ecto_runtime
       - name: Runtime unit tests
         run: python tests/runtime_units.py
+      - name: README results and model tables match bench/results and models.json
+        run: python bench/readme_results.py --check
       - name: Build the ecto binary
         run: cargo build --locked
       - name: Runner smoke test (tiny Wan, VACE and LTX on CPU)
