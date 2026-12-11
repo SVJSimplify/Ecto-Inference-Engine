@@ -297,5 +297,4 @@ python tests/serve_api_smoke.py     # job API + studio page (after cargo build)
 6. Research: noise-level placement sweep, head-only mini steps
 7. Native Windows; low-end GPUs (e.g. GeForce 920MX, 2 GB)
 
-The `site/` folder is the website; the TypeScript/WebGPU workbench at the repo root (`npm run dev`) is an
-experiment and not part of the video path.
+The `site/` folder is the website.
