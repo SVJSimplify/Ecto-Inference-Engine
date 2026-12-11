@@ -209,7 +209,7 @@ fi
 echo "[5/5] Scanning local models & verifying GPU runtime..."
 if [ -x "$ECTO_BIN" ]; then
   "$ECTO_BIN" scan || true
-  "$ECTO_BIN" bench --compare --gpu auto || true
+  "$ECTO_BIN" doctor || true
 else
   echo "      Skipping CLI checks: ecto binary not built (ecto-bench / ecto-compare still work)."
 fi

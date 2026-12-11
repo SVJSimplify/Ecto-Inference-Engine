@@ -280,7 +280,10 @@ enum Commands {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
+    // RUST_LOG wins; by default hide wgpu/naga's Vulkan surface warnings, which are noise on headless GPU boxes.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,wgpu_hal=error,wgpu_core=error,naga=error"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
     let cli = Cli::parse();
 
     match cli.command {
