@@ -48,6 +48,14 @@ def render(rows: list) -> str:
             f"{(str(r['ssim_pct']) + '%') if d else '-'} | {round(e.get('peak_vram_mb') or 0) / 1024:.1f} GB | "
             f"[json](bench/results/{r['_file']}) |"
         )
+    out.append("")
+    for r in rows:
+        e, d = r["ecto"], r.get("diffusers")
+        gpus = "both GPUs" if "gpu2" in (e.get("compile") or "") else "one GPU"
+        line = f"- {r['_file']}: Ecto used {gpus}, cache {e.get('cache') or 'off'}, attention {e.get('attn')}"
+        if d:
+            line += f"; stock Diffusers used one GPU, cache {d.get('cache') or 'off'}, no compile"
+        out.append(line + ".")
     return "\n".join(out)
 
 

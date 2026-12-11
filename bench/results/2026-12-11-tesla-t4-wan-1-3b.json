@@ -1,0 +1,53 @@
+{
+  "date": "2026-12-11",
+  "commit": "fb7fbae",
+  "gpu": "Tesla T4",
+  "model": "wan-1.3b",
+  "repo": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+  "settings": {
+    "size": "480p",
+    "seconds": 2.0,
+    "steps": 30,
+    "seed": 42,
+    "prompt": "A sailboat crossing calm fjord waters at dawn, mist over the mountains, cinematic"
+  },
+  "wall_s": 955.4,
+  "ecto": {
+    "gen_s": 123.51,
+    "load_s": 224.42,
+    "denoise_s": 88.73,
+    "vae_decode_s": 11.62,
+    "text_encode_s": 23.16,
+    "peak_vram_mb": 12891.9,
+    "frames": 33,
+    "width": 832,
+    "height": 480,
+    "steps": 30,
+    "dtype": "float16",
+    "cache": "first-block-cache(threshold=0.15, schedule=cosine)",
+    "memory_plan": "resident",
+    "attn": "sdpa",
+    "compile": "default/per-block(30)+gpu2(30)"
+  },
+  "diffusers": {
+    "gen_s": 490.48,
+    "load_s": 91.91,
+    "denoise_s": 380.05,
+    "vae_decode_s": 64.73,
+    "text_encode_s": 45.69,
+    "peak_vram_mb": 10805.1,
+    "frames": 33,
+    "width": 832,
+    "height": 480,
+    "steps": 30,
+    "dtype": "float16",
+    "cache": null,
+    "memory_plan": "resident",
+    "attn": "baseline",
+    "compile": null
+  },
+  "speedup_x": 3.97,
+  "denoise_speedup_x": 4.28,
+  "ssim_pct": 87.44,
+  "psnr_db": 27.83
+}
