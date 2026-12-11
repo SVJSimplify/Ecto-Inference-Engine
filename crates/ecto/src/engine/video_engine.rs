@@ -164,6 +164,83 @@ pub struct VideoRunOptions<'a> {
     pub tuning: &'a RunnerTuning,
 }
 
+/// The first NVIDIA GPU's name and memory in GB, from nvidia-smi; None without a driver.
+pub fn first_gpu_vram() -> Option<(String, f64)> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cols = text.lines().next()?.split(',').map(str::trim);
+    let name = cols.next()?.to_string();
+    let mb: f64 = cols.next()?.parse().ok()?;
+    Some((name, mb / 1024.0))
+}
+
+/// Licence and memory checks before a download. `accepted` maps repo -> licence id the user accepted.
+/// Ok(true) means the caller should record the acceptance.
+pub fn check_catalog_entry(
+    m: &CatalogModel,
+    accepted: &std::collections::HashMap<String, String>,
+    accept: bool,
+    gpu: Option<&(String, f64)>,
+) -> Result<bool, String> {
+    if !m.runnable {
+        return Err(format!("{} isn't supported by Ecto yet. {}", m.repo, m.note));
+    }
+    if let Some((name, have)) = gpu {
+        if m.min_vram_gb > have + 0.5 && std::env::var("ECTO_SKIP_VRAM_CHECK").as_deref() != Ok("1") {
+            let fits: Vec<&str> = model_catalog()
+                .iter()
+                .filter(|o| o.runnable && o.min_vram_gb <= *have)
+                .map(|o| o.aliases[0].as_str())
+                .collect();
+            return Err(format!(
+                "{} needs about {} GB of GPU memory and this GPU ({}) has {:.0} GB. Models that fit: {}. \
+                 Set ECTO_SKIP_VRAM_CHECK=1 to try anyway.",
+                m.repo,
+                m.min_vram_gb,
+                name,
+                have,
+                fits.join(", ")
+            ));
+        }
+    }
+    if m.licence.accept && accepted.get(&m.repo) != Some(&m.licence.id) {
+        if !accept {
+            return Err(format!(
+                "{} uses the {} licence, which you need to read and accept first: {}. \
+                 Run again with --accept-licence once you have.",
+                m.repo, m.licence.id, m.licence.url
+            ));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// `ecto pull <alias>`: the checks above, with acceptances kept in ~/.ecto/licences.json (shared with the runtime).
+pub fn gate_catalog_pull(model: &str, accept: bool) -> Result<String, String> {
+    let Some(m) = catalog_entry(model) else {
+        return Ok(model.to_string());
+    };
+    let path = ecto_home_dir().join("licences.json");
+    let mut accepted: std::collections::HashMap<String, String> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if check_catalog_entry(m, &accepted, accept, first_gpu_vram().as_ref())? {
+        accepted.insert(m.repo.clone(), m.licence.id.clone());
+        let _ = fs::create_dir_all(ecto_home_dir());
+        fs::write(&path, serde_json::to_string_pretty(&accepted).unwrap_or_default()).map_err(|e| e.to_string())?;
+        println!("[ecto pull] Recorded that you accepted the {} licence for {}.", m.licence.id, m.repo);
+    }
+    if m.t4 != "tested" {
+        println!("[ecto pull] Note: {} is {} on a T4.", m.repo, m.t4.replace('_', " "));
+    }
+    Ok(m.repo.clone())
+}
+
 pub fn resolve_model_alias(model: &str) -> &str {
     let lower = model.to_ascii_lowercase();
     model_catalog()
@@ -752,6 +829,23 @@ mod tests {
             assert!(m.runnable || !m.note.is_empty(), "{}: say why it isn't runnable", m.repo);
         }
         assert_eq!(catalog_entry("Kandinsky5-Lite").map(|m| m.family.as_str()), Some("kandinsky5"));
+    }
+
+    #[test]
+    fn pull_checks_licence_memory_and_support() {
+        let none = std::collections::HashMap::new();
+        let t4 = ("Tesla T4".to_string(), 15.0);
+        let ltx2 = catalog_entry("ltx-2.5").unwrap();
+        let err = check_catalog_entry(ltx2, &none, true, Some(&t4)).unwrap_err();
+        assert!(err.contains("24 GB") && err.contains("wan-1.3b"), "{err}");
+        let big = ("A100".to_string(), 80.0);
+        assert!(check_catalog_entry(ltx2, &none, false, Some(&big)).unwrap_err().contains("--accept-licence"));
+        assert_eq!(check_catalog_entry(ltx2, &none, true, Some(&big)), Ok(true));
+        let done: std::collections::HashMap<String, String> =
+            [(ltx2.repo.clone(), ltx2.licence.id.clone())].into_iter().collect();
+        assert_eq!(check_catalog_entry(ltx2, &done, false, Some(&big)), Ok(false));
+        assert_eq!(check_catalog_entry(catalog_entry("wan-1.3b").unwrap(), &none, false, Some(&t4)), Ok(false));
+        assert!(check_catalog_entry(catalog_entry("minimax-h3").unwrap(), &none, true, None).is_err());
     }
 
     #[test]

@@ -46,6 +46,9 @@ enum Commands {
         token: Option<String>,
         #[arg(long, default_value_t = false)]
         all: bool,
+        /// You have read and accept the model's licence (asked once for models whose licence needs it)
+        #[arg(long = "accept-licence", alias = "accept-license", default_value_t = false)]
+        accept_licence: bool,
     },
     /// Scan Hugging Face (~/.cache/huggingface), Ollama (~/.ollama/models), Kaggle, and custom folders
     Scan {
@@ -294,7 +297,19 @@ async fn main() {
             );
             server::serve_http_on(runtime, &host, port, &model, &workers).await;
         }
-        Commands::Pull { source, token, all } => {
+        Commands::Pull {
+            source,
+            token,
+            all,
+            accept_licence,
+        } => {
+            let source = match ecto::engine::video_engine::gate_catalog_pull(&source, accept_licence) {
+                Ok(repo) => repo,
+                Err(msg) => {
+                    eprintln!("[ecto pull] {msg}");
+                    std::process::exit(2);
+                }
+            };
             let resolved_token = token.or_else(|| std::env::var("HF_TOKEN").ok());
             match pull_model(&source, resolved_token.as_deref(), all).await {
                 Ok(rec) => {
