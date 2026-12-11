@@ -137,6 +137,7 @@ html { scroll-padding-top: 96px; }
     <a href="#first-clip">First clip</a>
     <a href="#presets">Presets</a>
     <a href="#two-gpus">Two GPUs</a>
+    <a href="#benchmarks">Benchmarks</a>
     <a href="#studio">Ecto Studio</a>
     <a href="#editing">Editing a video</a>
     <a href="#api">Job API</a>
@@ -150,7 +151,7 @@ html { scroll-padding-top: 96px; }
 
   <main class="doc" id="guide">
     <h1>Ecto docs</h1>
-    <p class="lead">Install Ecto, make a clip, pick a preset and get the most out of your GPU. Every time on this page was measured on a Tesla T4 with Wan 2.1 1.3B at 480p for a 2-second clip, with the model already loaded.</p>
+    <p class="lead">Install Ecto, make a clip, pick a preset and get the most out of your GPU. Unless a section says otherwise, every time on this page was measured on a Tesla T4 with Wan 2.1 1.3B at 480p for a 2-second clip, with the model already loaded.</p>
 
     <section id="install">
       <h2>Install</h2>
@@ -198,6 +199,20 @@ ecto serve --workers auto                         # Ecto Studio and the job API<
         <li><strong>Presets with guidance</strong> (<code>best</code>): the two guidance passes run on separate GPUs, 176 s on one T4 and 126 s on two.</li>
         <li><strong>Many clips</strong>: <code>ecto serve --workers auto</code> runs one clip per GPU, two at a time.</li>
       </ul>
+    </section>
+
+    <section id="benchmarks">
+      <h2>Benchmarks</h2>
+      <p>Measured on Kaggle (two Tesla T4s) on 11 December 2026, 480p, 30 steps, seed 42, same prompt for both. Times cover making the clip with the model already loaded. Ecto ran on both T4s; stock Diffusers ran on one, so these are not like for like.</p>
+      <div class="tbl"><table>
+        <thead><tr><th>Model</th><th>Clip</th><th>Ecto</th><th>Stock Diffusers</th><th>Speedup</th><th>Likeness (SSIM)</th><th>Peak memory</th></tr></thead>
+        <tbody>
+          <tr><td>Wan 2.1 1.3B</td><td>832×480, 33 frames</td><td class="n">123.5 s</td><td class="n">490.5 s</td><td class="n">3.97×</td><td class="n">87.4%</td><td class="n">12.6 GB</td></tr>
+          <tr><td>LTX-Video</td><td>704×480, 49 frames</td><td class="n">51.7 s</td><td class="n">60.2 s</td><td class="n">1.16×</td><td class="n">95.4%</td><td class="n">10.8 GB</td></tr>
+          <tr><td>CogVideoX 2B</td><td>720×480, 49 frames</td><td>Made the clip</td><td>Ran out of memory</td><td>Not measured</td><td>Not measured</td><td>Not measured</td></tr>
+        </tbody>
+      </table></div>
+      <p>LTX-Video's denoising alone is 1.47× faster; its text encoding takes the same time either way, and Ecto's decode is slower (4.5 s against 1.2 s). Ecto loads LTX-Video more slowly (224 s against 78 s) because it compiles each block first. Stock Diffusers ran out of video memory while decoding CogVideoX 2B on one T4, so there is no baseline to compare against yet. Raw results are in <a href="https://github.com/SVJSimplify/Ecto-Inference-Engine/tree/ecto-next/bench/results"><code>bench/results/</code></a>.</p>
     </section>
 
     <section id="studio">
