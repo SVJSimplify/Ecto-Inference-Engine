@@ -47,7 +47,8 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+        # A broken third-party apt source on the runner image must not fail the build.
+        run: (sudo apt-get update -qq || true) && sudo apt-get install -y -qq ffmpeg
       - name: Install the CPU runtime
         run: |
           python -m pip install -q --upgrade pip
