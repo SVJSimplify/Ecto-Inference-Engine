@@ -37,7 +37,7 @@
       "family": "ltx",
       "licence": {"id": "ltx-video (see model card)", "accept": false},
       "min_vram_gb": 8,
-      "t4": "untested",
+      "t4": "tested",
       "speedups": "full",
       "runnable": true
     },

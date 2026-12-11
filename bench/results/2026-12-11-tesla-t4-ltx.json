@@ -1,0 +1,53 @@
+{
+  "date": "2026-12-11",
+  "commit": "4e6361e",
+  "gpu": "Tesla T4",
+  "model": "ltx",
+  "repo": "Lightricks/LTX-Video",
+  "settings": {
+    "size": "480p",
+    "seconds": 2.0,
+    "steps": 30,
+    "seed": 42,
+    "prompt": "A sailboat crossing calm fjord waters at dawn, mist over the mountains, cinematic"
+  },
+  "wall_s": 440.0,
+  "ecto": {
+    "gen_s": 51.65,
+    "load_s": 224.28,
+    "denoise_s": 24.86,
+    "vae_decode_s": 4.46,
+    "text_encode_s": 22.34,
+    "peak_vram_mb": 11033.0,
+    "frames": 49,
+    "width": 704,
+    "height": 480,
+    "steps": 30,
+    "dtype": "float16",
+    "cache": "first-block-cache(threshold=0.15, schedule=cosine)",
+    "memory_plan": "resident",
+    "attn": "sdpa",
+    "compile": "default/per-block(28)+gpu2(28)"
+  },
+  "diffusers": {
+    "gen_s": 60.17,
+    "load_s": 77.86,
+    "denoise_s": 36.45,
+    "vae_decode_s": 1.22,
+    "text_encode_s": 22.5,
+    "peak_vram_mb": 11034.0,
+    "frames": 49,
+    "width": 704,
+    "height": 480,
+    "steps": 30,
+    "dtype": "float16",
+    "cache": null,
+    "memory_plan": "resident",
+    "attn": "baseline",
+    "compile": null
+  },
+  "speedup_x": 1.16,
+  "denoise_speedup_x": 1.47,
+  "ssim_pct": 95.4,
+  "psnr_db": 29.4
+}
