@@ -1,0 +1,67 @@
+name: GPU T4 (Kaggle)
+
+# Manual only. Runs install.sh + bench/record.py on a free Kaggle T4 and fails unless a speedup result comes back.
+# Needs the KAGGLE_API_TOKEN repository secret (a Kaggle API token). Without it the job is skipped.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Model id from models.json
+        default: wan-1.3b
+
+permissions:
+  contents: read
+
+jobs:
+  t4:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - name: Skip without KAGGLE_API_TOKEN
+        if: env.KAGGLE_API_TOKEN == ''
+        run: echo "::notice::KAGGLE_API_TOKEN is not set; skipping the GPU run."
+      - uses: actions/checkout@v4
+        if: env.KAGGLE_API_TOKEN != ''
+      - name: Push the kernel to Kaggle
+        if: env.KAGGLE_API_TOKEN != ''
+        env:
+          MODEL: ${{ inputs.model }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          case "$MODEL$BRANCH" in *[!A-Za-z0-9._/-]*) echo "bad model or branch name"; exit 1 ;; esac
+          pip install -q 'kaggle>=1.8'
+          mkdir k && sed -e "s#__BRANCH__#$BRANCH#" -e "s#__MODEL__#$MODEL#" bench/kaggle_ci/run.py > k/run.py
+          kaggle kernels init -p k
+          jq --arg slug "ecto-gpu-ci" '.id = (.id | sub("/.*"; "/" + $slug)) | .title = "ecto-gpu-ci" | .code_file = "run.py"
+              | .language = "python" | .kernel_type = "script" | .is_private = true | .enable_gpu = true
+              | .enable_internet = true | .machine_shape = "NvidiaTeslaT4"' k/kernel-metadata.json > k/m.json
+          mv k/m.json k/kernel-metadata.json
+          echo "KERNEL=$(jq -r .id k/kernel-metadata.json)" >> "$GITHUB_ENV"
+          kaggle kernels push -p k
+      - name: Wait for the run
+        if: env.KAGGLE_API_TOKEN != ''
+        run: |
+          for _ in $(seq 1 280); do
+            s=$(kaggle kernels status "$KERNEL" 2>&1 | tr 'A-Z' 'a-z')
+            echo "$s"
+            case "$s" in *complete*) exit 0 ;; *error*|*cancel*) exit 1 ;; esac
+            sleep 60
+          done
+          exit 1
+      - name: Download output and check the result
+        if: always() && env.KAGGLE_API_TOKEN != '' && env.KERNEL != ''
+        run: |
+          mkdir out && kaggle kernels output "$KERNEL" -p out
+          tail -40 out/install.log || true
+          f=$(ls out/results/*.json 2>/dev/null | head -1)
+          [ -n "$f" ] || { echo "No result JSON came back."; exit 1; }
+          cat "$f"
+          jq -e '.speedup_x != null' "$f" > /dev/null || { echo "Result has no speedup_x."; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: always() && env.KAGGLE_API_TOKEN != ''
+        with:
+          name: kaggle-t4-output
+          path: out/
+          if-no-files-found: ignore
