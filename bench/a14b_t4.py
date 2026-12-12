@@ -176,6 +176,11 @@ def denoise(experts, emb, neg, sigmas, guide, latents, torch, timings, only=None
 
 
 def denoise_bneck(experts, emb, neg, sigmas, guide, latents, torch, timings, seed):
+    lat = bneck_high(experts, emb, neg, sigmas, guide, latents, torch, timings, seed)
+    return denoise(experts, emb, neg, sigmas, guide, lat, torch, timings, "low")
+
+
+def bneck_high(experts, emb, neg, sigmas, guide, latents, torch, timings, seed):
     """Bottleneck sampling (training-free). The high-noise expert only sets layout and motion, so its
     steps run at half spatial resolution (4x fewer tokens). Its x0 estimate is then upsampled and
     re-noised at full resolution with fresh noise, and the low-noise expert adds detail at full res."""
@@ -209,8 +214,7 @@ def denoise_bneck(experts, emb, neg, sigmas, guide, latents, torch, timings, see
     up = F.interpolate(x0, size=latents.shape[2:], mode="trilinear", align_corners=False)
     g = torch.Generator("cpu").manual_seed(seed + 1)
     eps = torch.randn(latents.shape, generator=g, dtype=torch.float32).to(latents.device)
-    lat = (1.0 - s_next) * up + s_next * eps
-    return denoise(experts, emb, neg, sigmas, guide, lat, torch, timings, "low")
+    return (1.0 - s_next) * up + s_next * eps
 
 
 DECODE_PATH = []
@@ -319,8 +323,12 @@ def main():
     ap.add_argument("--skip-long", action="store_true")
     ap.add_argument("--skip-ecto-baseline", action="store_true")
     ap.add_argument("--skip-bottleneck", action="store_true", help="skip the half-res high-noise experiment")
+    ap.add_argument("--final", action="store_true",
+                    help="final check: half-res + pipeline combined, 5 s clip with half-res, Ecto wan2.2-5b runs")
     ap.add_argument("--pipeline", type=int, default=4, help="clips through the two-GPU expert pipeline (0 = skip)")
     a = ap.parse_args()
+    if a.final:  # reference and plain long clip already measured (Version 5)
+        a.skip_reference = a.skip_long = True
 
     import torch
     from diffusers import AutoencoderKLWan, GGUFQuantizationConfig, WanTransformer3DModel
@@ -389,7 +397,7 @@ def main():
         log(f"{label}: {r['total_s']} s total ({r['model_passes']} passes, decode {r['decode_s']} s)")
         return r, frames_out
 
-    def pipelined(label, prompt, frames, seeds):
+    def pipelined(label, prompt, frames, seeds, bneck=False):
         """Expert pipeline: GPU0 runs the high-noise steps of clip k+1 while GPU1 runs the low-noise
         steps + VAE decode of clip k. Same math as run(), so outputs must match bit-for-bit."""
         import queue
@@ -403,7 +411,12 @@ def main():
             try:
                 for sd in seeds:
                     t0 = time.time()
-                    lat = denoise(experts, emb[prompt], emb[NEG], sig, fast_guide, latents_for(frames, sd), torch, [], "high")
+                    if bneck:
+                        lat = bneck_high(experts, emb[prompt], emb[NEG], sig, fast_guide, latents_for(frames, sd),
+                                         torch, [], sd)
+                    else:
+                        lat = denoise(experts, emb[prompt], emb[NEG], sig, fast_guide, latents_for(frames, sd), torch,
+                                      [], "high")
                     stage_s["high"].append(round(time.time() - t0, 2))
                     q.put((sd, lat.to(d1)))
             except Exception as exc:
@@ -440,12 +453,24 @@ def main():
     runs, clips = {}, {}
     try:
         runs["fast_p1"], clips["fast_p1"] = run("fast_p1", PROMPTS[0], a.frames, "distill", 4, fast_guide, True)
-        runs["fast_p2_warm"], clips["fast_p2"] = run("fast_p2_warm", PROMPTS[1], a.frames, "distill", 4, fast_guide, True)
+        if not a.final:
+            runs["fast_p2_warm"], clips["fast_p2"] = run("fast_p2_warm", PROMPTS[1], a.frames, "distill", 4, fast_guide, True)
         if not a.skip_bottleneck:
             runs["bneck_p1"], clips["bneck_p1"] = run("bneck_p1", PROMPTS[0], a.frames, "distill", 4, fast_guide,
                                                       True, bneck=True)
             runs["bneck_p1"]["speedup_vs_fast"] = round(runs["fast_p1"]["denoise_s"] / runs["bneck_p1"]["denoise_s"], 2)
-        if a.pipeline > 1:
+        if a.final:
+            seeds = [a.seed + k for k in range(a.pipeline)]
+            runs["pipe_bneck_p1"], pouts = pipelined("pipe_bneck_p1", PROMPTS[0], a.frames, seeds, bneck=True)
+            r = runs["pipe_bneck_p1"]
+            r["speedup_vs_fast"] = round(runs["fast_p1"]["total_s"] / r["s_per_clip"], 2)
+            import numpy as np
+            r["max_abs_diff_vs_bneck_seq"] = int(np.abs(
+                np.stack(pouts[a.seed]).astype(int) - np.stack(clips["bneck_p1"]).astype(int)).max())
+            clips["pipe_bneck_p1"] = pouts[a.seed]
+            runs["bneck_long_p1"], _ = run("bneck_long_p1", PROMPTS[0], a.long_frames, "distill", 4, fast_guide,
+                                           True, bneck=True)
+        elif a.pipeline > 1:
             seeds = [a.seed + k for k in range(a.pipeline)]
             runs["pipe_p1"], pouts = pipelined("pipe_p1", PROMPTS[0], a.frames, seeds)
             seq = runs["fast_p1"]["total_s"]  # warm-ish single clip, same prompt/size
@@ -471,7 +496,16 @@ def main():
     gc.collect()
     torch.cuda.empty_cache()
 
-    if not a.skip_ecto_baseline and "fast_p1" in clips:
+    if a.final:
+        for tag, extra in (("default", []), ("cfg_cut10", ["--cfg-steps", "10"])):
+            mp4 = out / f"ecto_wan2.2-5b_{tag}.mp4"
+            cmd = ["ecto", "run", "wan2.2-5b", "--prompt", PROMPTS[0], "--size", "480p", "--seconds", "2",
+                   "--seed", str(a.seed), "--output", str(mp4)] + extra
+            t = time.time()
+            rc = subprocess.run(cmd).returncode
+            res[f"ecto_wan2.2-5b_{tag}"] = {"cmd": " ".join(cmd), "rc": rc, "wall_s": round(time.time() - t, 2)}
+            log(f"ecto wan2.2-5b {tag}: rc {rc}, {res[f'ecto_wan2.2-5b_{tag}']['wall_s']} s")
+    elif not a.skip_ecto_baseline and "fast_p1" in clips:
         t = time.time()
         base = out / "ecto_wan1.3b_p1.mp4"
         cmd = ["ecto", "run", "wan-1.3b", "--prompt", PROMPTS[0], "--size", "480p",
@@ -488,12 +522,12 @@ def main():
     try:
         clip = Clip(torch)
         q = {}
-        ref = clips.get("ref_p1")
+        ref = clips.get("ref_p1") or clips.get("fast_p1")  # final mode has no reference: compare to fast
         for k, f in clips.items():
             p = PROMPTS[1] if k.endswith("p2") else PROMPTS[0]
-            q[k] = clip.report(f, p, ref if k != "ref_p1" and p == PROMPTS[0] else None)
+            q[k] = clip.report(f, p, ref if f is not ref and p == PROMPTS[0] else None)
         res["quality"] = q
-        sbs = [(k, clips[k]) for k in ("ref_p1", "fast_p1", "bneck_p1", "wan1.3b_p1") if k in clips]
+        sbs = [(k, clips[k]) for k in ("ref_p1", "fast_p1", "bneck_p1", "pipe_bneck_p1", "wan1.3b_p1") if k in clips]
         if len(sbs) > 1:
             side_by_side(sbs, out / "side_by_side_p1.mp4")
     except Exception as exc:
