@@ -172,6 +172,44 @@ def denoise(experts, emb, neg, sigmas, guide, latents, torch, timings, only=None
     return latents
 
 
+def denoise_bneck(experts, emb, neg, sigmas, guide, latents, torch, timings, seed):
+    """Bottleneck sampling (training-free). The high-noise expert only sets layout and motion, so its
+    steps run at half spatial resolution (4x fewer tokens). Its x0 estimate is then upsampled and
+    re-noised at full resolution with fresh noise, and the low-noise expert adds detail at full res."""
+    import torch.nn.functional as F
+    hi = [i for i in range(len(sigmas) - 1) if sigmas[i] * 1000.0 >= BOUNDARY]
+    x = F.avg_pool3d(latents, (1, 2, 2)) * 2.0  # 4 iid N(0,1) averaged -> std 1/2, rescale to 1
+    m = experts["high"]
+    dev = next(m.parameters()).device
+    x0 = x
+    for i in hi:
+        s_, s_next = sigmas[i], sigmas[i + 1]
+        xin = x.to(dev, torch.float16)
+        ts = torch.tensor([s_ * 1000.0], device=dev)
+        torch.cuda.synchronize(dev)
+        t0 = time.time()
+        with torch.inference_mode():
+            v = m(hidden_states=xin, timestep=ts, encoder_hidden_states=emb[dev], return_dict=False)[0].float()
+            if guide["high"] != 1.0:
+                vu = m(hidden_states=xin, timestep=ts, encoder_hidden_states=neg[dev], return_dict=False)[0].float()
+                v = vu + guide["high"] * (v - vu)
+        torch.cuda.synchronize(dev)
+        timings.append(round(time.time() - t0, 2))
+        if not torch.isfinite(v).all():
+            raise RuntimeError(f"non-finite output at bottleneck step {i}")
+        v = v.to(x.device)
+        if i == hi[-1]:
+            x0 = x - s_ * v  # flow matching: x = (1-s) x0 + s eps, v = eps - x0
+        else:
+            x = x + (s_next - s_) * v
+    s_next = sigmas[hi[-1] + 1]
+    up = F.interpolate(x0, size=latents.shape[2:], mode="trilinear", align_corners=False)
+    g = torch.Generator("cpu").manual_seed(seed + 1)
+    eps = torch.randn(latents.shape, generator=g, dtype=torch.float32).to(latents.device)
+    lat = (1.0 - s_next) * up + s_next * eps
+    return denoise(experts, emb, neg, sigmas, guide, lat, torch, timings, "low")
+
+
 def decode(vae, latents, torch):
     dev = next(vae.parameters()).device
     z = latents.to(dev, torch.float32)
@@ -258,6 +296,7 @@ def main():
     ap.add_argument("--skip-reference", action="store_true")
     ap.add_argument("--skip-long", action="store_true")
     ap.add_argument("--skip-ecto-baseline", action="store_true")
+    ap.add_argument("--skip-bottleneck", action="store_true", help="skip the half-res high-noise experiment")
     ap.add_argument("--pipeline", type=int, default=4, help="clips through the two-GPU expert pipeline (0 = skip)")
     a = ap.parse_args()
 
@@ -306,14 +345,18 @@ def main():
         shape = (1, 16, (frames - 1) // 4 + 1, a.height // 8, a.width // 8)
         return torch.randn(shape, generator=g, dtype=torch.float32).to(d0)
 
-    def run(label, prompt, frames, kind, steps, guide, lora_on):
+    def run(label, prompt, frames, kind, steps, guide, lora_on, bneck=False):
         for h in hooks.values():
             h.scale = 1.0 if lora_on else 0.0
         steps_t = []
         torch.cuda.reset_peak_memory_stats(d0)
         torch.cuda.reset_peak_memory_stats(d1)
         t = time.time()
-        lat = denoise(experts, emb[prompt], emb[NEG], schedule(kind, steps), guide, latents_for(frames), torch, steps_t)
+        if bneck:
+            lat = denoise_bneck(experts, emb[prompt], emb[NEG], schedule(kind, steps), guide, latents_for(frames),
+                                torch, steps_t, a.seed)
+        else:
+            lat = denoise(experts, emb[prompt], emb[NEG], schedule(kind, steps), guide, latents_for(frames), torch, steps_t)
         t_den = time.time() - t
         t = time.time()
         frames_out = decode(vae, lat, torch)
@@ -377,6 +420,10 @@ def main():
     try:
         runs["fast_p1"], clips["fast_p1"] = run("fast_p1", PROMPTS[0], a.frames, "distill", 4, fast_guide, True)
         runs["fast_p2_warm"], clips["fast_p2"] = run("fast_p2_warm", PROMPTS[1], a.frames, "distill", 4, fast_guide, True)
+        if not a.skip_bottleneck:
+            runs["bneck_p1"], clips["bneck_p1"] = run("bneck_p1", PROMPTS[0], a.frames, "distill", 4, fast_guide,
+                                                      True, bneck=True)
+            runs["bneck_p1"]["speedup_vs_fast"] = round(runs["fast_p1"]["denoise_s"] / runs["bneck_p1"]["denoise_s"], 2)
         if a.pipeline > 1:
             seeds = [a.seed + k for k in range(a.pipeline)]
             runs["pipe_p1"], pouts = pipelined("pipe_p1", PROMPTS[0], a.frames, seeds)
@@ -424,7 +471,7 @@ def main():
             p = PROMPTS[1] if k.endswith("p2") else PROMPTS[0]
             q[k] = clip.report(f, p, ref if k != "ref_p1" and p == PROMPTS[0] else None)
         res["quality"] = q
-        sbs = [(k, clips[k]) for k in ("ref_p1", "fast_p1", "wan1.3b_p1") if k in clips]
+        sbs = [(k, clips[k]) for k in ("ref_p1", "fast_p1", "bneck_p1", "wan1.3b_p1") if k in clips]
         if len(sbs) > 1:
             side_by_side(sbs, out / "side_by_side_p1.mp4")
     except Exception as exc:
