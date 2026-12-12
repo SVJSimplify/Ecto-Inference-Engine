@@ -112,7 +112,20 @@ Wan2.1 T2V 1.3B, 832x480, 33 frames, 30 steps (8 for CausVid), CFG 5, shift 3, s
 
 What this shows: Ecto's quality preset is the fastest near-lossless mode (19% faster than Wan2GP TeaCache, 2.2x ComfyUI plain), and 4.0x ComfyUI plain on two T4s. Ecto loses on plain 30 steps (12% slower than ComfyUI), on CausVid 8 steps (ComfyUI 1.9x faster) and on memory (Wan2GP needs 5 GB).
 
-Settings that differ: text encoder (Ecto int8 UMT5, ComfyUI fp8 scaled UMT5, Wan2GP its default); sampler (UniPC in Ecto and Wan2GP, uni_pc with the simple schedule in ComfyUI); ComfyUI and Wan2GP use one T4. Wan 2.2 rows are not in yet: that suite hit a read-only disk on Kaggle after the Wan 2.1 suite and is being rerun on its own.
+Settings that differ: text encoder (Ecto int8 UMT5, ComfyUI fp8 scaled UMT5, Wan2GP its default); sampler (UniPC in Ecto and Wan2GP, uni_pc with the simple schedule in ComfyUI); ComfyUI and Wan2GP use one T4. The first Wan 2.2 attempt hit a read-only disk on Kaggle; the rows below are from a rerun on a fresh machine.
+
+Wan 2.2 (`--suite wan22`, Kaggle Version 8, Dec 12 2026), same prompt, 832x480, 33 frames. 5B: 30 steps, CFG 5, shift 5. A14B: Q4_K_M GGUF experts, lightx2v 4-step LoRA, Euler. Likeness is against Ecto's plain run of the same model.
+
+| Model, mode | Engine | GPUs | Gen s | Load s | Peak VRAM GB | CLIP text | Likeness |
+|---|---|---|---|---|---|---|---|
+| 5B plain 30 steps | Ecto | 1 | 216.6 | 291.2 | 12.8 | 33.89 | ref |
+| 5B plain 30 steps | ComfyUI | 1 | **153.4** | 46.0 | 14.5 | 33.95 | 0.846 |
+| 5B quality preset | Ecto | 1 and 2 | out of memory (bug) | | | | |
+| A14B 4 steps | Ecto (2-GPU split) | 2 | 167.0 | 158.8 | 12.5 + 14.6 | 33.29 | ref |
+| A14B 4 steps + half-res | Ecto | 2 | **126.8** | 158.8 | 12.5 + 14.6 | 34.51 | 0.911 |
+| A14B 4 steps | ComfyUI (ComfyUI-GGUF) | 1 | 186.7 | 68.8 | 13.1 | 33.72 | 0.972 |
+
+Wan2GP failed both Wan 2.2 rows: its process found no writable temp folder after the A14B and ComfyUI downloads, so it is left out here. On A14B Ecto is 1.47x ComfyUI with half-res (1.12x without). On 5B plain, ComfyUI is 1.41x faster than Ecto, and Ecto's 5B quality preset runs out of memory on a 15 GB T4.
 
 ### Wan 2.2 T2V A14B on free Kaggle 2x T4 (measured, Dec 12 2026)
 
