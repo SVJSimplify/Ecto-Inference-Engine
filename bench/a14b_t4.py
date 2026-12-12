@@ -143,12 +143,15 @@ def schedule(kind, steps):
     return shifted(lin, 12.0) + [0.0]  # Wan2.2 T2V default sample_shift 12
 
 
-def denoise(experts, emb, neg, sigmas, guide, latents, torch, timings):
-    """Euler flow matching. experts = {'high': model on cuda:0, 'low': model on cuda:1}."""
+def denoise(experts, emb, neg, sigmas, guide, latents, torch, timings, only=None):
+    """Euler flow matching. experts = {'high': model on cuda:0, 'low': model on cuda:1}.
+    only='high'/'low' runs just that expert's steps (used by the two-GPU expert pipeline)."""
     for i in range(len(sigmas) - 1):
         s, s_next = sigmas[i], sigmas[i + 1]
         t = s * 1000.0
         stage = "high" if t >= BOUNDARY else "low"
+        if only and stage != only:
+            continue
         m = experts[stage]
         dev = next(m.parameters()).device
         x = latents.to(dev, torch.float16)
@@ -255,6 +258,7 @@ def main():
     ap.add_argument("--skip-reference", action="store_true")
     ap.add_argument("--skip-long", action="store_true")
     ap.add_argument("--skip-ecto-baseline", action="store_true")
+    ap.add_argument("--pipeline", type=int, default=4, help="clips through the two-GPU expert pipeline (0 = skip)")
     a = ap.parse_args()
 
     import torch
@@ -297,8 +301,8 @@ def main():
 
     emb = {p: {d0: e.to(d0, torch.float16), d1: e.to(d1, torch.float16)} for p, e in emb_cpu.items()}
 
-    def latents_for(frames):
-        g = torch.Generator("cpu").manual_seed(a.seed)
+    def latents_for(frames, seed=None):
+        g = torch.Generator("cpu").manual_seed(a.seed if seed is None else seed)
         shape = (1, 16, (frames - 1) // 4 + 1, a.height // 8, a.width // 8)
         return torch.randn(shape, generator=g, dtype=torch.float32).to(d0)
 
@@ -321,12 +325,66 @@ def main():
         log(f"{label}: {r['total_s']} s total ({r['model_passes']} passes, decode {r['decode_s']} s)")
         return r, frames_out
 
+    def pipelined(label, prompt, frames, seeds):
+        """Expert pipeline: GPU0 runs the high-noise steps of clip k+1 while GPU1 runs the low-noise
+        steps + VAE decode of clip k. Same math as run(), so outputs must match bit-for-bit."""
+        import queue
+        import threading
+        for h in hooks.values():
+            h.scale = 1.0
+        sig = schedule("distill", 4)
+        q, outs, errs, stage_s = queue.Queue(maxsize=1), {}, [], {"high": [], "low_decode": []}
+
+        def gpu0():
+            try:
+                for sd in seeds:
+                    t0 = time.time()
+                    lat = denoise(experts, emb[prompt], emb[NEG], sig, fast_guide, latents_for(frames, sd), torch, [], "high")
+                    stage_s["high"].append(round(time.time() - t0, 2))
+                    q.put((sd, lat.to(d1)))
+            except Exception as exc:
+                errs.append(exc)
+            q.put(None)
+
+        def gpu1():
+            while (item := q.get()) is not None:
+                sd, lat = item
+                try:
+                    t0 = time.time()
+                    lat = denoise(experts, emb[prompt], emb[NEG], sig, fast_guide, lat, torch, [], "low")
+                    outs[sd] = decode(vae, lat, torch)
+                    stage_s["low_decode"].append(round(time.time() - t0, 2))
+                except Exception as exc:  # keep draining so GPU0 never blocks on a full queue
+                    errs.append(exc)
+
+        t = time.time()
+        th = [threading.Thread(target=f) for f in (gpu0, gpu1)]
+        [x.start() for x in th]
+        [x.join() for x in th]
+        wall = time.time() - t
+        if errs:
+            raise errs[0]
+        for sd, fr in outs.items():
+            save_mp4(fr, out / f"{label}_seed{sd}.mp4")
+        r = {"clips": len(seeds), "wall_s": round(wall, 2), "s_per_clip": round(wall / len(seeds), 2),
+             "stage_s": stage_s}
+        log(f"{label}: {len(seeds)} clips in {r['wall_s']} s ({r['s_per_clip']} s/clip)")
+        return r, outs
+
     fast_guide = {"high": 1.0, "low": 1.0}
     ref_guide = {"high": a.guidance[0], "low": a.guidance[1]}
     runs, clips = {}, {}
     try:
         runs["fast_p1"], clips["fast_p1"] = run("fast_p1", PROMPTS[0], a.frames, "distill", 4, fast_guide, True)
         runs["fast_p2_warm"], clips["fast_p2"] = run("fast_p2_warm", PROMPTS[1], a.frames, "distill", 4, fast_guide, True)
+        if a.pipeline > 1:
+            seeds = [a.seed + k for k in range(a.pipeline)]
+            runs["pipe_p1"], pouts = pipelined("pipe_p1", PROMPTS[0], a.frames, seeds)
+            seq = runs["fast_p1"]["total_s"]  # warm-ish single clip, same prompt/size
+            runs["pipe_p1"]["speedup_vs_sequential"] = round(seq * len(seeds) / runs["pipe_p1"]["wall_s"], 2)
+            import numpy as np
+            runs["pipe_p1"]["max_abs_diff_vs_sequential"] = int(np.abs(
+                np.stack(pouts[a.seed]).astype(int) - np.stack(clips["fast_p1"]).astype(int)).max())
         if not a.skip_reference:
             runs["reference_p1"], clips["ref_p1"] = run("reference_p1", PROMPTS[0], a.frames, "base",
                                                          a.reference_steps, ref_guide, False)
