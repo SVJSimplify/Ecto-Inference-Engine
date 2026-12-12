@@ -119,10 +119,16 @@ mist over the mountains, cinematic". Stock full-precision Diffusers doesn't fit 
 | Ecto fast | lightx2v 4-step distill LoRA (rank 64), CFG off = 4 passes, fp16 VAE decode | 163 s (9.2x) | 34.89 | 0.894 |
 | + half-res first steps | high-noise steps at half width and height, re-noised at full size | **113 s (13.2x)** | 34.81 | 0.881 |
 | Two-GPU pipeline, 4 clips | GPU 0 does clip k+1's high steps while GPU 1 finishes clip k | 114 s per clip (1.43x) | same pixels (max diff 1/255) | |
+| Half-res + pipeline, 4 clips (Version 6) | both of the above together | **101.7 s per clip (14.7x)** | 34.82 | same pixels as half-res alone (max diff 1/255) |
 
 Wan's own default is 40 steps with CFG (80 passes), so the gap against that is about twice as large; we measured
 20. Temporal consistency was 0.998 to 0.999 for all of them. Raw numbers are in `a14b_results.json` from
-[Version 5](https://www.kaggle.com/code/reallifestories77/notebook81c2dd2996) of the Kaggle notebook.
+[Version 5](https://www.kaggle.com/code/reallifestories77/notebook81c2dd2996) of the Kaggle notebook. Version 6
+(`--final`) repeated the fast run at 154 s and half-res at 105 s (1.68x, likeness to the fast clip 0.912).
+
+Same Version 6 run, Wan 2.2 TI2V 5B through `ecto run wan2.2-5b --size 480p --seconds 2` (864x480, 49 frames,
+30 steps, CFG on, `max` mode on both T4s): 233 s to generate (text 42 s, denoise 139 s, decode 52 s), 232 s to
+load (218 s of it reading weights from disk), peak 12.4 GB on GPU 0 and 2.2 GB on GPU 1.
 
 Run it on Kaggle (GPU T4 x2, internet on):
 
@@ -137,7 +143,8 @@ Options: `--skip-reference`, `--skip-bottleneck` (half-res steps), `--pipeline N
 pipeline, 0 = off), `--final` (half-res and pipeline together, a 5 s clip with half-res, and Wan 2.2 5B through
 `ecto run`), `--quant`, `--width`, `--height`, `--frames`.
 
-Not working yet: a 5 s clip (81 frames) at full size runs out of memory on GPU 0. A14B is a benchmark script
+Not working yet: a 5 s clip (81 frames) at full size runs out of memory on GPU 0; with half-res steps it gets past
+GPU 0 and then runs out on GPU 1 (low expert plus VAE). A14B is a benchmark script
 for now; `ecto run wan2.2-a14b` still needs 24 GB.
 
 ## Using it
