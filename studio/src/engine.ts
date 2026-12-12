@@ -118,6 +118,22 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   return (body ? JSON.parse(body) : null) as T;
 }
 
+/** A video model the engine can run (from /v1/ecto/models). */
+export interface VideoModel {
+  id: string;
+  repo: string;
+  family: string;
+  min_vram_gb: number;
+  /** How it does on a 16 GB T4: "tested", "untested" or "too_big". */
+  t4: string;
+  note: string;
+  licence_accept: boolean;
+  downloaded: boolean;
+}
+
+/** The fast styles (draft, lightning, fastwan) are built on Wan 2.1 1.3B; other models run "quality". */
+export const runsFastStyles = (model: string) => !model || /wan.*1\.3b/i.test(model);
+
 export const api = {
   health: () => call<unknown>("/v1/ecto/health"),
   profile: () => call<Profile>("/v1/ecto/profile"),
@@ -126,6 +142,8 @@ export const api = {
     call<Job>("/v1/video/jobs", { method: "POST", body: JSON.stringify(req) }),
   /** Older engines have no status route: treat them as ready. */
   status: () => call<WorkerStatus>("/v1/video/status").catch((): WorkerStatus => ({ worker: "ready", queued: 0, running: 0 })),
+  /** Older engines list no catalog: Studio then offers the default model only. */
+  models: () => call<{ catalog?: VideoModel[] }>("/v1/ecto/models").then((r) => r?.catalog ?? []).catch((): VideoModel[] => []),
   cancel: (id: string) => call<Job>(`/v1/video/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
 };
 
