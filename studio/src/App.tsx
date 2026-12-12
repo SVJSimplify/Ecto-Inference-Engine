@@ -8,12 +8,13 @@ import { TitleBar } from "./components/TitleBar";
 import { Create } from "./screens/Create";
 import { Library } from "./screens/Library";
 import { Settings } from "./screens/Settings";
+import { Icon, type IconName } from "./components/Icon";
 
 type Tab = "create" | "library" | "settings";
-const TABS: { id: Tab; label: string }[] = [
-  { id: "create", label: "Create" },
-  { id: "library", label: "Library" },
-  { id: "settings", label: "Settings" },
+const TABS: { id: Tab; label: string; icon: IconName }[] = [
+  { id: "create", label: "Create", icon: "create" },
+  { id: "library", label: "Library", icon: "library" },
+  { id: "settings", label: "Settings", icon: "settings" },
 ];
 
 export function App() {
@@ -36,20 +37,22 @@ export function App() {
     return () => clearTimeout(t);
   }, [onKaggle, relay.status]);
 
+  const list = useMemo(() => [...jobs.values()].sort((a, b) => b.created_ms - a.created_ms), [jobs]);
+  const doneCount = useMemo(() => list.filter((j) => j.status === "done" && j.output).length, [list]);
+
   const navRef = useRef<HTMLSpanElement>(null);
   const [ind, setInd] = useState<{ x: number; w: number } | null>(null);
   useLayoutEffect(() => {
     const place = () => {
       const el = navRef.current?.parentElement?.querySelector<HTMLElement>('.tab[aria-current="page"]');
-      if (el) setInd({ x: el.offsetLeft + 12, w: el.offsetWidth - 24 });
+      if (el) setInd({ x: el.offsetLeft, w: el.offsetWidth });
     };
     place();
     document.fonts?.ready.then(place);
     window.addEventListener("resize", place);
     return () => window.removeEventListener("resize", place);
-  }, [tab]);
+  }, [tab, doneCount]);
 
-  const list = useMemo(() => [...jobs.values()].sort((a, b) => b.created_ms - a.created_ms), [jobs]);
 
   const submit = async (req: JobRequest) => {
     const job = onKaggle ? await relaySubmit(req) : await api.submit(req);
@@ -83,7 +86,9 @@ export function App() {
         <span ref={navRef} className="tab__ind" style={ind ? { transform: `translateX(${ind.x}px)`, width: ind.w } : { width: 0 }} aria-hidden="true" />
         {TABS.map((t) => (
           <button key={t.id} className="tab" aria-current={tab === t.id ? "page" : undefined} onClick={() => setTab(t.id)}>
+            <Icon name={t.icon} size={15} />
             {t.label}
+            {t.id === "library" && doneCount > 0 && <span className="tab__n">{doneCount}</span>}
           </button>
         ))}
       </TitleBar>

@@ -4,6 +4,11 @@
 import { useState } from "react";
 import { metricsOf, type Job, type JobRequest } from "../engine";
 import { Seg } from "./Seg";
+import { Icon, type IconName } from "./Icon";
+
+const KIND_ICON: Record<Kind, IconName> = {
+  look: "layers", light: "sharpen", camera: "play", remove: "x", add: "create", longer: "clock", trim: "edit", free: "feather",
+};
 
 export type Kind = "look" | "light" | "camera" | "remove" | "add" | "longer" | "trim" | "free";
 export type Box = { x: number; y: number; w: number; h: number };
@@ -99,9 +104,11 @@ export function EditPanel({ job, kind, setKind, box, onEdit }: Props) {
 
   return (
     <div className="edit">
+      <div className="edit__h"><Icon name="edit" size={14} />Edit this video<span>Every edit makes a new version</span></div>
       <div className="edit__kinds" role="tablist" aria-label="What to change">
         {KINDS.map((x) => (
           <button key={x.id} role="tab" aria-selected={kind === x.id} className="chip" onClick={() => setKind(x.id)} title={x.hint}>
+            <Icon name={KIND_ICON[x.id]} size={13} />
             {x.label}
           </button>
         ))}
@@ -136,7 +143,7 @@ export function EditPanel({ job, kind, setKind, box, onEdit }: Props) {
           <div className="edit__row">
             <Seg label="Speed" value={speed} onChange={setSpeed}
               options={[{ value: 0.5, label: "0.5x slow" }, { value: 0.75, label: "0.75x" }, { value: 1, label: "1x" }, { value: 1.5, label: "1.5x" }, { value: 2, label: "2x fast" }]} />
-            <button className="btn btn--accent" onClick={() => apply()}>Make new version</button>
+            <button className="btn btn--accent" onClick={() => apply()}><Icon name="check" size={14} />Make new version</button>
           </div>
         </div>
       ) : (
@@ -160,6 +167,7 @@ export function EditPanel({ job, kind, setKind, box, onEdit }: Props) {
             )
           )}
           <button className="btn btn--accent" disabled={kind !== "longer" && !text.trim()} onClick={() => apply()}>
+            <Icon name="check" size={14} />
             Make new version
           </button>
         </div>
