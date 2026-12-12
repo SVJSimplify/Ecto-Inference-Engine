@@ -6,6 +6,11 @@ import { kaggleCell, kaggleSecretCell, linkCode, newLinkCode, unlink, type Targe
 import { relayBye } from "../relay";
 import type { EngineStatus } from "../useEngine";
 import { Seg } from "../components/Seg";
+import { Icon, type IconName } from "../components/Icon";
+
+const H = ({ icon, children }: { icon: IconName; children: string }) => (
+  <h2 className="set__h"><span className="set__ico"><Icon name={icon} size={15} /></span>{children}</h2>
+);
 
 interface Props {
   profile: Profile | null;
@@ -65,15 +70,26 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
 
   return (
     <div className="settings">
-      <h1>Settings</h1>
+      <div className="settings__head">
+        <h1>Settings</h1>
+        <p className="hint">Where clips are made, your Kaggle link and updates.</p>
+      </div>
 
       <section className="set">
-        <h2>This computer</h2>
-        <p className="set__v">{gpu}</p>
+        <H icon="chip">This computer</H>
+        {profile?.gpu ? (
+          <div className="stats">
+            <div className="stat"><span>Graphics card</span><b>{profile.gpu}</b></div>
+            <div className="stat"><span>Memory</span><b>{profile.vram_gb ?? "?"} GB{profile.gpus && profile.gpus > 1 ? " each" : ""}</b></div>
+            <div className="stat"><span>Cards</span><b>{profile.gpus ?? 1}</b></div>
+          </div>
+        ) : (
+          <p className="set__v">{gpu}</p>
+        )}
       </section>
 
       <section className="set">
-        <h2>Where clips are made</h2>
+        <H icon="cloud">Where clips are made</H>
         <p className="hint">
           Leave this empty to use this computer. To use a stronger machine (a cloud or Kaggle GPU running{" "}
           <code>ecto serve</code>), paste its address.
@@ -95,7 +111,7 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
       </section>
 
       <section className="set">
-        <h2>Kaggle</h2>
+        <H icon="link">Kaggle</H>
         {code ? (
           <>
             <div className="row">
@@ -196,7 +212,7 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
 
       {isDesktop && (
         <section className="set">
-          <h2>Updates</h2>
+          <H icon="refresh">Updates</H>
           <p className="hint">Ecto Studio updates itself. New versions download in the background and are checked for a valid signature before they install.</p>
           <div className="row">
             <span className="set__v">Version {version || "…"}</span>
@@ -214,7 +230,7 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
       )}
 
       <section className="set">
-        <h2>About</h2>
+        <H icon="info">About</H>
         <p className="hint">Ecto is open source under the Apache-2.0 licence. Models you download keep their own licences.</p>
       </section>
     </div>

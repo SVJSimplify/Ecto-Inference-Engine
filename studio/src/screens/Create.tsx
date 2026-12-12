@@ -5,12 +5,13 @@ import { Seg } from "../components/Seg";
 import { EditPanel, needsBox, type Box, type Kind } from "../components/EditPanel";
 import { projectVersions, recordVersion } from "../versions";
 import { Mark } from "../components/TitleBar";
+import { Icon, type IconName } from "../components/Icon";
 
-const STYLES: { id: Style; hint: string; t4: string }[] = [
-  { id: "draft", hint: "Quick look. Sharpen the one you like.", t4: "about 15 s" },
-  { id: "lightning", hint: "Fastest. Less detail.", t4: "about 14 s" },
-  { id: "fastwan", hint: "Clean and natural. The usual pick.", t4: "about 30 s" },
-  { id: "quality", hint: "Most detail. Slow.", t4: "about 3 min" },
+const STYLES: { id: Style; hint: string; t4: string; icon: IconName }[] = [
+  { id: "draft", hint: "Quick look. Sharpen the one you like.", t4: "~15 s", icon: "feather" },
+  { id: "lightning", hint: "Fastest. Less detail.", t4: "~14 s", icon: "bolt" },
+  { id: "fastwan", hint: "Clean and natural. The usual pick.", t4: "~30 s", icon: "leaf" },
+  { id: "quality", hint: "Most detail. Slow.", t4: "~3 min", icon: "gem" },
 ];
 
 type Shape = "wide" | "tall" | "square";
@@ -40,6 +41,7 @@ const IDEAS = [
   "A red fox trotting through fresh snow, low sun, slow motion",
   "Rain on a neon street at night, reflections, handheld camera",
 ];
+const IDEA_TAGS = ["Landscape", "Wildlife", "Cinematic"];
 
 interface Props {
   jobs: Job[];
@@ -164,48 +166,70 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
         />
         {shown?.status === "done" && (
           <div className="stage__below">
-            <p className="stage__prompt">{shown.request.prompt}</p>
-            <p className="stage__meta">
-              {isSharpen(shown) ? "Sharpened" : STYLE_NAMES[shown.request.preset ?? ""] ?? "Custom"} · made in {took(shown)}
-            </p>
+            <div className="stage__head">
+              <p className="stage__prompt">{shown.request.prompt}</p>
+              <div className="meta">
+                <span className="tag tag--accent">{isSharpen(shown) ? "Sharpened" : STYLE_NAMES[shown.request.preset ?? ""] ?? "Custom"}</span>
+                {shown.request.size && <span className="tag">{shown.request.size}</span>}
+                {shown.request.seconds && <span className="tag">{shown.request.seconds} s</span>}
+                <span className="tag"><Icon name="clock" size={12} />made in {took(shown)}</span>
+              </div>
+            </div>
             <Versions job={shown} all={jobs} onPick={setSelected} />
             <EditPanel job={shown} kind={kind} setKind={setKind} box={area} onEdit={(req, change) => void submit(req, change)} />
             <ClipActions job={shown} onSubmit={(r, label) => void submit(r, label)} />
           </div>
         )}
         {done.length > 0 && (
+          <>
+          <div className="section-h"><span>Recent</span><span className="section-h__n">{done.length}</span></div>
           <div className="strip" aria-label="Recent clips">
             {done.slice(0, 12).map((j, i) => (
               <ClipThumb key={j.id} index={i} job={j} active={shown?.id === j.id} onClick={() => setSelected(j.id)} />
             ))}
           </div>
+          </>
         )}
       </section>
 
-      <aside className="panel">
-        <label className="label" htmlFor="prompt">Describe your clip</label>
-        <textarea
-          id="prompt"
-          ref={box}
-          value={prompt}
-          placeholder={IDEAS[0]}
-          onChange={(e) => {
-            setPrompt(e.target.value);
-            if (error) setError("");
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) create();
-          }}
-        />
+      <aside className="panel" aria-label="New clip">
+        <div className="panel__head">
+          <h2>New clip</h2>
+          {onT4 && <span className="badge" title="Times shown are for this GPU"><Icon name="chip" size={12} />{profile?.gpus && profile.gpus > 1 ? `${profile.gpus}× T4` : "T4"}</span>}
+        </div>
+
+        <div className={`composer${prompt ? " has-text" : ""}`}>
+          <label className="sr" htmlFor="prompt">Describe your clip</label>
+          <textarea
+            id="prompt"
+            ref={box}
+            value={prompt}
+            placeholder="Describe a scene: the subject, the place, the light, the camera…"
+            onChange={(e) => {
+              setPrompt(e.target.value);
+              if (error) setError("");
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) create();
+            }}
+          />
+          <div className="composer__foot">
+            <span>{prompt.trim() ? `${prompt.trim().split(/\s+/).length} words` : "Tip: name the camera move"}</span>
+            {prompt && <button className="link link--muted" onClick={() => setPrompt("")}>Clear</button>}
+          </div>
+        </div>
         {!prompt && (
-          <div className="ideas">
-            {IDEAS.slice(1).map((i) => (
-              <button key={i} className="idea" onClick={() => setPrompt(i)}>{i}</button>
+          <div className="ideas" aria-label="Ideas">
+            {IDEAS.map((i, n) => (
+              <button key={i} className="idea" onClick={() => setPrompt(i)}>
+                <b>{IDEA_TAGS[n]}</b>
+                <span>{i}</span>
+              </button>
             ))}
           </div>
         )}
 
-        <span className="label">Style</span>
+        <span className="label">Quality</span>
         <div className="styles" role="radiogroup" aria-label="Style">
           {STYLES.map((s) => (
             <button
@@ -216,19 +240,30 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
               title={s.hint}
               onClick={() => setStyle(s.id)}
             >
+              <span className="style__top">
+                <span className="style__ico"><Icon name={s.icon} size={15} /></span>
+                {onT4 && <span className="style__t">{s.t4}</span>}
+              </span>
               <span className="style__n">{STYLE_NAMES[s.id]}</span>
               <span className="style__h">{s.hint}</span>
-              {onT4 && <span className="style__t">{s.t4}</span>}
             </button>
           ))}
         </div>
 
         <span className="label">Shape</span>
-        <Seg label="Shape" value={shape} options={SHAPES} onChange={setShape} />
+        <div className="shapes" role="radiogroup" aria-label="Shape">
+          {SHAPES.map((o) => (
+            <button key={o.value} role="radio" aria-checked={shape === o.value} className="shape" title={o.title} onClick={() => setShape(o.value)}>
+              <i className={`shape__g shape__g--${o.value}`} aria-hidden="true" />
+              <span>{o.label}</span>
+              <small>{o.value === "wide" ? "16:9" : o.value === "tall" ? "9:16" : "1:1"}</small>
+            </button>
+          ))}
+        </div>
 
-        <span className="label">Size</span>
+        <span className="label">Resolution</span>
         <Seg label="Size" value={size} options={SIZES.map((v) => ({ value: v, label: v }))} onChange={setSize} />
-        {(size === "720p" || size === "1080p") && <p className="note">Bigger sizes take a lot longer. 1080p is made at 540p and sharpened up.</p>}
+        {(size === "720p" || size === "1080p") && <p className="note"><Icon name="info" size={13} />Bigger sizes take a lot longer. 1080p is made at 540p and sharpened up.</p>}
 
         <div className="label label--row">
           <span>Length</span>
@@ -246,29 +281,46 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
           onChange={(e) => setSeconds(Number(e.target.value))}
         />
         <div className="range__ticks" aria-hidden="true"><span>1 s</span><span>5 s</span><span>10 s</span></div>
-        {seconds > 5 && <p className="note">Past 5 seconds the model can start repeating itself, and it needs much more memory.</p>}
+        {seconds > 5 && <p className="note"><Icon name="info" size={13} />Past 5 seconds the model can start repeating itself, and it needs much more memory.</p>}
+
+        <details className="adv">
+          <summary>
+            <Icon name="chevron" size={13} className="adv__chev" />
+            Seed
+            <span className="adv__v mono">{lockSeed ? <><Icon name="lock" size={11} />{seed}</> : "random"}</span>
+          </summary>
+          <div className="row seedrow">
+            <input className="input input--seed mono" aria-label="Seed" value={seed} inputMode="numeric"
+              onChange={(e) => { const n = parseInt(e.target.value, 10); if (!Number.isNaN(n)) { setSeed(n); setLockSeed(true); } }} />
+            <button className="iconbtn" onClick={() => setSeed(randomSeed())} title="New random seed" aria-label="New random seed"><Icon name="dice" size={15} /></button>
+            <label className="toggle" title="Keep the same seed to redo a clip with small changes">
+              <input type="checkbox" checked={lockSeed} onChange={(e) => setLockSeed(e.target.checked)} />
+              <i aria-hidden="true" />
+              Keep seed
+            </label>
+          </div>
+        </details>
 
         <div className="panel__foot">
-        <div className="row seedrow">
-          <label className="check" title="Keep the same seed to redo a clip with small changes">
-            <input type="checkbox" checked={lockSeed} onChange={(e) => setLockSeed(e.target.checked)} /> Keep seed
-          </label>
-          <input className="input input--seed mono" aria-label="Seed" value={seed} inputMode="numeric"
-            onChange={(e) => { const n = parseInt(e.target.value, 10); if (!Number.isNaN(n)) { setSeed(n); setLockSeed(true); } }} />
-          <button className="link" onClick={() => setSeed(randomSeed())} title="New random seed">New</button>
-        </div>
-        <button className={`btn btn--go${busy ? " is-busy" : ""}`} disabled={!ready || busy || failed} onClick={create}>
-          Create clip
-          <kbd>Ctrl ↵</kbd>
-        </button>
-        <button className="btn btn--ghost" disabled={!ready || busy || failed} onClick={variations} title="Four takes of this prompt with different seeds">
-          4 variations
-        </button>
-        {queued > 0 && <p className="hint">{queued} {queued === 1 ? "clip" : "clips"} waiting in line</p>}
-        {error && <p className="err" role="alert">{error}</p>}
-        {!ready && <p className="hint">Waiting for the engine to start…</p>}
-        {ready && worker?.worker === "starting" && <p className="hint">Warming up the GPU. You can queue clips now.</p>}
-        {failed && <p className="err" role="alert">The engine could not start: {worker?.error ?? "unknown error"}</p>}
+          <div className="summary" aria-live="polite">
+            <span>{STYLE_NAMES[style]}</span><i /><span>{size}</span><i /><span>{SHAPES.find((x) => x.value === shape)!.label}</span><i /><span>{seconds} s</span>
+            {onT4 && <><i /><span className="summary__t">{STYLES.find((x) => x.id === style)!.t4}</span></>}
+          </div>
+          <div className="go">
+            <button className={`btn btn--go${busy ? " is-busy" : ""}`} disabled={!ready || busy || failed} onClick={create}>
+              <Icon name="create" size={16} />
+              Create clip
+              <kbd>Ctrl ↵</kbd>
+            </button>
+            <button className="btn btn--ghost btn--x4" disabled={!ready || busy || failed} onClick={variations} title="Four takes of this prompt with different seeds" aria-label="4 variations">
+              <Icon name="grid4" size={15} />×4
+            </button>
+          </div>
+          {queued > 0 && <p className="hint"><span className="dot dot--wait" />{queued} {queued === 1 ? "clip" : "clips"} waiting in line</p>}
+          {error && <p className="err" role="alert">{error}</p>}
+          {!ready && <p className="hint"><span className="dot dot--wait" />Waiting for the engine to start…</p>}
+          {ready && worker?.worker === "starting" && <p className="hint"><span className="dot dot--wait" />Warming up the GPU. You can queue clips now.</p>}
+          {failed && <p className="err" role="alert">The engine could not start: {worker?.error ?? "unknown error"}</p>}
         </div>
       </aside>
     </div>
@@ -281,10 +333,16 @@ function Stage({ job, stopping, onCancel, box, setBox, onRetry, onEditPrompt, lo
 }) {
   if (!job) {
     return (
-      <div className="screen screen--empty">
-        <Mark size={44} />
-        <p>Your clip plays here.</p>
-        <p className="hint">Describe it on the right, pick a style, and press Create.</p>
+      <div className="screen screen--empty screen--hero">
+        <div className="hero__glow" aria-hidden="true" />
+        <Mark size={40} />
+        <h1 className="hero__t">What should we film?</h1>
+        <p className="hint">Describe a scene on the right and press Create. Your clip plays here.</p>
+        <ol className="hero__steps" aria-label="How it works">
+          <li><b>1</b>Describe</li>
+          <li><b>2</b>Pick quality</li>
+          <li><b>3</b>Create</li>
+        </ol>
       </div>
     );
   }
@@ -292,6 +350,7 @@ function Stage({ job, stopping, onCancel, box, setBox, onRetry, onEditPrompt, lo
     return (
       <div className="screen">
         <video key={job.id} src={outputUrl(job.output)} autoPlay loop muted playsInline controls={!box} />
+        {!box && <span className="screen__chip"><Icon name="check" size={12} />Ready</span>}
         {box && <BoxPicker box={box} setBox={setBox} />}
       </div>
     );
@@ -314,10 +373,14 @@ function Stage({ job, stopping, onCancel, box, setBox, onRetry, onEditPrompt, lo
         )}
         <div className="live">
           <div className="live__row">
-            <span className="live__l">{label}</span>
-            <button className="link" disabled={stopping} onClick={() => onCancel(job.id)}>{stopping ? "Stopping" : "Stop"}</button>
+            <span className="live__l"><span className="dot dot--live" />{label}</span>
+            <span className="live__r">
+              {pct > 0 && <b className="mono">{pct}%</b>}
+              <button className="btn btn--ghost btn--xs" disabled={stopping} onClick={() => onCancel(job.id)}><Icon name="stop" size={12} />{stopping ? "Stopping" : "Stop"}</button>
+            </span>
           </div>
           <div className={`bar${pct === 0 && !stopping ? " bar--wait" : ""}`}><i style={{ width: `${Math.max(pct, 3)}%` }} /></div>
+          <p className="live__p">{job.request.prompt}</p>
         </div>
       </div>
     );
@@ -325,7 +388,8 @@ function Stage({ job, stopping, onCancel, box, setBox, onRetry, onEditPrompt, lo
   if (job.status === "cancelled") {
     return (
       <div className="screen screen--empty">
-        <p>Stopped.</p>
+        <span className="screen__ico"><Icon name="stop" size={18} /></span>
+        <p className="screen__t">Stopped</p>
         <div className="row"><button className="btn btn--ghost" onClick={() => onRetry(job)}>Run again</button></div>
       </div>
     );
@@ -333,7 +397,9 @@ function Stage({ job, stopping, onCancel, box, setBox, onRetry, onEditPrompt, lo
   const why = explainError(job);
   return (
     <div className="screen screen--empty">
-      <p>That one didn't work. {why.reason}</p>
+      <span className="screen__ico screen__ico--bad"><Icon name="alert" size={20} /></span>
+      <p className="screen__t">That one didn't work</p>
+      <p className="hint">{why.reason}</p>
       <div className="row">
         {why.fixes.map((f) => (
           <button key={f.label} className="btn btn--ghost" onClick={() => onRetry(job, f.request)}>{f.label}</button>

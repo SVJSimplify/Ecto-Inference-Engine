@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Icon } from "./Icon";
 import { applyFix, asCommand, isDesktop, metricsOf, outputUrl, saveLocally, sharpenRequest, type Job, type JobRequest } from "../engine";
 
 async function openPath(path: string) {
@@ -58,19 +59,19 @@ export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r:
         </div>
       )}
       <div className="row">
-        {onEdit && <button className="btn btn--ghost" onClick={() => onEdit(job)}>Edit this video</button>}
+        {onEdit && <button className="btn btn--accent" onClick={() => onEdit(job)}><Icon name="edit" size={14} />Edit this video</button>}
         {sharpen && (
           <button className="btn btn--ghost" onClick={() => onSubmit(sharpen, "sharpened")} title="Same scene, more detail. Takes seconds.">
-            Sharpen
+            <Icon name="sharpen" size={14} />Sharpen
           </button>
         )}
         {isDesktop ? (
           <>
-            <button className="btn btn--ghost" onClick={() => save((p) => p)}>Open file</button>
-            <button className="btn btn--ghost" onClick={() => save(folderOf)}>Show in folder</button>
+            <button className="btn btn--ghost" onClick={() => save((p) => p)}><Icon name="play" size={13} />Open file</button>
+            <button className="btn btn--ghost" onClick={() => save(folderOf)}><Icon name="folder" size={14} />Show in folder</button>
           </>
         ) : (
-          <a className="btn btn--ghost" href={outputUrl(job.output!)} download>Save</a>
+          <a className="btn btn--ghost" href={outputUrl(job.output!)} download><Icon name="download" size={14} />Save</a>
         )}
         <button
           className="btn btn--ghost"
@@ -80,6 +81,7 @@ export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r:
             setTimeout(() => setCopied(false), 1400);
           }}
         >
+          <Icon name={copied ? "check" : "terminal"} size={14} />
           {copied ? "Copied" : "Copy as command"}
         </button>
       </div>
@@ -106,6 +108,7 @@ export function ClipThumb({ job, active, index = 0, onClick }: { job: Job; activ
         onMouseLeave={(e) => e.currentTarget.pause()}
       />
       <span className="thumb__tag">{isSharpen(job) ? "Sharpened" : STYLE_NAMES[job.request.preset ?? ""] ?? "Custom"}</span>
+      {job.request.seconds && <span className="thumb__dur mono">{job.request.seconds}s</span>}
     </button>
   );
 }
