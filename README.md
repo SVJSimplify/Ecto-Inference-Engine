@@ -94,14 +94,25 @@ stop before downloading when the GPU is too small or the licence needs accepting
 | `minimax-h3` | MiniMaxAI/MiniMax-H3 | 80 GB | too big | not supported yet |
 <!-- models:end -->
 
-### Compared with WanGP (same T4, 1 GPU, same prompt, size, seed and steps)
+### Compared with ComfyUI and Wan2GP (Kaggle T4, Dec 12 2026, `bench/rivals.py --suite wan21`)
 
-| Mode | WanGP | Ecto | Result |
-|---|---|---|---|
-| Plain 30 steps | 352 s | 356 s | tie |
-| Step skipping | 183 s (TeaCache), 86% SSIM to its own plain run | 176 s, 80% SSIM | Ecto 4% faster; WanGP stays closer to the plain result |
-| Two GPUs on one clip | not supported | 126 s | Ecto |
-| Fastest few-step modes | | | not compared yet |
+Wan2.1 T2V 1.3B, 832x480, 33 frames, 30 steps (8 for CausVid), CFG 5, shift 3, seed 42, same prompt and Wan's default negative prompt. Gen time is warm; load time includes the first download. Likeness is CLIP similarity to Ecto's plain clip (1.0 = same picture).
+
+| Mode | Engine | GPUs | Gen s | Load s | Peak VRAM GB | CLIP text | Likeness |
+|---|---|---|---|---|---|---|---|
+| Plain 30 steps | Ecto (`--cache off --compile off`) | 1 | 425.3 | 229.4 | 12.8 | 35.83 | ref |
+| Plain 30 steps | ComfyUI | 1 | 379.9 | 24.8 | 13.3 | 32.08 | 0.876 |
+| Plain 30 steps | Wan2GP | 1 | 409.6 | 116.3 | 5.0 | 36.84 | 0.954 |
+| Step skipping | Ecto quality preset | 1 | **171.8** | 175.6 | 10.3 | 35.13 | 0.979 |
+| Step skipping | Wan2GP TeaCache x2 | 1 | 211.7 | 116.3 | 5.0 | 36.84 | 0.943 |
+| Step skipping, 2 GPUs | Ecto quality preset, `--mode max` | 2 | **95.9** | 13.9 | 6.0 + 6.0 | 35.21 | 0.976 |
+| CausVid 8 steps | Ecto `--preset fast` | 1 | 117.7 | 17.4 | 8.4 | 31.65 | 0.820 |
+| CausVid 8 steps | ComfyUI | 1 | **63.1** | 2.0 | 13.5 | 30.19 | 0.809 |
+| CausVid 8 steps | Wan2GP | 1 | 80.6 | 116.3 | 5.0 | 35.22 | 0.910 |
+
+What this shows: Ecto's quality preset is the fastest near-lossless mode (19% faster than Wan2GP TeaCache, 2.2x ComfyUI plain), and 4.0x ComfyUI plain on two T4s. Ecto loses on plain 30 steps (12% slower than ComfyUI), on CausVid 8 steps (ComfyUI 1.9x faster) and on memory (Wan2GP needs 5 GB).
+
+Settings that differ: text encoder (Ecto int8 UMT5, ComfyUI fp8 scaled UMT5, Wan2GP its default); sampler (UniPC in Ecto and Wan2GP, uni_pc with the simple schedule in ComfyUI); ComfyUI and Wan2GP use one T4. Wan 2.2 rows are not in yet: that suite hit a read-only disk on Kaggle after the Wan 2.1 suite and is being rerun on its own.
 
 ### Wan 2.2 T2V A14B on free Kaggle 2x T4 (measured, Dec 12 2026)
 
