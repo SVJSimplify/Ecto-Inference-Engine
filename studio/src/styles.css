@@ -628,3 +628,13 @@ h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.025em; }
   *, *::before, *::after { animation-duration: 0.2s !important; animation-iteration-count: 1 !important; }
   .hero__glow, .pill--connecting i, .linkline i, .dot--wait, .dot--live { animation: none !important; }
 }
+
+/* Model picker */
+.modelpick { position: relative; display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 12px; border-radius: var(--r); background: var(--surface); border: 1px solid var(--line); color: var(--muted); transition: border-color 0.2s; }
+.modelpick:hover, .modelpick:focus-within { border-color: var(--line-2); }
+.modelpick select { flex: 1; min-width: 0; height: 100%; appearance: none; background: none; border: 0; outline: 0; color: var(--ink); font: 500 13px var(--font); cursor: pointer; padding-right: 18px; }
+.modelpick select option { background: var(--surface-2); color: var(--ink); }
+.modelpick__chev { position: absolute; right: 12px; pointer-events: none; transform: rotate(90deg); }
+.model__hint { margin: -2px 0 2px; font-size: 12px; }
+.style:disabled { opacity: 0.38; cursor: not-allowed; }
+.style:disabled:hover { border-color: var(--line); background: var(--surface); }

@@ -188,8 +188,25 @@ async fn list_models() -> Json<serde_json::Value> {
             "ecto-turbo-rectified-4step",
             "ecto-cinema-video-14b"
         ],
+        "catalog": video_catalog(&local),
         "localModels": local
     }))
+}
+
+/// The video models Studio can pick from, each marked downloaded when its Hugging Face cache
+/// folder (models--org--name) is on disk.
+fn video_catalog(local: &[crate::engine::format_loader::LocalModelRecord]) -> Vec<serde_json::Value> {
+    crate::engine::video_engine::video_models()
+        .iter()
+        .map(|&(id, repo, min_vram_gb, t4)| {
+            let folder = format!("models--{}", repo.replace('/', "--")).to_ascii_lowercase();
+            let downloaded = local.iter().any(|r| r.path.to_ascii_lowercase().contains(&folder));
+            serde_json::json!({
+                "id": id, "repo": repo, "family": id.split(['-', '.']).next().unwrap_or(id),
+                "min_vram_gb": min_vram_gb, "t4": t4, "note": "", "licence_accept": false, "downloaded": downloaded,
+            })
+        })
+        .collect()
 }
 
 async fn pull_model_route(Json(req): Json<PullRequest>) -> (StatusCode, Json<serde_json::Value>) {
