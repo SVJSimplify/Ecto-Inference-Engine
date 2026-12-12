@@ -103,6 +103,43 @@ stop before downloading when the GPU is too small or the licence needs accepting
 | Two GPUs on one clip | not supported | 126 s | Ecto |
 | Fastest few-step modes | | | not compared yet |
 
+### Wan 2.2 T2V A14B on free Kaggle 2x T4 (measured, Dec 12 2026)
+
+The 14B flagship needs 24 GB in the usual setup, so a T4 normally can't run it. [`bench/a14b_t4.py`](bench/a14b_t4.py)
+runs it on Kaggle's free 2x T4: the two experts are Q4_K_M GGUF files (9.6 GB each), the high-noise expert on
+GPU 0 and the low-noise expert plus VAE on GPU 1, and the UMT5 text encoder runs once on the CPU.
+
+Both sides below use the same weights (Q4_K_M GGUF), the same two-GPU split, the same Euler flow-matching
+sampler, 832x480, 33 frames (2 s at 16 fps), seed 42 and prompt "A sailboat crossing calm fjord waters at dawn,
+mist over the mountains, cinematic". Stock full-precision Diffusers doesn't fit on a T4, so it isn't in the table.
+
+| Run | Settings | Time per clip | CLIP text score | Likeness to reference |
+|---|---|---|---|---|
+| Reference | 20 steps, CFG 4.0 (high) / 3.0 (low), no LoRA = 40 model passes | 1,496 s | 34.88 | 1.00 |
+| Ecto fast | lightx2v 4-step distill LoRA (rank 64), CFG off = 4 passes, fp16 VAE decode | 163 s (9.2x) | 34.89 | 0.894 |
+| + half-res first steps | high-noise steps at half width and height, re-noised at full size | **113 s (13.2x)** | 34.81 | 0.881 |
+| Two-GPU pipeline, 4 clips | GPU 0 does clip k+1's high steps while GPU 1 finishes clip k | 114 s per clip (1.43x) | same pixels (max diff 1/255) | |
+
+Wan's own default is 40 steps with CFG (80 passes), so the gap against that is about twice as large; we measured
+20. Temporal consistency was 0.998 to 0.999 for all of them. Raw numbers are in `a14b_results.json` from
+[Version 5](https://www.kaggle.com/code/reallifestories77/notebook81c2dd2996) of the Kaggle notebook.
+
+Run it on Kaggle (GPU T4 x2, internet on):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/ecto-next/install.sh | ECTO_BRANCH=ecto-next bash
+pip install -q -U "diffusers>=0.36" gguf hf_transfer
+HF_HUB_ENABLE_HF_TRANSFER=1 python ~/.ecto/repo/bench/a14b_t4.py --out /kaggle/working/a14b          # everything (about 55 min)
+HF_HUB_ENABLE_HF_TRANSFER=1 python ~/.ecto/repo/bench/a14b_t4.py --final --out /kaggle/working/a14b  # no reference
+```
+
+Options: `--skip-reference`, `--skip-bottleneck` (half-res steps), `--pipeline N` (clips through the two-GPU
+pipeline, 0 = off), `--final` (half-res and pipeline together, a 5 s clip with half-res, and Wan 2.2 5B through
+`ecto run`), `--quant`, `--width`, `--height`, `--frames`.
+
+Not working yet: a 5 s clip (81 frames) at full size runs out of memory on GPU 0. A14B is a benchmark script
+for now; `ecto run wan2.2-a14b` still needs 24 GB.
+
 ## Using it
 
 ### Command line
