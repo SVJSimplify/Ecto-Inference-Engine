@@ -14,6 +14,9 @@ alignment, temporal consistency, likeness to the reference, and side-by-side cli
 """
 import argparse, gc, hashlib, json, re, subprocess, sys, time
 from pathlib import Path
+import os
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 DIFFUSERS_REPO = "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
 GGUF_REPO = "QuantStack/Wan2.2-T2V-A14B-GGUF"
@@ -210,18 +213,32 @@ def denoise_bneck(experts, emb, neg, sigmas, guide, latents, torch, timings, see
     return denoise(experts, emb, neg, sigmas, guide, lat, torch, timings, "low")
 
 
+DECODE_PATH = []
+
+
 def decode(vae, latents, torch):
+    """fp16 decode, untiled first (v4 run: fp32 tiled decode took 104 s of a 259 s clip; Ecto's fp16 path
+    took 16 s for the same shape). Falls back to fp16 tiled on OOM, then fp32 tiled if fp16 overflows."""
     dev = next(vae.parameters()).device
-    z = latents.to(dev, torch.float32)
     mean = torch.tensor(vae.config.latents_mean).view(1, -1, 1, 1, 1).to(dev)
     std = torch.tensor(vae.config.latents_std).view(1, -1, 1, 1, 1).to(dev)
-    z = (z * std + mean).to(vae.dtype)
-    with torch.inference_mode():
-        video = vae.decode(z, return_dict=False)[0]  # (1, 3, F, H, W) in [-1, 1]
-    if not torch.isfinite(video).all():
-        raise RuntimeError("VAE decode produced non-finite values")
-    v = ((video[0].float().clamp(-1, 1) + 1) * 127.5).round().byte().permute(1, 2, 3, 0).cpu().numpy()
-    return list(v)  # list of HxWx3 uint8
+    z32 = latents.to(dev, torch.float32) * std + mean
+    for name, dtype, tiled in (("fp16", torch.float16, False), ("fp16_tiled", torch.float16, True),
+                               ("fp32_tiled", torch.float32, True)):
+        vae.to(dtype)
+        vae.enable_tiling() if tiled else vae.disable_tiling()
+        try:
+            with torch.inference_mode():
+                video = vae.decode(z32.to(dtype), return_dict=False)[0]  # (1, 3, F, H, W) in [-1, 1]
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            continue
+        if torch.isfinite(video).all():
+            DECODE_PATH.append(name)
+            v = ((video[0].float().clamp(-1, 1) + 1) * 127.5).round().byte().permute(1, 2, 3, 0).cpu().numpy()
+            return list(v)  # list of HxWx3 uint8
+        del video
+    raise RuntimeError("VAE decode failed in fp16 and fp32")
 
 
 def save_mp4(frames, path, fps=16):
@@ -231,6 +248,11 @@ def save_mp4(frames, path, fps=16):
 
 
 # ---------------------------------------------------------------- metrics
+def _feat(e, torch):
+    """transformers v5 returns BaseModelOutputWithPooling (projected feats in pooler_output)."""
+    return e if torch.is_tensor(e) else e.pooler_output
+
+
 class Clip:
     def __init__(self, torch):
         from transformers import CLIPModel, CLIPProcessor
@@ -242,13 +264,13 @@ class Clip:
         from PIL import Image
         with self.torch.inference_mode():
             x = self.p(images=[Image.fromarray(f) for f in frames], return_tensors="pt")
-            e = self.m.get_image_features(**x)
+            e = _feat(self.m.get_image_features(**x), self.torch)
         return e / e.norm(dim=-1, keepdim=True)
 
     def txt(self, text):
         with self.torch.inference_mode():
             x = self.p(text=[text], return_tensors="pt", padding=True, truncation=True)
-            e = self.m.get_text_features(**x)
+            e = _feat(self.m.get_text_features(**x), self.torch)
         return e / e.norm(dim=-1, keepdim=True)
 
     def report(self, frames, prompt, ref=None):
@@ -334,7 +356,6 @@ def main():
         res[f"vram_{stage}_gb"] = round(torch.cuda.memory_allocated(dev) / 2**30, 2)
     t = time.time()
     vae = AutoencoderKLWan.from_pretrained(DIFFUSERS_REPO, subfolder="vae", torch_dtype=torch.float32).to(d1).eval()
-    vae.enable_tiling()
     mark("load_vae", t)
     res["load_s"] = dict(TIMES)
 
@@ -441,6 +462,7 @@ def main():
         res["error"] = f"{type(exc).__name__}: {str(exc)[:400]}"
         log(f"ERROR {res['error']}")
     res["runs"] = runs
+    res["decode_paths"] = DECODE_PATH
     (out / "a14b_results.json").write_text(json.dumps(res, indent=2))
 
     # free GPUs for the Ecto baseline and metrics
