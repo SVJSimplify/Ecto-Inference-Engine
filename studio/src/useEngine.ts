@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, watchJobs, type Job, type Profile } from "./engine";
+import { api, watchJobs, type Job, type Profile, type WorkerStatus } from "./engine";
 
 export type EngineStatus = "connecting" | "ready" | "down";
 
@@ -10,6 +10,7 @@ export function useEngine(engineKey: string) {
   const [status, setStatus] = useState<EngineStatus>("connecting");
   const [profile, setProfile] = useState<Profile | null>(null);
   const [jobs, setJobs] = useState<Map<string, Job>>(new Map());
+  const [worker, setWorker] = useState<WorkerStatus | null>(null);
   const retry = useRef<number | undefined>(undefined);
 
   const upsert = useCallback((job: Job) => {
@@ -47,14 +48,25 @@ export function useEngine(engineKey: string) {
       }
     };
 
+    // The worker (Python, PyTorch, the GPU) starts in the background: poll until it is ready or failed, then slowly.
+    let poll: number | undefined;
+    const tick = async () => {
+      const w = await api.status().catch(() => null);
+      if (!alive) return;
+      setWorker(w);
+      poll = window.setTimeout(tick, w?.worker === "starting" || !w ? 2000 : 10000);
+    };
+    tick();
+
     setStatus("connecting");
     connect();
     return () => {
       alive = false;
+      window.clearTimeout(poll);
       stop?.();
       window.clearTimeout(retry.current);
     };
   }, [engineKey, upsert]);
 
-  return { status, profile, jobs, upsert };
+  return { status, profile, jobs, upsert, worker };
 }

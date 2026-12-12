@@ -100,6 +100,7 @@ export function App() {
             jobs={list}
             profile={profile}
             ready={status === "ready"}
+            worker={onKaggle ? null : local.worker}
             onSubmit={submit}
             onCancel={(id) => (onKaggle ? relayCancel(id) : api.cancel(id).then(upsert)).catch(() => {})}
             editing={editing}

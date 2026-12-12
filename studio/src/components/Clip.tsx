@@ -1,10 +1,12 @@
 import { useState } from "react";
-import { applyFix, asCommand, isDesktop, isLocalEngine, metricsOf, outputUrl, sharpenRequest, type Job, type JobRequest } from "../engine";
+import { applyFix, asCommand, isDesktop, metricsOf, outputUrl, saveLocally, sharpenRequest, type Job, type JobRequest } from "../engine";
 
 async function openPath(path: string) {
   const { open } = await import("@tauri-apps/plugin-shell");
   await open(path);
 }
+
+const folderOf = (path: string) => path.replace(/[\\/][^\\/]*$/, "") || path;
 
 export const STYLE_NAMES: Record<string, string> = {
   draft: "Draft",
@@ -25,6 +27,19 @@ export function isSharpen(job: Job) {
 /** The actions under a finished clip: edit, sharpen, fixes, copy as command. */
 export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r: JobRequest, label?: string) => void; onEdit?: (j: Job) => void }) {
   const [copied, setCopied] = useState(false);
+  const [saved, setSaved] = useState<string | null>(null);
+  const [saveErr, setSaveErr] = useState<string | null>(null);
+  const save = async (then: (p: string) => string) => {
+    setSaveErr(null);
+    try {
+      const p = saved ?? (await saveLocally(job));
+      if (!p) return;
+      setSaved(p);
+      await openPath(then(p));
+    } catch (e) {
+      setSaveErr(e instanceof Error ? e.message : String(e));
+    }
+  };
   const m = metricsOf(job);
   const sharpen = sharpenRequest(job);
   const fixes = (m.quality?.fixes ?? []).filter((f) => !(f.change.sharpen && !sharpen));
@@ -49,8 +64,11 @@ export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r:
             Sharpen
           </button>
         )}
-        {isDesktop && isLocalEngine() ? (
-          <button className="btn btn--ghost" onClick={() => openPath(job.output!)}>Open file</button>
+        {isDesktop ? (
+          <>
+            <button className="btn btn--ghost" onClick={() => save((p) => p)}>Open file</button>
+            <button className="btn btn--ghost" onClick={() => save(folderOf)}>Show in folder</button>
+          </>
         ) : (
           <a className="btn btn--ghost" href={outputUrl(job.output!)} download>Save</a>
         )}
@@ -65,6 +83,7 @@ export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r:
           {copied ? "Copied" : "Copy as command"}
         </button>
       </div>
+      {saveErr && <p className="hint hint--err">{saveErr}</p>}
     </div>
   );
 }

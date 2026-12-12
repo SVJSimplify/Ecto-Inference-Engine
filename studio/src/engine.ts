@@ -68,6 +68,16 @@ export interface Job {
   error?: string | null;
   created_ms: number;
   finished_ms?: number | null;
+  /** The last lines of the engine's log for this clip (shown when something went wrong). */
+  log_tail?: string[] | null;
+}
+
+/** Whether a clip can start now. "starting" covers Python, PyTorch and the GPU warming up. */
+export interface WorkerStatus {
+  worker: "ready" | "starting" | "failed";
+  error?: string | null;
+  queued: number;
+  running: number;
 }
 
 export interface Metrics {
@@ -114,6 +124,8 @@ export const api = {
   jobs: async () => (await call<{ jobs: Job[] }>("/v1/video/jobs")).jobs ?? [],
   submit: ({ source_id: _drop, ...req }: JobRequest) =>
     call<Job>("/v1/video/jobs", { method: "POST", body: JSON.stringify(req) }),
+  /** Older engines have no status route: treat them as ready. */
+  status: () => call<WorkerStatus>("/v1/video/status").catch((): WorkerStatus => ({ worker: "ready", queued: 0, running: 0 })),
   cancel: (id: string) => call<Job>(`/v1/video/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
 };
 
@@ -179,4 +191,57 @@ export function applyFix(job: Job, fix: Fix): JobRequest {
 export function sharpenRequest(job: Job): JobRequest | null {
   const lat = metricsOf(job).latents_path;
   return lat ? { prompt: job.request.prompt, decode_latents: lat, vae: "full", source_id: job.id } : null;
+}
+
+/** A fresh seed for each clip (the engine's own default repeats the same one). */
+export const randomSeed = () => Math.floor(Math.random() * 2 ** 31);
+
+/** Saves a clip to this PC: Kaggle clips are copied into the bundled engine's outputs folder first.
+ *  Returns the local file path, or null in a browser (where a normal download is used). */
+export async function saveLocally(job: Job): Promise<string | null> {
+  if (!isDesktop || !job.output) return null;
+  if (isLocalEngine() && !/^(blob|https?):/.test(job.output)) return job.output;
+  const bytes = await (await fetch(outputUrl(job.output))).arrayBuffer();
+  const r = await fetch(`${DEFAULT}/v1/video/outputs/import`, { method: "POST", body: bytes });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error ?? "Could not save the clip");
+  return body.path as string;
+}
+
+/** Plain words for the engine's stage names. */
+export function stageLabel(stage?: string | null): string {
+  if (!stage) return "Working";
+  const s = stage.toLowerCase();
+  if (s.startsWith("downloading")) return stage.replace(/^downloading model/i, "Downloading the model (first time only)");
+  const map: Record<string, string> = {
+    "starting worker": "Starting the engine",
+    loading: "Loading the model",
+    generating: "Making frames",
+    decoding: "Turning frames into video",
+    saving: "Saving",
+    audio: "Adding sound",
+    trimming: "Trimming",
+    "retrying with less memory": "Out of GPU memory, trying again with less",
+  };
+  return map[s] ?? stage.charAt(0).toUpperCase() + stage.slice(1);
+}
+
+/** A plain reason for a failed clip, and one-click changes that usually fix it. */
+export function explainError(job: Job): { reason: string; fixes: { label: string; request: JobRequest }[] } {
+  const text = `${job.error ?? ""}\n${(job.log_tail ?? []).join("\n")}`.toLowerCase();
+  const r = job.request;
+  const fixes: { label: string; request: JobRequest }[] = [];
+  let reason = job.error?.split("\n").filter(Boolean).pop() ?? "The clip failed.";
+  if (/out of memory|cuda oom|outofmemory/.test(text)) {
+    reason = "The GPU ran out of memory.";
+    if ((r.seconds ?? 0) > 2) fixes.push({ label: "Try shorter", request: { ...r, seconds: Math.max(2, Math.round((r.seconds ?? 4) / 2)) } });
+    if (r.size !== "small") fixes.push({ label: "Try smaller", request: { ...r, size: "small", width: undefined, height: undefined } });
+  } else if (/no space left|disk quota/.test(text)) {
+    reason = "The disk is full. Free some space, then retry.";
+  } else if (/connection|timed out|resolve host|403|401/.test(text)) {
+    reason = "The model could not be downloaded. Check the connection, then retry.";
+  } else if (/no cuda|cuda.*not available|no gpu/.test(text)) {
+    reason = "No GPU was found for this clip.";
+  }
+  return { reason, fixes };
 }

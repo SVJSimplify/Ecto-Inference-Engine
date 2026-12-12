@@ -55,6 +55,11 @@ pub fn video_router(jobs: Arc<JobManager>) -> Router {
         .route("/v1/video/events", get(job_events))
         .route("/v1/video/outputs/:file", get(get_output))
         .route("/v1/video/loras", get(list_loras))
+        .route("/v1/video/status", get(engine_status))
+        .route(
+            "/v1/video/outputs/import",
+            post(import_output).layer(axum::extract::DefaultBodyLimit::max(300 * 1024 * 1024)),
+        )
         .with_state(jobs)
 }
 
@@ -135,6 +140,23 @@ pub async fn serve_http_on(runtime: Arc<EctoRuntime>, host: &str, port: u16, def
     };
     println!("Ecto daemon listening on http://{}", addr);
     axum::serve(listener, app).await.unwrap();
+}
+
+/// Whether a clip can start now: Studio's status pill and Create button use this.
+async fn engine_status(State(jobs): State<Arc<JobManager>>) -> Json<crate::jobs::EngineStatus> {
+    Json(jobs.status().await)
+}
+
+/// Saves an MP4 sent by Studio (a clip made on Kaggle) into the outputs folder; answers with its file name.
+async fn import_output(State(jobs): State<Arc<JobManager>>, body: axum::body::Bytes) -> Response {
+    match jobs.import_output(&body) {
+        Ok(p) => Json(serde_json::json!({
+            "path": p.to_string_lossy(),
+            "file": p.file_name().map(|f| f.to_string_lossy().to_string()),
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn health(State(rt): State<Arc<EctoRuntime>>) -> Json<HealthResponse<'static>> {

@@ -6,7 +6,7 @@
 
 use crate::engine::format_loader::ecto_home_dir;
 use crate::engine::video_engine::{ensure_runner_script, pick_python_bin, resolve_model_alias};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -20,8 +20,10 @@ use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 
 const LOG_TAIL: usize = 40;
 const READY_TIMEOUT: Duration = Duration::from_secs(900);
+/// Finished jobs kept in ~/.ecto/jobs/history.json, so Studio's Library survives a restart.
+const HISTORY_KEEP: usize = 500;
 
-#[derive(Clone, Serialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct JobView {
     pub id: String,
     pub status: String, // queued | running | done | error | cancelled
@@ -55,6 +57,40 @@ pub struct JobManager {
     default_model: String,
     /// One worker per entry; Some(i) pins that worker to GPU i (CUDA_VISIBLE_DEVICES).
     worker_gpus: Vec<Option<usize>>,
+    /// Per worker: "starting" | "ready" | "failed", with the failure message. Read by /v1/video/status.
+    worker_state: std::sync::Mutex<Vec<(String, Option<String>)>>,
+}
+
+/// Whether the engine can render now, for Studio's status pill and Create button.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct EngineStatus {
+    /// "ready" (a worker is up), "starting" (Python, PyTorch and the GPU are loading), "failed" (no worker could start).
+    pub worker: String,
+    pub error: Option<String>,
+    pub queued: usize,
+    pub running: usize,
+}
+
+/// Summarise per-worker states: ready if any worker is ready, failed only if every worker failed.
+pub fn summarize_workers(states: &[(String, Option<String>)]) -> (String, Option<String>) {
+    if states.iter().any(|(s, _)| s == "ready") {
+        return ("ready".into(), None);
+    }
+    if !states.is_empty() && states.iter().all(|(s, _)| s == "failed") {
+        return ("failed".into(), states.iter().find_map(|(_, e)| e.clone()));
+    }
+    ("starting".into(), None)
+}
+
+/// Finished jobs worth keeping: done clips whose file still exists, errors and stops. Newest last.
+pub fn restorable(jobs: Vec<JobView>) -> Vec<JobView> {
+    jobs.into_iter()
+        .filter(|j| match j.status.as_str() {
+            "done" => j.output.as_deref().map(|o| std::path::Path::new(o).is_file()).unwrap_or(false),
+            "error" | "cancelled" => true,
+            _ => false,
+        })
+        .collect()
 }
 
 /// GPUs visible to this machine (via nvidia-smi); 0 when there is no NVIDIA driver.
@@ -136,8 +172,19 @@ impl JobManager {
         let _ = std::fs::create_dir_all(&outputs_dir);
         let _ = std::fs::create_dir_all(&jobs_dir);
         let (events, _) = broadcast::channel(512);
+        let mut jobs = HashMap::new();
+        let mut order = Vec::new();
+        let saved: Vec<JobView> = std::fs::read_to_string(jobs_dir.join("history.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        for j in restorable(saved) {
+            order.push(j.id.clone());
+            jobs.insert(j.id.clone(), j);
+        }
+        let n_workers = worker_gpus.len().max(1);
         Arc::new(Self {
-            state: Mutex::new(State { jobs: HashMap::new(), order: Vec::new(), queue: VecDeque::new() }),
+            state: Mutex::new(State { jobs, order, queue: VecDeque::new() }),
             wake: Notify::new(),
             events,
             counter: AtomicU64::new(0),
@@ -145,7 +192,56 @@ impl JobManager {
             jobs_dir,
             default_model: resolve_model_alias(default_model).to_string(),
             worker_gpus: if worker_gpus.is_empty() { vec![None] } else { worker_gpus },
+            worker_state: std::sync::Mutex::new(vec![("starting".into(), None); n_workers]),
         })
+    }
+
+    pub async fn status(&self) -> EngineStatus {
+        let (worker, error) = summarize_workers(&self.worker_state.lock().unwrap());
+        let st = self.state.lock().await;
+        let running = st.jobs.values().filter(|j| j.status == "running").count();
+        EngineStatus { worker, error, queued: st.queue.len(), running }
+    }
+
+    fn set_worker_state(&self, idx: usize, state: &str, error: Option<String>) {
+        if let Some(slot) = self.worker_state.lock().unwrap().get_mut(idx) {
+            *slot = (state.into(), error);
+        }
+    }
+
+    /// Writes finished jobs to history.json (atomically, newest HISTORY_KEEP).
+    async fn save_history(&self) {
+        let list: Vec<JobView> = {
+            let st = self.state.lock().await;
+            let done: Vec<JobView> = st
+                .order
+                .iter()
+                .filter_map(|id| st.jobs.get(id))
+                .filter(|j| matches!(j.status.as_str(), "done" | "error" | "cancelled"))
+                .cloned()
+                .collect();
+            let skip = done.len().saturating_sub(HISTORY_KEEP);
+            done.into_iter().skip(skip).collect()
+        };
+        let path = self.jobs_dir.join("history.json");
+        let tmp = self.jobs_dir.join("history.json.part");
+        if let Ok(text) = serde_json::to_string(&list) {
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    /// Saves a clip made elsewhere (a Kaggle clip downloaded by Studio) into the outputs folder, so it can be
+    /// opened, revealed and kept like a local one. Only MP4 data is accepted; the name is made here.
+    pub fn import_output(&self, bytes: &[u8]) -> Result<PathBuf, String> {
+        if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+            return Err("not an MP4 video".into());
+        }
+        let n = self.counter.fetch_add(1, Ordering::SeqCst);
+        let path = self.outputs_dir.join(format!("kaggle-{}-{}.mp4", now_ms(), n));
+        std::fs::write(&path, bytes).map_err(|e| format!("could not save the clip: {}", e))?;
+        Ok(path)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
@@ -226,6 +322,7 @@ impl JobManager {
                 let view = job.clone();
                 drop(st);
                 self.emit(&view, "cancelled");
+                self.save_history().await;
                 Ok(view)
             }
             "running" => {
@@ -310,6 +407,9 @@ impl JobManager {
             }
         };
         self.emit(&view, kind);
+        if matches!(kind, "done" | "error" | "cancelled") {
+            self.save_history().await;
+        }
     }
 
     async fn next_job(&self) -> String {
@@ -328,8 +428,8 @@ impl JobManager {
             println!("[ecto serve] {} workers: {:?}", gpus.len(), gpus);
         }
         let mut handles = Vec::new();
-        for gpu in gpus {
-            handles.push(tokio::spawn(self.clone().worker_loop(gpu)));
+        for (idx, gpu) in gpus.into_iter().enumerate() {
+            handles.push(tokio::spawn(self.clone().worker_loop(idx, gpu)));
         }
         for h in handles {
             let _ = h.await;
@@ -337,15 +437,31 @@ impl JobManager {
     }
 
     /// Takes queued jobs and feeds them to this loop's worker, restarting it if it dies.
-    async fn worker_loop(self: Arc<Self>, gpu: Option<usize>) {
-        let mut worker: Option<Worker> = None;
+    async fn worker_loop(self: Arc<Self>, idx: usize, gpu: Option<usize>) {
+        // Start the worker right away (Python, PyTorch, the GPU) instead of on the first job, so the status
+        // Studio shows is real: "ready" means a clip can start now, "failed" says why it can't.
+        let mut worker: Option<Worker> = match self.spawn_worker(gpu).await {
+            Ok(w) => {
+                self.set_worker_state(idx, "ready", None);
+                Some(w)
+            }
+            Err(e) => {
+                self.set_worker_state(idx, "failed", Some(e));
+                None
+            }
+        };
         loop {
             let id = self.next_job().await;
             if worker.is_none() {
+                self.set_worker_state(idx, "starting", None);
                 self.update(&id, "progress", |j| j.stage = Some("starting worker".into())).await;
                 match self.spawn_worker(gpu).await {
-                    Ok(w) => worker = Some(w),
+                    Ok(w) => {
+                        self.set_worker_state(idx, "ready", None);
+                        worker = Some(w)
+                    }
                     Err(e) => {
+                        self.set_worker_state(idx, "failed", Some(e.clone()));
                         self.update(&id, "error", |j| {
                             j.status = "error".into();
                             j.error = Some(e);
@@ -530,5 +646,20 @@ mod tests {
         assert_eq!(worker_gpus("garbage"), vec![None]);
         assert_eq!(worker_gpus("2").len(), 2);
         assert!(!worker_gpus("auto").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod studio_wave_a_tests {
+    use super::*;
+
+    #[test]
+    fn worker_summary() {
+        let s = |v: &[(&str, Option<&str>)]| {
+            summarize_workers(&v.iter().map(|(a, b)| (a.to_string(), b.map(|x| x.to_string()))).collect::<Vec<_>>())
+        };
+        assert_eq!(s(&[("starting", None), ("ready", None)]).0, "ready");
+        assert_eq!(s(&[("failed", Some("no GPU")), ("starting", None)]).0, "starting");
+        assert_eq!(s(&[("failed", Some("no GPU")), ("failed", None)]), ("failed".into(), Some("no GPU".into())));
     }
 }

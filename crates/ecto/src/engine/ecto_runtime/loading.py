@@ -33,7 +33,58 @@ from .vae import (  # noqa: F401
     _dtype_kwarg,
 )
 
+def _hf_repo_cache(model_ref: str):
+    """The Hugging Face cache folder a repo id downloads into, or None for a path."""
+    if "/" not in model_ref or Path(model_ref).exists():
+        return None
+    root = os.environ.get("HF_HUB_CACHE") or os.path.join(
+        os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface"), "hub")
+    return Path(root) / ("models--" + model_ref.replace("/", "--"))
+
+
+def _folder_gb(path: Path) -> float:
+    total = 0
+    for f in path.rglob("*"):
+        try:
+            if f.is_file() and not f.is_symlink():
+                total += f.stat().st_size
+        except OSError:
+            pass
+    return total / 1e9
+
+
+def _watch_download(model_ref: str):
+    """While weights download, tells Studio how far along it is ("downloading model, 3.2 GB so far").
+    Returns a stop function. Does nothing outside `ecto serve` or for local models."""
+    import threading
+    from .state import serve_event
+    cache = _hf_repo_cache(model_ref)
+    if cache is None:
+        return lambda: None
+    stop = threading.Event()
+    start_gb = _folder_gb(cache) if cache.exists() else 0.0
+
+    def run():
+        last = -1.0
+        while not stop.wait(3.0):
+            gb = (_folder_gb(cache) if cache.exists() else 0.0) - start_gb
+            if gb > 0.05 and gb - last >= 0.05:
+                last = gb
+                serve_event("stage", stage=f"downloading model, {gb:.1f} GB so far")
+
+    threading.Thread(target=run, daemon=True, name="ecto-download-watch").start()
+    return stop.set
+
+
 def load_pipeline(diffusers_mod, model_ref: str, dtype, skip_attrs=None, local_files_only: bool = False, fast_shards: bool = True):
+    stop = _watch_download(model_ref) if not local_files_only else (lambda: None)
+    try:
+        return _load_pipeline(diffusers_mod, model_ref, dtype, skip_attrs, local_files_only, fast_shards)
+    finally:
+        stop()
+
+
+def _load_pipeline(diffusers_mod, model_ref: str, dtype, skip_attrs=None, local_files_only: bool = False, fast_shards: bool = True):
     dkw = _dtype_kwarg(diffusers_mod, dtype)
     resolved_ref, is_local = _resolve_local_model_dir(model_ref, local_only=local_files_only)
     if is_local and Path(resolved_ref).is_dir() and resolved_ref != model_ref:

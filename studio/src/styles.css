@@ -388,3 +388,10 @@ textarea::placeholder { color: rgba(242, 235, 227, 0.32); }
 .edit__trim { display: flex; flex-direction: column; gap: 8px; }
 .trimrow { display: grid; grid-template-columns: 44px 1fr 64px; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
 .trimrow b { color: var(--ink); font: 500 12px var(--mono); text-align: right; }
+
+/* Studio Wave A */
+.seedrow { align-items: center; gap: 8px; }
+.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.input--seed { width: 120px; font-size: 12px; }
+.hint--err { color: var(--danger, #e5484d); }
+.logtail { max-height: 180px; overflow: auto; font-size: 11px; text-align: left; white-space: pre-wrap; padding: 8px; border-radius: 8px; background: rgba(127, 127, 127, 0.12); width: 100%; }

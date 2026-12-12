@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { outputUrl, type Job, type JobRequest, type Profile, type Style } from "../engine";
+import { explainError, outputUrl, randomSeed, stageLabel, type Job, type JobRequest, type Profile, type Style, type WorkerStatus } from "../engine";
 import { ClipActions, ClipThumb, STYLE_NAMES, took, isSharpen } from "../components/Clip";
 import { Seg } from "../components/Seg";
 import { EditPanel, needsBox, type Box, type Kind } from "../components/EditPanel";
@@ -45,6 +45,7 @@ interface Props {
   jobs: Job[];
   profile: Profile | null;
   ready: boolean;
+  worker?: WorkerStatus | null;
   onSubmit: (r: JobRequest) => Promise<Job | null>;
   onCancel: (id: string) => void;
   editing: Job | null;
@@ -53,7 +54,7 @@ interface Props {
   setPrompt: (p: string) => void;
 }
 
-export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setEditing, prompt, setPrompt }: Props) {
+export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editing, setEditing, prompt, setPrompt }: Props) {
   const [style, setStyle] = useState<Style>("fastwan");
   const [size, setSize] = useState<string>("480p");
   const [shape, setShape] = useState<Shape>("wide");
@@ -62,6 +63,11 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState<Set<string>>(new Set());
+  const [seed, setSeed] = useState<number>(randomSeed);
+  const [lockSeed, setLockSeed] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
+  const queued = jobs.filter((j) => j.status === "queued").length;
+  const failed = worker?.worker === "failed";
   const [kind, setKind] = useState<Kind>("look");
   const [area, setArea] = useState<Box>({ x: 0.3, y: 0.3, w: 0.4, h: 0.4 });
   const box = useRef<HTMLTextAreaElement>(null);
@@ -74,6 +80,14 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
   useEffect(() => {
     if (active) setSelected(active.id);
   }, [active?.id]);
+
+  // A stop is over once the clip is no longer running (stopped, finished or failed).
+  useEffect(() => {
+    setStopping((s) => {
+      const left = new Set([...s].filter((id) => ["running", "queued"].includes(jobs.find((j) => j.id === id)?.status ?? "")));
+      return left.size === s.size ? s : left;
+    });
+  }, [jobs]);
 
   // "Edit" from the Library: show that clip here, with its edit panel.
   useEffect(() => {
@@ -109,10 +123,26 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
       box.current?.classList.add("shake");
       return box.current?.focus();
     }
-    const req: JobRequest = { prompt: text, preset: style, seconds, ...shapeRequest(shape, size) };
+    const req: JobRequest = { prompt: text, preset: style, seconds, ...shapeRequest(shape, size), seed };
     submit(req).then((ok) => {
-      if (ok) setPrompt("");
+      if (ok && !lockSeed) setSeed(randomSeed());
     });
+  };
+
+  /** Four takes of the same prompt with different seeds; they wait in line and land in the Library. */
+  const variations = async () => {
+    const text = prompt.trim();
+    if (!text) return create();
+    for (let i = 0; i < 4; i++) {
+      const ok = await submit({ prompt: text, preset: style, seconds, ...shapeRequest(shape, size), seed: randomSeed() });
+      if (!ok) break;
+    }
+  };
+
+  const retry = (j: Job, req?: JobRequest) => void submit({ ...(req ?? j.request), source_id: undefined });
+  const editPrompt = (j: Job) => {
+    setPrompt(j.request.prompt);
+    box.current?.focus();
   };
 
   return (
@@ -127,6 +157,10 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
             setStopping((s) => new Set(s).add(id));
             onCancel(id);
           }}
+          onRetry={retry}
+          onEditPrompt={editPrompt}
+          logOpen={logOpen}
+          setLogOpen={setLogOpen}
         />
         {shown?.status === "done" && (
           <div className="stage__below">
@@ -215,20 +249,35 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
         {seconds > 5 && <p className="note">Past 5 seconds the model can start repeating itself, and it needs much more memory.</p>}
 
         <div className="panel__foot">
-        <button className={`btn btn--go${busy ? " is-busy" : ""}`} disabled={!ready || busy} onClick={create}>
+        <div className="row seedrow">
+          <label className="check" title="Keep the same seed to redo a clip with small changes">
+            <input type="checkbox" checked={lockSeed} onChange={(e) => setLockSeed(e.target.checked)} /> Keep seed
+          </label>
+          <input className="input input--seed mono" aria-label="Seed" value={seed} inputMode="numeric"
+            onChange={(e) => { const n = parseInt(e.target.value, 10); if (!Number.isNaN(n)) { setSeed(n); setLockSeed(true); } }} />
+          <button className="link" onClick={() => setSeed(randomSeed())} title="New random seed">New</button>
+        </div>
+        <button className={`btn btn--go${busy ? " is-busy" : ""}`} disabled={!ready || busy || failed} onClick={create}>
           Create clip
           <kbd>Ctrl ↵</kbd>
         </button>
+        <button className="btn btn--ghost" disabled={!ready || busy || failed} onClick={variations} title="Four takes of this prompt with different seeds">
+          4 variations
+        </button>
+        {queued > 0 && <p className="hint">{queued} {queued === 1 ? "clip" : "clips"} waiting in line</p>}
         {error && <p className="err" role="alert">{error}</p>}
         {!ready && <p className="hint">Waiting for the engine to start…</p>}
+        {ready && worker?.worker === "starting" && <p className="hint">Warming up the GPU. You can queue clips now.</p>}
+        {failed && <p className="err" role="alert">The engine could not start: {worker?.error ?? "unknown error"}</p>}
         </div>
       </aside>
     </div>
   );
 }
 
-function Stage({ job, stopping, onCancel, box, setBox }: {
+function Stage({ job, stopping, onCancel, box, setBox, onRetry, onEditPrompt, logOpen, setLogOpen }: {
   job?: Job; stopping: boolean; onCancel: (id: string) => void; box: Box | null; setBox: (b: Box) => void;
+  onRetry: (j: Job, req?: JobRequest) => void; onEditPrompt: (j: Job) => void; logOpen: boolean; setLogOpen: (o: boolean) => void;
 }) {
   if (!job) {
     return (
@@ -253,11 +302,9 @@ function Stage({ job, stopping, onCancel, box, setBox }: {
       ? "Stopping…"
       : job.status === "queued"
         ? "Waiting in line"
-        : job.stage === "decoding"
-          ? "Finishing the video"
-          : job.total_steps
-            ? `Step ${job.step ?? 0} of ${job.total_steps}`
-            : "Getting ready";
+        : job.stage === "generating" && job.total_steps
+          ? `Making frames, step ${job.step ?? 0} of ${job.total_steps}`
+          : stageLabel(job.stage ?? (job.total_steps ? "generating" : null));
     return (
       <div className="screen screen--live">
         {job.preview ? (
@@ -275,10 +322,29 @@ function Stage({ job, stopping, onCancel, box, setBox }: {
       </div>
     );
   }
+  if (job.status === "cancelled") {
+    return (
+      <div className="screen screen--empty">
+        <p>Stopped.</p>
+        <div className="row"><button className="btn btn--ghost" onClick={() => onRetry(job)}>Run again</button></div>
+      </div>
+    );
+  }
+  const why = explainError(job);
   return (
     <div className="screen screen--empty">
-      <p>{job.status === "cancelled" ? "Stopped." : "That one didn't work."}</p>
-      {job.error && <p className="hint mono">{job.error.split("\n").slice(-2).join(" ").slice(0, 240)}</p>}
+      <p>That one didn't work. {why.reason}</p>
+      <div className="row">
+        {why.fixes.map((f) => (
+          <button key={f.label} className="btn btn--ghost" onClick={() => onRetry(job, f.request)}>{f.label}</button>
+        ))}
+        <button className="btn btn--ghost" onClick={() => onRetry(job)}>Retry</button>
+        <button className="btn btn--ghost" onClick={() => onEditPrompt(job)}>Edit prompt</button>
+        {(job.log_tail?.length ?? 0) > 0 && (
+          <button className="link" onClick={() => setLogOpen(!logOpen)}>{logOpen ? "Hide details" : "Details"}</button>
+        )}
+      </div>
+      {logOpen && <pre className="logtail mono">{(job.log_tail ?? []).join("\n")}</pre>}
     </div>
   );
 }
