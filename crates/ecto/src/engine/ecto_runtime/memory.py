@@ -101,6 +101,15 @@ def _move_module_preserving_shards(mod, target_device, pinned_blocks=None, prese
             mod._buffers[b_name] = buf.to(target_device)
 
 
+def is_oom(exc) -> bool:
+    return type(exc).__name__ == "OutOfMemoryError" or "out of memory" in str(exc).lower()
+
+
+def decode_park_always() -> bool:
+    """ECTO_DECODE_PARK=always restores the old behaviour: free the denoiser before every decode."""
+    return os.environ.get("ECTO_DECODE_PARK", "") == "always"
+
+
 def _move_attrs(pipe, attrs, target_device):
     for attr in attrs:
         mod = getattr(pipe, attr, None)
@@ -301,17 +310,22 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
     orig_decode = getattr(vae, "decode", None) if vae is not None else None
     if orig_decode is not None and torch_mod.device(device).type == "cuda":
         def safe_decode(*a, **kw):
-            free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
-            offloaded_for_vae = False
-            if free_gb < 5.5:
-                _move_attrs(pipe, DENOISER_ATTRS, "cpu")
-                torch_mod.cuda.empty_cache()
-                offloaded_for_vae = True
+            # Decode first; move the denoiser off the GPU only if the decoder really runs out of memory.
+            # (Parking it whenever < 5.5 GB was free cost seconds per clip on models whose decoder is small.)
+            if not decode_park_always():
+                try:
+                    return orig_decode(*a, **kw)
+                except Exception as exc:
+                    if not is_oom(exc):
+                        raise
+                    log("Decoder ran out of video memory; moving the denoiser off the GPU and trying again.")
+            torch_mod.cuda.empty_cache()
+            _move_attrs(pipe, DENOISER_ATTRS, "cpu")
+            torch_mod.cuda.empty_cache()
             try:
                 return orig_decode(*a, **kw)
             finally:
-                if offloaded_for_vae:
-                    _move_attrs(pipe, DENOISER_ATTRS, device)
+                _move_attrs(pipe, DENOISER_ATTRS, device)
 
         vae.decode = safe_decode
 

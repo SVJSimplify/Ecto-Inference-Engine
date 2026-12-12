@@ -68,11 +68,14 @@ from .lora import (  # noqa: F401
 from .memory import (  # noqa: F401
     _mem_debug_str,
     _move_attrs,
+    decode_park_always,
+    is_oom,
     _ram_available_gb,
     apply_memory_plan,
     choose_memory_plan,
     component_sizes,
 )
+from .profile import CfgCutWrapper, log_profile, model_profile  # noqa: F401
 from .output import (  # noqa: F401
     StageTimer,
     _result_frames,
@@ -177,6 +180,13 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     dtype, dtype_reason = pick_dtype(torch_mod, hw, precision)
 
     t_load0 = time.perf_counter()
+    load_parts, load_mark_t = {}, [t_load0]
+
+    def load_mark(name):
+        # Where the load time goes, written to metrics as load_breakdown (Phase 1: measure before fixing).
+        now = time.perf_counter()
+        load_parts[name] = round(load_parts.get(name, 0.0) + now - load_mark_t[0], 2)
+        load_mark_t[0] = now
     fast_shards_enabled = getattr(args, "fast_shards", "auto") != "off"
     te_choice = getattr(args, "text_encoder", "auto") if mode == "ecto" else "fp16"
     if te_choice == "auto":
@@ -206,6 +216,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         except Exception as exc:
             log(f"int8 text encoder unavailable ({str(exc).splitlines()[0][:160]}); using the normal one.")
             args._te_variant = "fp"
+    load_mark("text_encoder_prep")
     if skip_te:
         log("Prompt cache hit detected; skipping text encoder weights during load.")
     log(f"Stage 1/3: Loading pipeline ({_mem_debug_str(torch_mod)})")
@@ -263,12 +274,15 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         comps = {a: getattr(pipe, a) for a in TEXT_ENCODER_ATTRS if getattr(pipe, a, None) is not None}
         if comps:
             SERVE_STATE["te_cache"] = {te_key: comps}  # one text encoder kept at a time (they are 5-11 GB each)
+    load_mark("serve_copy" if cached is not None else "read_weights")
     log(f"Stage 2/3: Pipeline loaded in {time.perf_counter() - t_load0:.1f}s ({_mem_debug_str(torch_mod)})")
     if getattr(args, "image", "") or int(getattr(args, "extend", 0) or 0) > 0 or getattr(args, "continue_video", "") or getattr(args, "vace_video", ""):
         pipe = to_conditioning_pipeline(pipe, diffusers_mod,
                                         vace_only=bool(getattr(args, "continue_video", "") or getattr(args, "vace_video", "")))
     family, spec = detect_family(pipe)
     is_video = is_video_pipeline(pipe)
+    model_prof = model_profile(pipe)
+    log_profile(model_prof)
     want_video = Path(args.output).suffix.lower() in VIDEO_EXTS
 
     if want_video and not is_video:
@@ -323,6 +337,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         else:
             quant_label = maybe_quantize_module(denoiser, args.quantize, "denoiser")
 
+    load_mark("patch_model")
     sizes = component_sizes(pipe)
     frames, height, width, shape_note = resolve_shape(args, spec)
     if getattr(args, "continue_video", "") and spec:
@@ -408,10 +423,13 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                     except Exception:
                         break
 
+    load_mark("place_on_gpu")
     cache_label = None
     step_cal_ctrls = []
     sched_cache_ctrl = None
     cfg_wrapper = None
+    cfg_cut_wrapper = None
+    expert2_label = None
     asym_wrapper = None
     motion_ctrl = None
     nag_ctrl = None
@@ -490,6 +508,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             if not model_parallel.install_wrappers():
                 model_parallel = None
 
+        load_mark("two_gpu_setup")
         if denoiser is not None and getattr(args, "kv_cache", "auto") != "off":
             cand_kv = StaticCrossAttnKVCache(denoiser)
             if cand_kv.install():
@@ -521,6 +540,20 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             regional_mode = "off"
         if denoiser is not None and regional_mode != "off" and args.cache != "off" and not isinstance(seq_split_ctrl, WanSequenceParallel):
             regional_compiled = compile_blocks_regional(torch_mod, denoiser, regional_mode)
+        expert2 = getattr(pipe, "transformer_2", None)  # Wan 2.2 A14B: the low-noise expert runs the later steps
+        expert2_label = None
+        if expert2 is not None and args.cache != "off":
+            n2 = compile_blocks_regional(torch_mod, expert2, regional_mode) if regional_mode != "off" else 0
+            if n2 and regional_compiled:
+                import torch._dynamo as _dyn  # both experts' blocks share code objects: room for both sets of graphs
+
+                _dyn.config.cache_size_limit = max(_dyn.config.cache_size_limit, regional_compiled + n2 + 8)
+            lbl2, _ = enable_step_cache(pipe, expert2, "fbc" if args.cache in ("calibrated", "calibrate") else args.cache,
+                                        args.cache_threshold, diffusers_mod, torch_mod,
+                                        schedule_aware=getattr(args, "schedule_cache", "auto") != "off", total_steps=args.steps)
+            expert2_label = f"compile({n2})+{lbl2}" if lbl2 else (f"compile({n2})" if n2 else None)
+            if expert2_label:
+                log(f"Second expert (transformer_2): {expert2_label}.")
 
         schedule_aware_enabled = getattr(args, "schedule_cache", "auto") != "off"
         if args.cache in ("calibrated", "calibrate"):
@@ -639,8 +672,14 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             if denoiser is not None and args.cfg_cache != "off":
                 cfg_wrapper = LateCfgCacheWrapper(torch_mod, denoiser, run_steps, args.cfg_cache, throttle)
                 cfg_wrapper.install()
+        if denoiser is not None and int(getattr(args, "cfg_steps", 0) or 0) > 0 and model_prof["guidance"] in ("batched", "dynamic"):
+            # Batched guidance can't be cut by changing the scale (see CfgCutWrapper); halve the batch instead.
+            cfg_cut_wrapper = CfgCutWrapper(torch_mod, tr_denoiser or denoiser)
+            cfg_cut_wrapper.install()
 
+        load_mark("speedups_setup")
         split_vae_handle = install_split_vae_decode(pipe, args, hw, torch_mod)
+        load_mark("gpu2_decoder")
         vae_mod = getattr(pipe, "vae", None)
         orig_vae_decode = getattr(vae_mod, "decode", None) if vae_mod is not None else None
         if orig_vae_decode is not None and device == "cuda":
@@ -650,21 +689,25 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 if cfg_wrapper is not None:
                     cfg_wrapper.cached_uncond = None
                     cfg_wrapper.cached_batch_half = None
-                if split_vae_handle is not None and dual is not None and dual.device2.type == "cuda":
-                    free_g1 = torch_mod.cuda.mem_get_info(dual.device2.index or 0)[0] / GB
-                    if free_g1 < 5.5 and dual.replica is not None:
-                        dual.replica.to("cpu")
-                        dual.neg_dev2 = None
-                        with torch_mod.cuda.device(dual.device2):
-                            torch_mod.cuda.empty_cache()
+                if not decode_park_always():
+                    # Decode first; free memory only if the decoder really runs out (see memory.safe_decode).
+                    try:
+                        return orig_vae_decode(*a, **kw)
+                    except Exception as exc:
+                        if not is_oom(exc):
+                            raise
+                        log("Decoder ran out of video memory; freeing the denoiser copies and trying again.")
+                if split_vae_handle is not None and dual is not None and dual.device2.type == "cuda" and dual.replica is not None:
+                    dual.replica.to("cpu")  # stays on the CPU: a later job rebuilds it
+                    dual.neg_dev2 = None
+                    with torch_mod.cuda.device(dual.device2):
+                        torch_mod.cuda.empty_cache()
                 torch_mod.cuda.empty_cache()
                 parked = False
                 if plan in ("none", "resident"):
-                    free_gb = torch_mod.cuda.mem_get_info(0)[0] / GB
-                    if free_gb < 5.5:
-                        _move_attrs(pipe, DENOISER_ATTRS, "cpu")  # noqa: F821 (closure runs before the `del pipe` at the end)
-                        torch_mod.cuda.empty_cache()
-                        parked = True
+                    _move_attrs(pipe, DENOISER_ATTRS, "cpu")  # noqa: F821 (closure runs before the `del pipe` at the end)
+                    torch_mod.cuda.empty_cache()
+                    parked = True
                 try:
                     return orig_vae_decode(*a, **kw)
                 finally:
@@ -673,6 +716,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
 
             vae_mod.decode = guarded_vae_decode
     load_s = time.perf_counter() - t_load0
+    load_mark("other")
+    load_parts = {k: v for k, v in load_parts.items() if v >= 0.05}
+    log("Load breakdown: " + ", ".join(f"{k} {v:.1f}s" for k, v in load_parts.items()))
 
     params = inspect.signature(pipe.__call__).parameters
     gen_device = "cpu" if device in ("cpu", "mps") else device
@@ -770,6 +816,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
 
         pipe.vae.decode = _decode_keep
     timer.cfg_steps = max(0, int(getattr(args, "cfg_steps", 0) or 0))
+    timer.cfg_cut_wrapper = cfg_cut_wrapper
     if timer.cfg_steps and not (args.guidance_scale > 1.0 and "callback_on_step_end" in params):
         timer.cfg_steps = 0
     if "callback_on_step_end" in params:
@@ -1107,6 +1154,9 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "cfg_cache": args.cfg_cache if cfg_wrapper else "off",
         "cfg_skipped": cfg_skipped,
         "cfg_steps": state.get("cfg_cut_at"),
+        "cfg_halved_calls": cfg_cut_wrapper.halved_calls if cfg_cut_wrapper is not None else None,
+        "model_profile": model_prof,
+        "expert2": expert2_label,
         "text_encoder": te_int8_label,
         "vram_limit_gb": getattr(args, "vram_limit", 0.0) or None,
         "upscale": upscale_info,
@@ -1134,6 +1184,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "fps": fps,
         "steps": run_steps,
         "load_s": round(load_s, 2),
+        "load_breakdown": load_parts,
         "gen_s": round(gen_s, 2),
         "text_encode_s": round(encode_s, 2),
         "denoise_s": round(denoise_s, 2),

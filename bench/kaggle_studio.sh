@@ -12,20 +12,13 @@ REPO="$HOME/.ecto/repo"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.ecto/target}"
 REV_FILE="$HOME/.ecto/last_rust_rev"
 [ -d "$REPO/.git" ] || { echo "Ecto isn't installed in this session. Use the cell from Studio > Settings > Kaggle."; exit 1; }
-# Rebuild the engine when the code changed (the app needs the newest server). Incremental: about a minute.
-if command -v cargo >/dev/null 2>&1; then
-  rev=$(git -C "$REPO" rev-parse HEAD 2>/dev/null)
-  if [ "$rev" != "$(cat "$REV_FILE" 2>/dev/null)" ] || ! command -v ecto >/dev/null 2>&1; then
-    echo "Updating the engine (about a minute)..."
-    if cargo install -q --path "$REPO" --force; then
-      echo "$rev" > "$REV_FILE"
-      [ -w /usr/local/bin ] && ln -sf "$HOME/.cargo/bin/ecto" /usr/local/bin/ecto
-    else
-      echo "Engine update failed; using the installed one."
-    fi
-  fi
-else
-  echo "Rust is not installed here. Run the Ecto install cell once, then this cell again."; exit 1
+# Update the engine when the code changed (the app needs the newest server): the prebuilt binary when CI
+# has published one for this code, otherwise an incremental build (about a minute).
+rev=$(git -C "$REPO" rev-parse HEAD 2>/dev/null)
+if [ "$rev" != "$(cat "$REV_FILE" 2>/dev/null)" ] || ! command -v ecto >/dev/null 2>&1; then
+  echo "Updating the engine..."
+  bash "$REPO/install.sh" --update-binary "$REPO" || echo "Engine update failed; using the installed one."
+  command -v ecto >/dev/null 2>&1 || { echo "Ecto isn't installed in this session. Use the cell from Studio > Settings > Kaggle."; exit 1; }
 fi
 cd ~
 
@@ -42,6 +35,10 @@ done
 nohup ecto serve --host 127.0.0.1 --port 7432 --workers 1 > ~/ecto_serve.log 2>&1 &
 for i in $(seq 1 60); do curl -sf http://127.0.0.1:7432/v1/ecto/health >/dev/null && break; sleep 1; done
 curl -sf http://127.0.0.1:7432/v1/ecto/health >/dev/null || { echo "The engine did not start:"; tail -20 ~/ecto_serve.log; exit 1; }
+
+# Save the caches into the notebook's output every 10 minutes (only new files are copied), so the next
+# session can start warm by adding this output as an input. See bench/ecto_cache.sh.
+( while sleep 600; do bash "$REPO/bench/ecto_cache.sh" export >/dev/null 2>&1; done ) &
 
 # The link code comes from ECTO_LINK, or from a Kaggle Secret named ECTO_LINK (keeps it out of the notebook).
 exec python3 -u "$REPO/bench/kaggle_worker.py" ${ECTO_LINK:+"$ECTO_LINK"}

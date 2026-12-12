@@ -20,6 +20,7 @@ const EMBEDDED_RUNTIME: &[(&str, &str)] = &[
     ("models.json", MODEL_CATALOG_JSON),
     ("output.py", include_str!("ecto_runtime/output.py")),
     ("parallel.py", include_str!("ecto_runtime/parallel.py")),
+    ("profile.py", include_str!("ecto_runtime/profile.py")),
     ("pipeline.py", include_str!("ecto_runtime/pipeline.py")),
     ("quant.py", include_str!("ecto_runtime/quant.py")),
     ("refine.py", include_str!("ecto_runtime/refine.py")),

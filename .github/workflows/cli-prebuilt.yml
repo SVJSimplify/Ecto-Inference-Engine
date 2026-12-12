@@ -1,0 +1,50 @@
+# Prebuilt Linux ecto binary, so a fresh Kaggle or Colab session skips installing Rust and compiling
+# (about 3 minutes of every new session). install.sh downloads it when its key matches the code it cloned,
+# and builds from source otherwise, so a missing or stale binary only costs the old install time.
+#
+# Key: a hash of every file the binary is built from (Cargo files, crates/, studio/ui/, which it embeds).
+# Assets live on one pre-release per branch, tag cli-prebuilt-<branch>; older binaries are deleted.
+name: CLI prebuilt binary
+
+on:
+  push:
+    branches: [main, ecto-next]
+    paths: ["Cargo.toml", "Cargo.lock", "crates/**", "studio/ui/**", ".github/workflows/cli-prebuilt.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cli-prebuilt-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    # 22.04's glibc matches Kaggle and Colab images, so the binary runs there.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked --bin ecto
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          key=$(bash install.sh --print-binary-key)
+          tag="cli-prebuilt-${BRANCH//\//-}"
+          name="ecto-linux-x86_64-$key"
+          cp target/release/ecto "$name"
+          sha256sum "$name" | cut -d' ' -f1 > "$name.sha256"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --prerelease --target "$GITHUB_SHA" --title "Prebuilt ecto CLI ($BRANCH)" \
+              --notes "Linux x86_64 binaries used by install.sh on Kaggle and Colab. Not a release."
+          fi
+          gh release upload "$tag" "$name" "$name.sha256" --clobber
+          gh release view "$tag" --json assets --jq '.assets[].name' | while read -r a; do
+            case "$a" in "$name"|"$name.sha256") ;; ecto-linux-x86_64-*) gh release delete-asset "$tag" "$a" -y ;; esac
+          done

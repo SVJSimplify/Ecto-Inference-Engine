@@ -172,6 +172,43 @@ def test_torch_parts():
     check("base: CPU gets fp32", b.pick_dtype(torch, {"device": "cpu", "cc": (0, 0)}, "auto")[0] == torch.float32)
     check("base: A100 gets bf16", b.pick_dtype(torch, {"device": "cuda", "cc": (8, 0)}, "auto")[0] == torch.bfloat16)
 
+    pr = mod("profile")
+
+    class Den(torch.nn.Module):
+        def forward(self, hidden_states=None, timestep=None, return_dict=False):
+            return (hidden_states * 2 + timestep.view(-1, 1),)
+
+    den = Den()
+    cut = pr.CfgCutWrapper(torch, den)
+    cut.install()
+    hs, ts = torch.tensor([[1.0], [10.0]]), torch.tensor([0.0, 0.5])
+    full = den.forward(hidden_states=hs, timestep=ts)[0]
+    cut.active = True
+    halved = den.forward(hidden_states=hs, timestep=ts)[0]
+    check("profile: guidance cut runs only the conditional half of a batched call",
+          full.flatten().tolist() == [2.0, 20.5] and halved.flatten().tolist() == [20.5, 20.5] and cut.halved_calls == 1)
+    check("profile: guidance cut leaves batch-1 calls alone", den.forward(hidden_states=hs[:1], timestep=ts[:1])[0].item() == 2.0)
+
+    class Batched:
+        def __call__(self, prompt="", guidance_scale=3.0):
+            latents = None
+            return torch.cat([latents] * 2)
+
+    class Dynamic:
+        def __call__(self, prompt="", guidance_scale=6.0, use_dynamic_cfg=False):
+            return None
+
+    class Sequential:
+        def __call__(self, prompt="", guidance_scale=5.0):
+            return None
+
+    class NoCfg:
+        def __call__(self, prompt=""):
+            return None
+
+    check("profile: guidance styles (batched, dynamic, sequential, none)",
+          [pr.guidance_style(c()) for c in (Batched, Dynamic, Sequential, NoCfg)] == ["batched", "dynamic", "sequential", "none"])
+
 
 if __name__ == "__main__":
     for t in (test_package_layout, test_loading, test_base_and_memory, test_guidance_and_text,

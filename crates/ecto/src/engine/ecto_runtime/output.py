@@ -103,7 +103,12 @@ class StageTimer:
             if self.throttle is not None:
                 self.throttle.observe(latents, self.torch)
             cfg_steps = getattr(self, "cfg_steps", 0)
-            if cfg_steps and step_index + 1 == cfg_steps and getattr(pipe, "_guidance_scale", 0) > 1.0:
+            cut = getattr(self, "cfg_cut_wrapper", None)
+            if cfg_steps and step_index + 1 == cfg_steps and cut is not None:
+                # Batched / dynamic guidance (LTX-Video, CogVideoX): run only the conditional half from here on.
+                cut.active = True
+                state["cfg_cut_at"] = cfg_steps
+            elif cfg_steps and step_index + 1 == cfg_steps and getattr(pipe, "_guidance_scale", 0) > 1.0:
                 # Layout is settled; later steps only refine detail, so drop the uncond pass (2x -> 1x cost).
                 pipe._guidance_scale = 1.0
                 state["cfg_cut_at"] = cfg_steps

@@ -3,6 +3,16 @@
 # Works on Kaggle (GPU T4 x2 / P100), Google Colab, Ubuntu/Debian, macOS, and WSL2.
 set -euo pipefail
 
+# Key of the prebuilt binary that matches a checkout: a hash of every file the binary is built from.
+# The CLI prebuilt workflow (.github/workflows/cli-prebuilt.yml) names its uploads with the same key.
+binary_key() {
+  git -C "$1" ls-tree -r HEAD -- Cargo.toml Cargo.lock crates studio/ui | sha256sum | cut -c1-16
+}
+if [ "${1:-}" = "--print-binary-key" ]; then
+  binary_key .
+  exit 0
+fi
+
 REPO_URL="${ECTO_REPO_URL:-https://github.com/SVJSimplify/Ecto-Inference-Engine}"
 ECTO_HOME_DIR="${ECTO_HOME:-$HOME/.ecto}"
 REPO_SRC_DIR="${ECTO_SRC_DIR:-$ECTO_HOME_DIR/repo}"
@@ -15,20 +25,58 @@ case "$ECTO_BRANCH" in
 esac
 mkdir -p "$ECTO_HOME_DIR"
 printf '%s\n' "$ECTO_BRANCH" > "$ECTO_HOME_DIR/branch"
-echo "Installing Ecto from branch: $ECTO_BRANCH"
+[ "${1:-}" = "--update-binary" ] || echo "Installing Ecto from branch: $ECTO_BRANCH"
 
-echo "[1/5] Checking Rust toolchain & system GPU dependencies..."
-if ! command -v cargo >/dev/null 2>&1; then
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y || echo "      Warning: rustup install failed; continuing with the Python runtime."
-fi
+[ "${1:-}" = "--update-binary" ] || echo "[1/5] Checking system GPU dependencies..."
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-# A half-installed toolchain ("missing manifest", "error reading rustc version") makes every
-# cargo call fail. Detect it and reinstall stable instead of aborting the whole install.
-if command -v rustup >/dev/null 2>&1 && ! rustc --version >/dev/null 2>&1; then
-  echo "      Rust toolchain looks broken; reinstalling stable..."
-  rustup toolchain uninstall stable >/dev/null 2>&1 || rm -rf "$HOME/.rustup/toolchains/stable-"* || true
-  rustup toolchain install stable --profile minimal || true
-  rustup default stable >/dev/null 2>&1 || true
+# Rust is only installed when the binary has to be built (no prebuilt one matches this code).
+ensure_rust() {
+  if ! command -v cargo >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y || { echo "      Warning: rustup install failed; continuing with the Python runtime."; return 1; }
+  fi
+  # A half-installed toolchain ("missing manifest", "error reading rustc version") makes every
+  # cargo call fail. Detect it and reinstall stable instead of aborting the whole install.
+  if command -v rustup >/dev/null 2>&1 && ! rustc --version >/dev/null 2>&1; then
+    echo "      Rust toolchain looks broken; reinstalling stable..."
+    rustup toolchain uninstall stable >/dev/null 2>&1 || rm -rf "$HOME/.rustup/toolchains/stable-"* || true
+    rustup toolchain install stable --profile minimal || true
+    rustup default stable >/dev/null 2>&1 || true
+  fi
+  command -v cargo >/dev/null 2>&1
+}
+
+# Download the prebuilt Linux binary for this exact code, if CI has published it. ECTO_PREBUILT=0 skips it.
+try_prebuilt() {
+  [ "${ECTO_PREBUILT:-1}" != "0" ] && [ "${ECTO_FORCE_REBUILD:-0}" != "1" ] || return 1
+  [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] || return 1
+  local key tag url tmp want got
+  key="$(binary_key "$1" 2>/dev/null)" && [ -n "$key" ] || return 1
+  tag="cli-prebuilt-${ECTO_BRANCH//\//-}"
+  url="${REPO_URL%.git}/releases/download/$tag/ecto-linux-x86_64-$key"
+  tmp="$(mktemp)"
+  if curl -fsSL --retry 2 "$url" -o "$tmp" && want="$(curl -fsSL --retry 2 "$url.sha256")" \
+     && got="$(sha256sum "$tmp" | cut -d' ' -f1)" && [ "$got" = "$want" ] && chmod +x "$tmp" && "$tmp" --help >/dev/null 2>&1; then
+    mkdir -p "$HOME/.cargo/bin"
+    mv -f "$tmp" "$HOME/.cargo/bin/ecto"
+    echo "      Using the prebuilt ecto binary ($key); skipped installing Rust and compiling."
+    return 0
+  fi
+  rm -f "$tmp"
+  echo "      No prebuilt binary for this code yet; building from source (about 3 minutes)."
+  return 1
+}
+
+# `install.sh --update-binary <checkout>`: bring the ecto binary up to date with a checkout (prebuilt when
+# CI has one, otherwise built). Used by bench/kaggle_studio.sh after it pulls new code.
+if [ "${1:-}" = "--update-binary" ]; then
+  src="${2:-$REPO_SRC_DIR}"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ECTO_HOME_DIR/target}"
+  if try_prebuilt "$src" || { ensure_rust && cargo install -q --path "$src" --force; }; then
+    git -C "$src" rev-parse HEAD > "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true
+    [ -w /usr/local/bin ] && ln -sf "$HOME/.cargo/bin/ecto" /usr/local/bin/ecto
+    exit 0
+  fi
+  exit 1
 fi
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ECTO_HOME_DIR/target}"
@@ -124,7 +172,7 @@ if [ -f "Cargo.toml" ] && grep -q 'name = "ecto"' Cargo.toml 2>/dev/null; then
   NEW_REV="$(git rev-parse HEAD 2>/dev/null || true)"
   PREV_REV="$(cat "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true)"
   if [ "${ECTO_FORCE_REBUILD:-0}" = "1" ] || [ -z "$NEW_REV" ] || [ "$NEW_REV" != "$PREV_REV" ] || [ ! -x "$HOME/.cargo/bin/ecto" ]; then
-    if cargo install --path . --force; then
+    if try_prebuilt . || { ensure_rust && cargo install --path . --force; }; then
       [ -n "$NEW_REV" ] && printf '%s\n' "$NEW_REV" > "$ECTO_HOME_DIR/last_rust_rev" || true
     else
       echo "      Warning: Rust build failed; the Python runtime and benchmarks are still installed."
@@ -152,7 +200,7 @@ else
   NEW_REV="$(git -C "$REPO_SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
   PREV_REV="$(cat "$ECTO_HOME_DIR/last_rust_rev" 2>/dev/null || true)"
   if [ "${ECTO_FORCE_REBUILD:-0}" = "1" ] || [ -z "$NEW_REV" ] || [ "$NEW_REV" != "$PREV_REV" ] || [ ! -x "$HOME/.cargo/bin/ecto" ]; then
-    if cargo install --path "$REPO_SRC_DIR" --force; then
+    if try_prebuilt "$REPO_SRC_DIR" || { ensure_rust && cargo install --path "$REPO_SRC_DIR" --force; }; then
       [ -n "$NEW_REV" ] && printf '%s\n' "$NEW_REV" > "$ECTO_HOME_DIR/last_rust_rev" || true
     else
       echo "      Warning: Rust build failed; the Python runtime and benchmarks are still installed."
