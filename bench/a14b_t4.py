@@ -497,7 +497,7 @@ def main():
     torch.cuda.empty_cache()
 
     if a.final:
-        for tag, extra in (("default", []), ("cfg_cut10", ["--cfg-steps", "10"])):
+        for tag, extra in (("default", []), ("cfg_cut10", ["--", "--cfg-steps", "10"])):
             mp4 = out / f"ecto_wan2.2-5b_{tag}.mp4"
             cmd = ["ecto", "run", "wan2.2-5b", "--prompt", PROMPTS[0], "--size", "480p", "--seconds", "2",
                    "--seed", str(a.seed), "--output", str(mp4)] + extra
