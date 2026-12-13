@@ -228,9 +228,56 @@ def test_long_video():
     check("long: overlap is a blend", j.frames[7].dtype == np.uint8 and not np.array_equal(j.frames[7], first[7]))
 
 
+def test_region_edit():
+    import numpy as np
+    from PIL import Image
+    re_ = mod("region_edit")
+    regs = re_.parse_regions(json_regions(), 33)
+    check("region: parse + clamp", regs[0]["start"] == 0 and regs[0]["end"] == 32 and regs[1]["mode"] == "text")
+    m = re_.rasterize({"type": "ellipse", "x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5}, 64, 32, np, Image)
+    check("region: ellipse mask", 0.15 < (m > 0).mean() < 0.25)
+    b = re_.rasterize({"type": "brush", "size": 0.1, "strokes": [[[0.1, 0.5], [0.9, 0.5]]]}, 64, 32, np, Image)
+    check("region: brush mask", (b[16] > 0).sum() > 40 and (b[0] > 0).sum() == 0)
+    # a bright square moving right 2 px per frame: the tracked mask must follow it
+    frames = np.zeros((6, 48, 64, 3), np.uint8)
+    for t in range(6):
+        frames[t, 16:32, 10 + 2 * t:26 + 2 * t] = 220
+    m0 = re_.rasterize({"type": "rect", "x": 10 / 64, "y": 16 / 48, "w": 16 / 64, "h": 16 / 48}, 64, 48, np, Image)
+    tr = re_.track_masks(frames, m0, {"frame": 0, "start": 0, "end": 5, "track": "flow"}, np)
+    cx = lambda mk: np.nonzero(mk)[1].mean()  # noqa: E731
+    check("region: flow track follows motion", len(tr) == 6 and cx(tr[5]) - cx(tr[0]) > 5)
+    box = re_.crop_box([m0], 64, 48, 64, 48)
+    check("region: crop keeps aspect, max 2x", box is not None and abs((box[2] - box[0]) / (box[3] - box[1]) - 64 / 48) < 0.1
+          and box[2] - box[0] >= 32)
+    check("region: windows overlap", re_.windows(0, 100, 81, 20) == [(0, 80, 0), (61, 100, 20)])
+    g = re_.group_passes(regs + [dict(regs[0], id=9)])
+    check("region: same instruction shares a pass", len(g) == 2 and len(g[0]["regions"]) == 2 and g[1]["mode"] == "remove")
+    calls = []
+
+    def fake_pipe(kw):
+        calls.append(kw)
+        return NS(frames=[[np.full((48, 64, 3), 30, np.uint8) for _ in range(kw["num_frames"])]])
+
+    src = np.full((10, 48, 64, 3), 200, np.uint8)
+    one = [dict(regs[0], end=9)]
+    one[0]["shape"] = {"type": "rect", "x": 0.0, "y": 0.0, "w": 0.25, "h": 0.25}
+    out = re_.run_region_edit(fake_pipe, {"prompt": "x"}, src, one, 8, 64, 48, np, Image, log=lambda *_: None)
+    check("region: only the region changes", len(out) == 10 and out[3][2, 2].max() < 100
+          and (out[3][40:, 40:] == 200).all() and len(calls) == 2)
+    t = re_.draw_text(np.zeros((48, 64, 3), np.uint8), m0, "HI", (255, 255, 255), np, Image)
+    check("region: text drawn inside the box", t[16:32, 10:26].max() > 100 and t[40:, :].max() == 0)
+
+
+def json_regions():
+    return [{"frame": 5, "shape": {"type": "polygon", "points": [[0.1, 0.1], [0.4, 0.1], [0.3, 0.5]]},
+             "instruction": "a tiger"},
+            {"frame": 3, "start": 1, "end": 20, "mode": "text", "instruction": "SALE",
+             "shape": {"type": "rect", "x": 0.6, "y": 0.1, "w": 0.3, "h": 0.1}}]
+
+
 if __name__ == "__main__":
     for t in (test_package_layout, test_loading, test_base_and_memory, test_guidance_and_text,
-              test_parallel_and_output, test_cli, test_catalog, test_torch_parts, test_long_video):
+              test_parallel_and_output, test_cli, test_catalog, test_torch_parts, test_long_video, test_region_edit):
         t()
     print(f"{len(FAILS)} failed" if FAILS else "all passed")
     sys.exit(1 if FAILS else 0)

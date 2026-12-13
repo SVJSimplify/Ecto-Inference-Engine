@@ -129,6 +129,10 @@ def build_parser():
     p.add_argument("--vace-video", default="", help="Edit this video inside --vace-box (VACE model): add or remove things")
     p.add_argument("--vace-box", default="0.25,0.25,0.5,0.5",
                    help="Area to change, as fractions of the frame: x,y,width,height (default: the middle)")
+    p.add_argument("--region-video", default="",
+                   help="Edit only marked regions of this video (VACE model): any shape, any time, several at once")
+    p.add_argument("--regions", default="",
+                   help="Regions for --region-video as JSON or @file (see docs/region_edit_plan.md)")
     p.add_argument("--extend", type=int, default=0,
                    help="Continue the clip N more times from its last frames (long video; needs an image-conditioned model)")
     p.add_argument("--long", type=float, default=0.0,
@@ -461,7 +465,7 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 raise ValueError(f"unknown argument(s): {', '.join(unknown)}")
             for k, v in req.items():
                 setattr(job_args, k.replace("-", "_"), v)
-            for k in ("init_video", "decode_latents", "continue_video", "vace_video", "trim_video"):
+            for k in ("init_video", "decode_latents", "continue_video", "vace_video", "trim_video", "region_video"):
                 src = getattr(job_args, k, "") if k in {x.replace("-", "_") for x in req} else ""
                 if src and not Path(str(src)).exists():
                     raise ValueError(

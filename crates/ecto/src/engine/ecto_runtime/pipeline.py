@@ -77,6 +77,7 @@ from .memory import (  # noqa: F401
 )
 from .profile import CfgCutWrapper, log_profile, model_profile  # noqa: F401
 from .long_video import ChunkJoiner, chunk_kept_estimate, extra_chunks_for, parse_chunk_prompts  # noqa: F401
+from .region_edit import parse_regions, run_region_edit  # noqa: F401
 from .output import (  # noqa: F401
     StageTimer,
     _result_frames,
@@ -278,9 +279,10 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     load_mark("serve_copy" if cached is not None else "read_weights")
     log(f"Stage 2/3: Pipeline loaded in {time.perf_counter() - t_load0:.1f}s ({_mem_debug_str(torch_mod)})")
     if getattr(args, "image", "") or int(getattr(args, "extend", 0) or 0) > 0 or float(getattr(args, "long", 0) or 0) > 0 \
-            or getattr(args, "continue_video", "") or getattr(args, "vace_video", ""):
+            or getattr(args, "continue_video", "") or getattr(args, "region_video", "") or getattr(args, "vace_video", ""):
         pipe = to_conditioning_pipeline(pipe, diffusers_mod,
-                                        vace_only=bool(getattr(args, "continue_video", "") or getattr(args, "vace_video", "")))
+                                        vace_only=bool(getattr(args, "continue_video", "") or getattr(args, "vace_video", "")
+                                                      or getattr(args, "region_video", "")))
     family, spec = detect_family(pipe)
     is_video = is_video_pipeline(pipe)
     model_prof = model_profile(pipe)
@@ -764,6 +766,15 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         tail = [pil_image_mod.fromarray(f) for f in continue_src[-max(1, (frames - 1) // 4):]]
         continue_kept = set_conditioning(pipe, call_kwargs, tail, frames, width, height, pil_image_mod)
         log(f"Continue: {Path(args.continue_video).name} ({len(continue_src)} frames) + about {frames - continue_kept} new frames.")
+    region_job = None
+    if getattr(args, "region_video", ""):
+        if type(pipe).__name__ != "WanVACEPipeline":
+            raise SystemExit("[ecto video] --region-video needs the VACE model (--preset vace).")
+        region_src = read_video_rgb(args.region_video, width, height, 100000, np_mod)
+        region_job = (region_src, parse_regions(getattr(args, "regions", "") or "[]", len(region_src)))
+        if not region_job[1]:
+            raise SystemExit("[ecto video] --region-video needs at least one region (--regions).")
+        log(f"Region edit: {Path(args.region_video).name}, {len(region_src)} frames, {len(region_job[1])} region(s).")
     if getattr(args, "vace_video", ""):
         if type(pipe).__name__ != "WanVACEPipeline":
             raise SystemExit("[ecto video] --vace-video needs the VACE model (--preset vace).")
@@ -907,7 +918,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if phased and extend_chunks > 0:
             raise SystemExit("[ecto video] --coarse-steps / --refine-steps can't be combined with --extend yet.")
         with torch_mod.inference_mode(), attn_ctx as active_attn, ecto_attention_patch(torch_mod, sparse_ctrl, pruner):
-            multi_call = extend_chunks > 0 or phased or (mode == "ecto" and int(getattr(args, "drafts", 1) or 1) > 1)
+            multi_call = (extend_chunks > 0 or phased or region_job is not None
+                          or (mode == "ecto" and int(getattr(args, "drafts", 1) or 1) > 1))
             if multi_call and getattr(pipe, "encode_prompt", None) is not None:
                 # Same prompt for every chunk: encode once. (Low-VRAM paths free the text encoder after
                 # the first encode, so a second encode would find it gone.)
@@ -916,11 +928,13 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 need_cfg = phased and float(getattr(args, "refine_guidance", 0) or 0) > 1.0 and int(getattr(args, "refine_steps", 0) or 0) > 0
 
                 def _encode_once(*a, **kw):
-                    if "out" not in _memo:
+                    # Keyed by the prompt: long clips (one prompt per chunk) and region edits (one per pass) differ.
+                    key = repr((kw.get("prompt", a[0] if a else None), kw.get("negative_prompt")))
+                    if key not in _memo:
                         if need_cfg and "do_classifier_free_guidance" in kw:
                             kw["do_classifier_free_guidance"] = True  # refine needs the negative prompt too
-                        _memo["out"] = _orig_encode(*a, **kw)
-                    return _memo["out"]
+                        _memo[key] = _orig_encode(*a, **kw)
+                    return _memo[key]
 
                 pipe.encode_prompt = _encode_once
                 restore_encode = _orig_encode
@@ -953,6 +967,11 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             elif phased:
                 result = run_coarse_to_fine(call_pipe, pipe, call_kwargs, args, torch_mod, spec["res_mult"] if spec else 16,
                                             gen_device, reset_caches, phase_info)
+            elif region_job is not None:
+                edited = run_region_edit(call_pipe, call_kwargs, region_job[0], region_job[1], frames, width, height,
+                                         np_mod, pil_image_mod, log=log, event=serve_event,
+                                         base_negative=call_kwargs.get("negative_prompt", ""))
+                result = SimpleNamespace(frames=[edited])
             elif mode == "ecto" and getattr(args, "init_video", ""):
                 result = run_from_init_video(call_pipe, pipe, call_kwargs, args, torch_mod, gen_device, phase_info, np_mod)
             elif draft_resume is not None:
