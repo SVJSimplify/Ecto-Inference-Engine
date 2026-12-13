@@ -226,6 +226,9 @@ const cursorKey = (ch: string) => `ecto.relayCursor.${ch.slice(0, 16)}`;
 // ---------------------------------------------------------------- public API
 let current: { link: Link; online: boolean; connecting: boolean } | null = null;
 
+/** Pictures for image-to-video waiting to go to Kaggle with their job (key: JobRequest.image_ref). */
+export const pendingImages = new Map<string, Blob>();
+
 export async function relaySubmit(req: JobRequest): Promise<Job> {
   const code = linkCode();
   if (!code) throw new Error("Kaggle isn't linked. Link it in Settings.");
@@ -240,13 +243,21 @@ export async function relaySubmit(req: JobRequest): Promise<Job> {
   // Edits start from an earlier clip: attach this computer's copy, in case Kaggle no longer has it.
   const files: Record<string, string> = {};
   if (req.source_id) {
-    const videoField = (["init_video", "continue_video", "vace_video", "trim_video"] as const).find((f) => req[f]);
+    const videoField = (["init_video", "continue_video", "vace_video", "trim_video", "region_video", "post_video"] as const).find((f) => req[f]);
     const clip = videoField ? await getClip(req.source_id) : null;
     if (clip && videoField) files[videoField] = await putFile(link, clip);
     const lat = req.decode_latents ? await getClip(`${req.source_id}.latents`) : null;
     if (lat) files.decode_latents = await putFile(link, lat);
   }
-  await sendMsg(link, { t: "job", id, request: req, files });
+  // Image-to-video: the picture goes with the job. A Story: this computer's copy of each clip, in case Kaggle lost it.
+  if (req.image_ref && pendingImages.has(req.image_ref)) files.image = await putFile(link, pendingImages.get(req.image_ref)!);
+  for (const [i, sid] of (req.stitch_ids ?? []).entries()) {
+    const clip = await getClip(sid);
+    if (clip) files[`stitch.${i}`] = await putFile(link, clip);
+  }
+  const { image_ref: _img, stitch_ids: _ids, ...request } = req;
+  if (_img) request.image = "picture"; // replaced by the worker with the file it receives
+  await sendMsg(link, { t: "job", id, request, files });
   return { id, status: "queued", request: req, stage: "sending to Kaggle", created_ms: Date.now() };
 }
 
@@ -285,6 +296,8 @@ export function useRelay(enabled: boolean, linkKey: number) {
   const [now, setNow] = useState(Date.now());
   const [pulls, setPulls] = useState<Map<string, Pull>>(new Map());
   const previewUrls = useRef(new Map<string, string>());
+  const jobsRef = useRef(jobs);
+  jobsRef.current = jobs;
 
   const upsert = useCallback((job: Partial<Job> & { id: string }) => {
     setJobs((prev) => {
@@ -381,7 +394,8 @@ export function useRelay(enabled: boolean, linkKey: number) {
           case "done": {
             upsert({ id, status: "running", stage: "receiving the clip", remote_output: msg.path as string });
             try {
-              const blob = await getFile(link, msg.file as string, "video/mp4");
+              const fmt = (jobsRef.current.get(id)?.request.export_format ?? "mp4") as string;
+              const blob = await getFile(link, msg.file as string, fmt === "gif" ? "image/gif" : `video/${fmt}`);
               await putClip(id, blob);
               upsert({ id, status: "done", stage: null, output: URL.createObjectURL(blob), metrics: msg.metrics as Job["metrics"],
                 finished_ms: rowAt || Date.now() });

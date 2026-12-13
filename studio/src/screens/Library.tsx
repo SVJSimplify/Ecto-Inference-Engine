@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
-import { outputUrl, type Job, type JobRequest } from "../engine";
+import { type Job, type JobRequest } from "../engine";
 import { ClipActions, STYLE_NAMES, isSharpen, took } from "../components/Clip";
+import { Media } from "../components/Media";
 import { Icon } from "../components/Icon";
 
 const FILTERS = [
@@ -60,8 +61,8 @@ export function Library({ jobs, onSubmit, onEdit }: { jobs: Job[]; onSubmit: (r:
         <div className="grid">
           {clips.map((j, i) => (
             <button key={j.id} className="card" style={{ ["--i" as string]: Math.min(i, 12) }} onClick={() => setOpen(j)}>
-              <video
-                src={outputUrl(j.output!)}
+              <Media
+                job={j}
                 muted
                 loop
                 playsInline
@@ -86,7 +87,7 @@ export function Library({ jobs, onSubmit, onEdit }: { jobs: Job[]; onSubmit: (r:
       {open && (
         <div className="sheet" role="dialog" aria-modal="true" aria-label="Clip" onClick={() => setOpen(null)}>
           <div className="sheet__in" onClick={(e) => e.stopPropagation()}>
-            <video src={outputUrl(open.output!)} autoPlay loop controls playsInline />
+            <Media job={open} autoPlay loop controls playsInline />
             <div className="sheet__meta">
               <p className="stage__prompt">{open.request.prompt}</p>
               <div className="meta">

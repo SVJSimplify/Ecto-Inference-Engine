@@ -63,6 +63,10 @@ pub fn video_router(jobs: Arc<JobManager>) -> Router {
             "/v1/video/outputs/import",
             post(import_output).layer(axum::extract::DefaultBodyLimit::max(300 * 1024 * 1024)),
         )
+        .route(
+            "/v1/video/inputs",
+            post(import_input).layer(axum::extract::DefaultBodyLimit::max(30 * 1024 * 1024)),
+        )
         .with_state(jobs)
 }
 
@@ -159,6 +163,13 @@ async fn import_output(State(jobs): State<Arc<JobManager>>, body: axum::body::By
             "file": p.file_name().map(|f| f.to_string_lossy().to_string()),
         }))
         .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn import_input(State(jobs): State<Arc<JobManager>>, body: axum::body::Bytes) -> Response {
+    match jobs.import_input(&body) {
+        Ok(p) => Json(serde_json::json!({ "path": p.to_string_lossy() })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
     }
 }

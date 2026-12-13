@@ -274,16 +274,26 @@ def start_job(msg):
     if is_vace and os.environ.get("ECTO_WORKER_VACE_MODEL"):  # testing: a local VACE model
         req.update({"model": os.environ["ECTO_WORKER_VACE_MODEL"], "preset": "off"})
     # Edits start from an earlier clip; if it isn't on this machine (a new session), get the app's copy.
+    # Clips to join come as "stitch.N" (the Nth of stitch_videos); a picture for image-to-video as "image".
+    stitch = list(req.get("stitch_videos") or []) if isinstance(req.get("stitch_videos"), list) else None
     for field, path in (msg.get("files") or {}).items():
-        if req.get(field) and os.path.exists(req[field]):
+        idx = int(field.split(".", 1)[1]) if field.startswith("stitch.") and field[7:].isdigit() else None
+        if idx is not None and (stitch is None or idx >= len(stitch)):
+            continue
+        have = stitch[idx] if idx is not None else req.get(field)
+        if have and os.path.exists(str(have)):
             continue
         try:
             os.makedirs(os.path.expanduser("~/.ecto/inputs"), exist_ok=True)
-            ext = ".latents.pt" if field == "decode_latents" else ".mp4"
+            ext = {"decode_latents": ".latents.pt", "image": ".img"}.get(field, ".mp4")
             dest = os.path.expanduser(f"~/.ecto/inputs/{app}-{field}{ext}")
             with open(dest, "wb") as f:
                 f.write(relay.get_file(path))
-            req[field] = dest
+            if idx is not None:
+                stitch[idx] = dest
+                req["stitch_videos"] = stitch
+            else:
+                req[field] = dest
         except Exception as e:
             send({"t": "error", "id": app, "error": f"Could not get the earlier clip from your app: {e}"})
             return
@@ -307,6 +317,10 @@ def start_job(msg):
         say(f"Sharpen {app}")
     elif req.get("trim_video"):
         say(f"Trim {app}")
+    elif req.get("stitch_videos"):
+        say(f"Join {len(req['stitch_videos'])} clips {app}")
+    elif req.get("post_video"):
+        say(f"Finish {app} as {req.get('export_format', 'mp4')}")
     else:
         shape = req.get("size") or (f"{req.get('width')}x{req.get('height')}" if req.get("width") else "default size")
         say(f"New clip {app}: {str(req.get('prompt', ''))[:60]}  [{req.get('preset', 'default')}, {shape}, {req.get('seconds', '?')} s]")

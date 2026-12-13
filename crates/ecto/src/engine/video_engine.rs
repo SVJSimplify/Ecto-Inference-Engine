@@ -26,6 +26,7 @@ const EMBEDDED_RUNTIME: &[(&str, &str)] = &[
     ("quant.py", include_str!("ecto_runtime/quant.py")),
     ("refine.py", include_str!("ecto_runtime/refine.py")),
     ("region_edit.py", include_str!("ecto_runtime/region_edit.py")),
+    ("studio_ops.py", include_str!("ecto_runtime/studio_ops.py")),
     ("state.py", include_str!("ecto_runtime/state.py")),
     ("step_cache.py", include_str!("ecto_runtime/step_cache.py")),
     ("text_encoders.py", include_str!("ecto_runtime/text_encoders.py")),

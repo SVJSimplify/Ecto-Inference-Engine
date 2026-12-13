@@ -1,6 +1,7 @@
 import { useState } from "react";
+import { Media } from "./Media";
 import { Icon } from "./Icon";
-import { applyFix, asCommand, isDesktop, metricsOf, outputUrl, saveLocally, sharpenRequest, type Job, type JobRequest } from "../engine";
+import { applyFix, asCommand, finishRequest, isGif, isDesktop, metricsOf, outputUrl, saveLocally, sharpenRequest, type Job, type JobRequest } from "../engine";
 
 async function openPath(path: string) {
   const { open } = await import("@tauri-apps/plugin-shell");
@@ -24,6 +25,15 @@ export function took(job: Job): string {
 export function isSharpen(job: Job) {
   return Boolean(job.request.decode_latents);
 }
+
+/** No-model finishing steps on a done clip; each makes a new clip in the Library. */
+const FINISH: { label: string; title: string; change: Parameters<typeof finishRequest>[1] }[] = [
+  { label: "Smoother", title: "Twice the frames for smoother motion (motion-compensated)", change: { interpolate: 2 } },
+  { label: "Crisper", title: "A little sharper, with fine film grain", change: { sharpen: 0.4, grain: 0.15 } },
+  { label: "Add sound", title: "A soundtrack made from the prompt (MMAudio: non-commercial use only)", change: { audio: "mmaudio" } },
+  { label: "WebM", title: "Smaller file for the web", change: { export_format: "webm" } },
+  { label: "GIF", title: "An animated picture, up to 640 px wide", change: { export_format: "gif" } },
+];
 
 /** The actions under a finished clip: edit, sharpen, fixes, copy as command. */
 export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r: JobRequest, label?: string) => void; onEdit?: (j: Job) => void }) {
@@ -85,6 +95,16 @@ export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r:
           {copied ? "Copied" : "Copy as command"}
         </button>
       </div>
+      {!isGif(job) && (
+        <div className="row finish" aria-label="Finish and export">
+          <span className="finish__l">Finish</span>
+          {FINISH.map((f) => (
+            <button key={f.label} className="chip" title={f.title} onClick={() => onSubmit(finishRequest(job, f.change), f.label.toLowerCase())}>
+              {f.label}
+            </button>
+          ))}
+        </div>
+      )}
       {saveErr && <p className="hint hint--err">{saveErr}</p>}
     </div>
   );
@@ -98,8 +118,8 @@ export function ClipThumb({ job, active, index = 0, onClick }: { job: Job; activ
       onClick={onClick}
       title={job.request.prompt}
     >
-      <video
-        src={outputUrl(job.output!)}
+      <Media
+        job={job}
         muted
         loop
         playsInline

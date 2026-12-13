@@ -43,6 +43,7 @@ from .output import (  # noqa: F401
     run_decode_only,
     run_trim_only,
 )
+from .studio_ops import run_post_only, run_stitch_only
 from .pipeline import (  # noqa: F401
     run_single_pass,
 )
@@ -121,6 +122,13 @@ def build_parser():
     p.add_argument("--vram-limit", type=float, default=0.0,
                    help="Pretend the GPU has only this many GB (tests low-VRAM tiers on a big GPU)")
     p.add_argument("--image", default="", help="Input image (path or URL) for image-to-video: becomes the first frame")
+    p.add_argument("--stitch-videos", default="", help="Join these clips into one (JSON list or a|b|c; no AI step)")
+    p.add_argument("--stitch-cuts", default="", help="JSON list of [start, end] seconds per clip to join (null = whole clip)")
+    p.add_argument("--transition", choices=["cut", "fade"], default="cut", help="Between joined clips")
+    p.add_argument("--transition-s", type=float, default=0.5, help="Cross-fade length in seconds")
+    p.add_argument("--post-video", default="", help="Finish and export this clip (no AI step): --interpolate, --sharpen, "
+                                                 "--grain, --export-format, --audio")
+    p.add_argument("--export-format", choices=["mp4", "webm", "gif"], default="mp4", help="With --post-video")
     p.add_argument("--trim-video", default="", help="Cut or re-time this video (no AI step): see --trim and --speed")
     p.add_argument("--trim", default="", help="Keep from START to END seconds, e.g. 0.5,2.0 (with --trim-video)")
     p.add_argument("--speed", type=float, default=1.0, help="Play speed with --trim-video: 0.5 = slow motion, 2 = twice as fast")
@@ -465,7 +473,8 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
                 raise ValueError(f"unknown argument(s): {', '.join(unknown)}")
             for k, v in req.items():
                 setattr(job_args, k.replace("-", "_"), v)
-            for k in ("init_video", "decode_latents", "continue_video", "vace_video", "trim_video", "region_video"):
+            for k in ("init_video", "decode_latents", "continue_video", "vace_video", "trim_video", "region_video",
+                      "post_video"):
                 src = getattr(job_args, k, "") if k in {x.replace("-", "_") for x in req} else ""
                 if src and not Path(str(src)).exists():
                     raise ValueError(
@@ -491,9 +500,12 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
             if serve_cancel_requested():
                 raise _JobCancelled()
             job["output"] = job_args.output
-            if getattr(job_args, "trim_video", ""):
-                serve_event("stage", stage="trimming")
-                res = run_trim_only(job_args)
+            if getattr(job_args, "trim_video", "") or getattr(job_args, "stitch_videos", "") \
+                    or getattr(job_args, "post_video", ""):
+                op = "trim" if job_args.trim_video else "stitch" if job_args.stitch_videos else "post"
+                serve_event("stage", stage={"trim": "trimming", "stitch": "joining clips", "post": "finishing"}[op])
+                res = {"trim": run_trim_only, "stitch": run_stitch_only, "post": run_post_only}[op](job_args)
+                job["output"] = res["saved_path"]
                 print("ECTO_METRICS_JSON:" + json.dumps({"ecto": res}), flush=True)
             elif getattr(job_args, "decode_latents", ""):
                 serve_event("stage", stage="decoding")
@@ -526,7 +538,7 @@ def serve_loop(args, hw, torch, diffusers, np, Image):
             job["stopping"] = True
             if job["cancelled"]:
                 raise _JobCancelled()
-            print("ECTO_JOB_DONE " + json.dumps({"job": job["id"], "output": job_args.output, "wall_s": round(time.perf_counter() - t0, 2)}), flush=True)
+            print("ECTO_JOB_DONE " + json.dumps({"job": job["id"], "output": job["output"], "wall_s": round(time.perf_counter() - t0, 2)}), flush=True)
         except _JobCancelled:
             job["stopping"] = True
             try:

@@ -56,8 +56,25 @@ export interface JobRequest {
   model?: string;
   vae?: string;
   preview?: boolean;
+  /** Image-to-video: a picture on the engine's machine that becomes the first frame. */
+  image?: string;
+  /** Story: clips to join (paths on the engine's machine), each optionally cut, with a cut or fade between. */
+  stitch_videos?: string[];
+  stitch_cuts?: string;
+  transition?: "cut" | "fade";
+  transition_s?: number;
+  /** Finish & export: a clip made smoother, sharper, grainier, with sound or as WebM or GIF. */
+  post_video?: string;
+  export_format?: "mp4" | "webm" | "gif";
+  interpolate?: number;
+  sharpen?: number;
+  grain?: number;
+  audio?: "off" | "mmaudio";
   /** The earlier clip an edit or Sharpen starts from (app-side only; never sent to the engine). */
   source_id?: string;
+  /** App-side only: the picture for image-to-video before it reaches the engine, and the clips a Story joins. */
+  image_ref?: string;
+  stitch_ids?: string[];
 }
 
 export interface Job {
@@ -158,7 +175,7 @@ export const api = {
   health: () => call<unknown>("/v1/ecto/health"),
   profile: () => call<Profile>("/v1/ecto/profile"),
   jobs: async () => (await call<{ jobs: Job[] }>("/v1/video/jobs")).jobs ?? [],
-  submit: ({ source_id: _drop, ...req }: JobRequest) =>
+  submit: ({ source_id: _drop, image_ref: _img, stitch_ids: _ids, ...req }: JobRequest) =>
     call<Job>("/v1/video/jobs", { method: "POST", body: JSON.stringify(req) }),
   /** Older engines have no status route: treat them as ready. */
   status: () => call<WorkerStatus>("/v1/video/status").catch((): WorkerStatus => ({ worker: "ready", queued: 0, running: 0 })),
@@ -235,6 +252,25 @@ export function applyFix(job: Job, fix: Fix): JobRequest {
 export function sharpenRequest(job: Job): JobRequest | null {
   const lat = metricsOf(job).latents_path;
   return lat ? { prompt: job.request.prompt, decode_latents: lat, vae: "full", source_id: job.id } : null;
+}
+
+/** Where a finished clip lives on the machine that made it (Kaggle's copy for Kaggle clips). */
+export const clipPath = (job: Job) => job.remote_output ?? job.output ?? "";
+
+/** A GIF export shows as a picture, not a video. */
+export const isGif = (job: Job) => job.request.export_format === "gif";
+
+/** A no-model finishing step on a done clip: smoother motion, sound, or another format. */
+export function finishRequest(job: Job, change: Pick<JobRequest, "interpolate" | "audio" | "export_format" | "sharpen" | "grain">): JobRequest {
+  return { prompt: job.request.prompt, post_video: clipPath(job), source_id: job.id, ...change };
+}
+
+/** Sends a picture to this engine for image-to-video; returns its path there. */
+export async function uploadInput(picture: Blob): Promise<string> {
+  const r = await fetch(engineUrl() + "/v1/video/inputs", { method: "POST", body: picture });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error || "Could not send the picture");
+  return body.path as string;
 }
 
 /** A fresh seed for each clip (the engine's own default repeats the same one). */

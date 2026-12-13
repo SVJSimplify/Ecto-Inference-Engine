@@ -1,11 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, explainError, outputUrl, randomSeed, runsFastStyles, stageLabel, type Job, type JobRequest, type Profile, type Style, type VideoModel, type WorkerStatus } from "../engine";
+import { api, explainError, outputUrl, randomSeed, uploadInput, runsFastStyles, stageLabel, type Job, type JobRequest, type Profile, type Style, type VideoModel, type WorkerStatus } from "../engine";
 import { ClipActions, ClipThumb, STYLE_NAMES, took, isSharpen } from "../components/Clip";
 import { Seg } from "../components/Seg";
 import { EditPanel, clipFps, clipSeconds, needsBox, needsPaint, type Box, type Kind } from "../components/EditPanel";
 import { RegionPainter, type Region, type Tool } from "../components/RegionPainter";
 import { projectVersions, recordVersion } from "../versions";
 import { Mark } from "../components/TitleBar";
+import { Media } from "../components/Media";
+import { pendingImages } from "../relay";
+import { target } from "../kaggleLink";
 import { Icon, type IconName } from "../components/Icon";
 
 const STYLES: { id: Style; hint: string; t4: string; icon: IconName }[] = [
@@ -86,6 +89,10 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
   const [stopping, setStopping] = useState<Set<string>>(new Set());
   const [seed, setSeed] = useState<number>(randomSeed);
   const [lockSeed, setLockSeed] = useState(false);
+  const [picture, setPicture] = useState<File | null>(null);
+  const pictureUrl = useMemo(() => (picture ? URL.createObjectURL(picture) : ""), [picture]);
+  const [sound, setSound] = useState(false);
+  const [smooth, setSmooth] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const queued = jobs.filter((j) => j.status === "queued").length;
   const failed = worker?.worker === "failed";
@@ -162,10 +169,30 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
       box.current?.classList.add("shake");
       return box.current?.focus();
     }
-    const req: JobRequest = { prompt: text, preset: runStyle, ...shapeRequest(shape, size), seed, ...(model && !(longMode && fastOk) ? { model } : {}), ...lengthRequest() };
-    submit(req).then((ok) => {
+    const req: JobRequest = { prompt: text, preset: runStyle, ...shapeRequest(shape, size), seed, ...(model && !(longMode && fastOk) ? { model } : {}), ...lengthRequest(), ...extras() };
+    void withPicture(req).then((r) => r && submit(r)).then((ok) => {
       if (ok && !lockSeed) setSeed(randomSeed());
     });
+  };
+
+  /** Sound and smoother motion, made with the clip. */
+  const extras = (): Partial<JobRequest> => ({ ...(sound ? { audio: "mmaudio" as const } : {}), ...(smooth ? { interpolate: 2 } : {}) });
+
+  /** Image-to-video: the picture becomes the first frame (Wan 1.3B uses its VACE edition for that). */
+  const withPicture = async (req: JobRequest): Promise<JobRequest | null> => {
+    if (!picture) return req;
+    const base = { ...req, ...(fastOk ? { preset: "vace" as Style } : {}) };
+    if (target() === "kaggle") {
+      const ref = `img-${Date.now()}`;
+      pendingImages.set(ref, picture);
+      return { ...base, image_ref: ref };
+    }
+    try {
+      return { ...base, image: await uploadInput(picture) };
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return null;
+    }
   };
 
   /** Four takes of the same prompt with different seeds; they wait in line and land in the Library. */
@@ -173,7 +200,8 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
     const text = prompt.trim();
     if (!text) return create();
     for (let i = 0; i < 4; i++) {
-      const ok = await submit({ prompt: text, preset: runStyle, ...shapeRequest(shape, size), seed: randomSeed(), ...(model && !(longMode && fastOk) ? { model } : {}), ...lengthRequest() });
+      const r = await withPicture({ prompt: text, preset: runStyle, ...shapeRequest(shape, size), seed: randomSeed(), ...(model && !(longMode && fastOk) ? { model } : {}), ...lengthRequest(), ...extras() });
+      const ok = r ? await submit(r) : false;
       if (!ok) break;
     }
   };
@@ -377,6 +405,41 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
           </>
         )}
 
+        <details className="adv" open={Boolean(picture) || undefined}>
+          <summary>
+            <Icon name="chevron" size={13} className="adv__chev" />
+            Start picture, sound and motion
+            <span className="adv__v">{[picture && "picture", sound && "sound", smooth && "smooth"].filter(Boolean).join(", ") || "off"}</span>
+          </summary>
+          <div className="row startpic">
+            {picture ? (
+              <>
+                <img className="startpic__img" src={pictureUrl} alt="Start picture" />
+                <span className="hint">The clip starts from this picture.</span>
+                <button className="btn btn--ghost" onClick={() => setPicture(null)}><Icon name="x" size={13} />Remove</button>
+              </>
+            ) : (
+              <label className="btn btn--ghost">
+                <Icon name="image" size={14} />Start from a picture
+                <input type="file" accept="image/png,image/jpeg,image/webp" hidden
+                  onChange={(e) => setPicture(e.target.files?.[0] ?? null)} />
+              </label>
+            )}
+          </div>
+          <div className="row">
+            <label className="toggle" title="A soundtrack made from the prompt (MMAudio weights: non-commercial use only)">
+              <input type="checkbox" checked={sound} onChange={(e) => setSound(e.target.checked)} />
+              <i aria-hidden="true" />
+              Sound
+            </label>
+            <label className="toggle" title="Twice the frames for smoother motion">
+              <input type="checkbox" checked={smooth} onChange={(e) => setSmooth(e.target.checked)} />
+              <i aria-hidden="true" />
+              Smoother motion
+            </label>
+          </div>
+        </details>
+
         <details className="adv">
           <summary>
             <Icon name="chevron" size={13} className="adv__chev" />
@@ -445,7 +508,7 @@ function Stage({ job, stopping, onCancel, box, setBox, paint, onRetry, onEditPro
   if (job.status === "done" && job.output) {
     return (
       <div className="screen">
-        <video key={job.id} src={outputUrl(job.output)} autoPlay={!paint} loop muted playsInline controls={!box && !paint} />
+        <Media key={job.id} job={job} autoPlay={!paint} loop muted playsInline controls={!box && !paint} />
         {!box && !paint && <span className="screen__chip"><Icon name="check" size={12} />Ready</span>}
         {box && <BoxPicker box={box} setBox={setBox} />}
         {paint && (

@@ -279,6 +279,20 @@ def test_region_edit():
     check("region: text drawn inside the box", t[16:32, 10:26].max() > 100 and t[40:, :].max() == 0)
 
 
+def test_studio_ops():
+    so = importlib.import_module("ecto_runtime.studio_ops")
+    parts, offs, f = so.stitch_plan([5.0, 3.0, 4.0], [[1, 3], None], "fade", 0.5)
+    check("stitch: cuts and lengths", [p[2] for p in parts] == [2.0, 3.0, 4.0])
+    check("stitch: fade offsets", offs == [1.5, 4.0] and f == 0.5)
+    check("stitch: cut has no offsets", so.stitch_plan([2.0, 2.0], [], "cut", 0.5)[1] == [])
+    check("stitch: list parsing", so._as_list("a|b") == ["a", "b"] and so._as_list('["x"]') == ["x"])
+    try:
+        so.stitch_plan([2.0], [[1, 1.05]], "cut", 0.5)
+        check("stitch: too short refused", False)
+    except ValueError:
+        check("stitch: too short refused", True)
+
+
 def json_regions():
     return [{"frame": 5, "shape": {"type": "polygon", "points": [[0.1, 0.1], [0.4, 0.1], [0.3, 0.5]]},
              "instruction": "a tiger"},
@@ -288,7 +302,8 @@ def json_regions():
 
 if __name__ == "__main__":
     for t in (test_runtime_embedded, test_package_layout, test_loading, test_base_and_memory, test_guidance_and_text,
-              test_parallel_and_output, test_cli, test_catalog, test_torch_parts, test_long_video, test_region_edit):
+              test_parallel_and_output, test_cli, test_catalog, test_torch_parts, test_long_video, test_region_edit,
+              test_studio_ops):
         t()
     print(f"{len(FAILS)} failed" if FAILS else "all passed")
     sys.exit(1 if FAILS else 0)

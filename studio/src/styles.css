@@ -681,3 +681,20 @@ h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.025em; }
 .pull[data-state="error"] .pull__t { color: var(--danger, #e5484d); white-space: normal; }
 .pull__bar { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
 .pull__bar i { display: block; height: 100%; background: var(--accent, currentColor); transition: width .4s; }
+
+/* Finish & export row under a clip */
+.finish { margin-top: 8px; }
+.finish__l { color: var(--muted); font-size: 12px; margin-right: 2px; }
+.startpic { margin-bottom: 8px; }
+.startpic__img { width: 72px; height: 48px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line-2); }
+
+/* Story: clips in order, cut, joined */
+.strip { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 6px; }
+.strip__it { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--surface); }
+.strip__n { color: var(--muted); width: 18px; text-align: right; }
+.strip__v { width: 80px; height: 45px; object-fit: cover; border-radius: 6px; background: #000; }
+.strip__p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strip__t { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; }
+.strip__t .input { min-width: 0; width: 56px; flex: none; }
+.story__bar { margin-bottom: 18px; }
+.story__bar .btn--accent { margin-left: auto; }

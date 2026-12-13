@@ -8,11 +8,13 @@ import { TitleBar } from "./components/TitleBar";
 import { Create } from "./screens/Create";
 import { Library } from "./screens/Library";
 import { Settings } from "./screens/Settings";
+import { Story } from "./screens/Story";
 import { Icon, type IconName } from "./components/Icon";
 
-type Tab = "create" | "library" | "settings";
+type Tab = "create" | "story" | "library" | "settings";
 const TABS: { id: Tab; label: string; icon: IconName }[] = [
   { id: "create", label: "Create", icon: "create" },
+  { id: "story", label: "Story", icon: "film" },
   { id: "library", label: "Library", icon: "library" },
   { id: "settings", label: "Settings", icon: "settings" },
 ];
@@ -114,6 +116,7 @@ export function App() {
             setPrompt={setPrompt}
           />
         )}
+        {tab === "story" && <Story jobs={list} onSubmit={submit} />}
         {tab === "library" && (
           <Library
             jobs={list}

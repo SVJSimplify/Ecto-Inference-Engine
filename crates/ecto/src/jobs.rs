@@ -247,6 +247,25 @@ impl JobManager {
         Ok(path)
     }
 
+    /// Saves a picture sent by Studio (PNG, JPEG or WebP) for image-to-video, and returns its path.
+    pub fn import_input(&self, bytes: &[u8]) -> Result<PathBuf, String> {
+        let ext = if bytes.starts_with(b"\x89PNG") {
+            "png"
+        } else if bytes.starts_with(&[0xFF, 0xD8]) {
+            "jpg"
+        } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "webp"
+        } else {
+            return Err("send a PNG, JPEG or WebP picture".into());
+        };
+        let dir = self.outputs_dir.join("inputs");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let n = self.counter.fetch_add(1, Ordering::SeqCst);
+        let path = dir.join(format!("image-{}-{}.{}", now_ms(), n, ext));
+        std::fs::write(&path, bytes).map_err(|e| format!("could not save the picture: {}", e))?;
+        Ok(path)
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
         self.events.subscribe()
     }
