@@ -5,15 +5,17 @@ import { useState } from "react";
 import { metricsOf, type Job, type JobRequest } from "../engine";
 import { Seg } from "./Seg";
 import { Icon, type IconName } from "./Icon";
+import { TOOLS, regionsJson, type Region, type RegionMode, type Tool } from "./RegionPainter";
 
 const KIND_ICON: Record<Kind, IconName> = {
-  look: "layers", light: "sharpen", camera: "play", remove: "x", add: "create", longer: "clock", trim: "edit", free: "feather",
+  areas: "target", look: "layers", light: "sharpen", camera: "play", remove: "x", add: "create", longer: "clock", trim: "edit", free: "feather",
 };
 
-export type Kind = "look" | "light" | "camera" | "remove" | "add" | "longer" | "trim" | "free";
+export type Kind = "areas" | "look" | "light" | "camera" | "remove" | "add" | "longer" | "trim" | "free";
 export type Box = { x: number; y: number; w: number; h: number };
 
 const KINDS: { id: Kind; label: string; hint: string; ideas: string[] }[] = [
+  { id: "areas", label: "Edit areas", hint: "Draw any shape on any moment; only those areas change", ideas: [] },
   { id: "look", label: "Colours", hint: "Colours, style, mood", ideas: ["warm golden colours", "cool blue tones", "black and white film", "vivid, saturated colours", "soft pastel look", "anime style"] },
   { id: "light", label: "Light & weather", hint: "Time of day, light, weather", ideas: ["at sunset", "at night with city lights", "foggy morning", "heavy rain", "snowing", "dramatic side light"] },
   { id: "camera", label: "Camera", hint: "Angle and movement (a new take of the same scene)", ideas: ["close-up shot", "wide shot", "seen from above, drone shot", "low angle shot", "slow pan to the left", "slow push in"] },
@@ -32,10 +34,31 @@ const AMOUNTS = [
 type Amount = (typeof AMOUNTS)[number]["value"];
 
 export const needsBox = (k: Kind) => k === "remove" || k === "add";
+export const needsPaint = (k: Kind) => k === "areas";
+
+const MODES: { value: RegionMode; label: string; placeholder: string }[] = [
+  { value: "change", label: "Change", placeholder: "What it becomes, e.g. a tiger" },
+  { value: "remove", label: "Remove", placeholder: "What to take out (optional), e.g. the car" },
+  { value: "restyle", label: "Restyle", placeholder: "How it should look, e.g. made of gold" },
+  { value: "text", label: "Text", placeholder: "The new words, e.g. SALE 50%" },
+];
+
+/** Region edit: only the marked areas are regenerated, everything else stays exactly as it was. */
+export function regionRequest(job: Job, regions: Region[]): JobRequest {
+  const r = job.request;
+  return {
+    ...sizeOf(r), prompt: r.prompt, seed: r.seed, preview: true, source_id: job.id, preset: "vace",
+    region_video: job.remote_output ?? job.output ?? undefined, regions: regionsJson(regions),
+  };
+}
+
+export const regionReady = (rg: Region) => rg.mode === "remove" || rg.instruction.trim().length > 0;
 
 function sizeOf(r: JobRequest): Partial<JobRequest> {
   return { size: r.size, width: r.width, height: r.height, upscale: r.upscale };
 }
+
+export const clipFps = (job: Job): number => (metricsOf(job) as { fps?: number }).fps || 16;
 
 export function clipSeconds(job: Job): number {
   const m = metricsOf(job) as { frames?: number; fps?: number };
@@ -81,9 +104,15 @@ interface Props {
   setKind: (k: Kind) => void;
   box: Box;
   onEdit: (req: JobRequest, change: string) => void;
+  regions: Region[];
+  setRegions: (r: Region[]) => void;
+  tool: Tool;
+  setTool: (t: Tool) => void;
+  active: number | null;
+  setActive: (id: number | null) => void;
 }
 
-export function EditPanel({ job, kind, setKind, box, onEdit }: Props) {
+export function EditPanel({ job, kind, setKind, box, onEdit, regions, setRegions, tool, setTool, active, setActive }: Props) {
   const [text, setText] = useState("");
   const [amount, setAmount] = useState<Amount>("medium");
   const [more, setMore] = useState(2);
@@ -91,6 +120,15 @@ export function EditPanel({ job, kind, setKind, box, onEdit }: Props) {
   const [trim, setTrim] = useState<[number, number]>([0, len]);
   const [speed, setSpeed] = useState(1);
   const k = KINDS.find((x) => x.id === kind)!;
+  const fps = (metricsOf(job) as { fps?: number }).fps || 16;
+  const patch = (id: number, p: Partial<Region>) => setRegions(regions.map((r) => (r.id === id ? { ...r, ...p } : r)));
+  const applyRegions = () => {
+    const ready = regions.filter(regionReady);
+    if (!ready.length) return;
+    const label = ready.map((r) => (r.mode === "remove" ? `remove ${r.remove_what || "area"}` : `${r.mode} to ${r.instruction}`)).join("; ");
+    onEdit(regionRequest(job, ready), label.length > 80 ? `${ready.length} areas edited` : label);
+    setRegions([]);
+  };
 
   const apply = (value = text) => {
     const t = value.trim();
@@ -124,7 +162,49 @@ export function EditPanel({ job, kind, setKind, box, onEdit }: Props) {
         </div>
       )}
 
-      {kind === "trim" ? (
+      {kind === "areas" ? (
+        <div className="areas">
+          <div className="areas__tools" role="radiogroup" aria-label="Drawing tool">
+            {TOOLS.map((t) => (
+              <button key={t.id} role="radio" aria-checked={tool === t.id} className="chip" onClick={() => setTool(t.id)}>
+                <Icon name={t.icon} size={13} />{t.label}
+              </button>
+            ))}
+            <span className="note note--muted">Scrub to any moment, then draw. Add as many areas as you like.</span>
+          </div>
+          {regions.map((rg, n) => {
+            const m = MODES.find((x) => x.value === rg.mode)!;
+            return (
+              <div key={rg.id} className={`area${rg.id === active ? " is-active" : ""}`} onClick={() => setActive(rg.id)}>
+                <span className="area__dot" style={{ background: rg.colour }} aria-hidden="true" />
+                <b className="area__n">Area {n + 1}</b>
+                <Seg label={`What to do with area ${n + 1}`} value={rg.mode} onChange={(v) => patch(rg.id, { mode: v })}
+                  options={MODES.map((x) => ({ value: x.value, label: x.label }))} />
+                <input className="input" value={rg.mode === "remove" ? rg.remove_what ?? "" : rg.instruction} placeholder={m.placeholder}
+                  onChange={(e) => patch(rg.id, rg.mode === "remove" ? { remove_what: e.target.value } : { instruction: e.target.value })} />
+                <label className="area__span">
+                  From <input type="number" min={0} max={len} step={0.1} value={(rg.start / fps).toFixed(1)}
+                    onChange={(e) => patch(rg.id, { start: Math.min(rg.frame, Math.max(0, Math.round(Number(e.target.value) * fps))) })} /> s
+                  to <input type="number" min={0} max={len} step={0.1} value={(rg.end / fps).toFixed(1)}
+                    onChange={(e) => patch(rg.id, { end: Math.max(rg.frame, Math.round(Number(e.target.value) * fps)) })} /> s
+                </label>
+                <label className="area__fix" title="Keep the area where you drew it (a sign, a logo) instead of following movement">
+                  <input type="checkbox" checked={rg.track === "fixed"} onChange={(e) => patch(rg.id, { track: e.target.checked ? "fixed" : "flow" })} /> Stays still
+                </label>
+                <button className="btn btn--ghost btn--xs" aria-label={`Delete area ${n + 1}`} onClick={(e) => { e.stopPropagation(); setRegions(regions.filter((x) => x.id !== rg.id)); }}>
+                  <Icon name="x" size={12} />
+                </button>
+              </div>
+            );
+          })}
+          <div className="edit__row">
+            <button className="btn btn--accent" disabled={!regions.some(regionReady)} onClick={applyRegions}>
+              <Icon name="check" size={14} />Change {regions.length > 1 ? `these ${regions.length} areas` : "this area"}
+            </button>
+          </div>
+          <p className="note note--muted">Only the marked areas are made again; every other pixel stays exactly as it was. Text is drawn with a real font so the spelling is right.</p>
+        </div>
+      ) : kind === "trim" ? (
         <div className="edit__trim">
           <label className="trimrow">
             <span>Start</span>

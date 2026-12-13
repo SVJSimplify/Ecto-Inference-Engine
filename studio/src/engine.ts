@@ -47,6 +47,9 @@ export interface JobRequest {
   continue_video?: string;
   vace_video?: string;
   vace_box?: string;
+  /** Region edit: the clip, and the marked areas as JSON (see RegionPainter). */
+  region_video?: string;
+  regions?: string;
   trim_video?: string;
   trim?: string;
   speed?: number;

@@ -645,3 +645,25 @@ h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.025em; }
 .storyboard:focus { outline: 2px solid var(--accent, #7c5cff); outline-offset: 1px; }
 .chunks { position: absolute; left: 12px; right: 12px; bottom: 76px; display: flex; gap: 6px; overflow-x: auto; z-index: 2; }
 .chunks__v { height: 54px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; border: 1px solid rgba(255,255,255,.18); flex: none; }
+
+/* Region painting */
+.paint { position: absolute; inset: 0; cursor: crosshair; touch-action: none; animation: fade-in 0.25s var(--ease); }
+.paint__svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.paint__shape { fill: var(--c); fill-opacity: 0.18; stroke: var(--c); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; transition: fill-opacity 0.15s; }
+.paint__shape[data-brush] { fill: none; stroke-linecap: round; stroke-opacity: 0.55; }
+.paint__shape.is-active { fill-opacity: 0.3; stroke-width: 3; }
+.paint__shape.is-draft { stroke-dasharray: 6 4; fill-opacity: 0.1; }
+.paint__hint { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); padding: 6px 12px; border-radius: 999px; background: rgba(5, 7, 10, 0.72); font-size: 12px; pointer-events: none; white-space: nowrap; }
+.paint__scrub { position: absolute; left: 12px; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 12px; background: rgba(5, 7, 10, 0.72); cursor: default; }
+.paint__scrub .range { flex: 1; }
+.paint__t { font-size: 12px; min-width: 64px; text-align: right; }
+.flip { transform: rotate(180deg); }
+.areas { display: flex; flex-direction: column; gap: 10px; }
+.areas__tools { display: flex; flex-wrap: wrap; gap: 6px; }
+.area { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--surface-2); }
+.area.is-active { border-color: var(--c, var(--line-2)); }
+.area__dot { width: 10px; height: 10px; border-radius: 50%; background: var(--c); flex: none; }
+.area__n { font-size: 12px; opacity: 0.7; }
+.area__span { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.area__span input { width: 64px; }
+.area__fix { display: flex; align-items: center; gap: 6px; font-size: 12px; }

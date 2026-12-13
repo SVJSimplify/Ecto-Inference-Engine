@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, explainError, outputUrl, randomSeed, runsFastStyles, stageLabel, type Job, type JobRequest, type Profile, type Style, type VideoModel, type WorkerStatus } from "../engine";
 import { ClipActions, ClipThumb, STYLE_NAMES, took, isSharpen } from "../components/Clip";
 import { Seg } from "../components/Seg";
-import { EditPanel, needsBox, type Box, type Kind } from "../components/EditPanel";
+import { EditPanel, clipFps, clipSeconds, needsBox, needsPaint, type Box, type Kind } from "../components/EditPanel";
+import { RegionPainter, type Region, type Tool } from "../components/RegionPainter";
 import { projectVersions, recordVersion } from "../versions";
 import { Mark } from "../components/TitleBar";
 import { Icon, type IconName } from "../components/Icon";
@@ -88,7 +89,10 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
   const [logOpen, setLogOpen] = useState(false);
   const queued = jobs.filter((j) => j.status === "queued").length;
   const failed = worker?.worker === "failed";
-  const [kind, setKind] = useState<Kind>("look");
+  const [kind, setKind] = useState<Kind>("areas");
+  const [regions, setRegions] = useState<Region[]>([]);
+  const [tool, setTool] = useState<Tool>("lasso");
+  const [activeRegion, setActiveRegion] = useState<number | null>(null);
   const [area, setArea] = useState<Box>({ x: 0.3, y: 0.3, w: 0.4, h: 0.4 });
   const box = useRef<HTMLTextAreaElement>(null);
   const onT4 = /T4/i.test(profile?.gpu ?? "");
@@ -187,6 +191,7 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
           job={shown}
           box={needsBox(kind) ? area : null}
           setBox={setArea}
+          paint={needsPaint(kind) && shown?.status === "done" ? { regions, setRegions, tool, active: activeRegion, setActive: setActiveRegion } : null}
           stopping={!!shown && stopping.has(shown.id)}
           onCancel={(id) => {
             setStopping((s) => new Set(s).add(id));
@@ -209,7 +214,8 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
               </div>
             </div>
             <Versions job={shown} all={jobs} onPick={setSelected} />
-            <EditPanel job={shown} kind={kind} setKind={setKind} box={area} onEdit={(req, change) => void submit(req, change)} />
+            <EditPanel job={shown} kind={kind} setKind={setKind} box={area} onEdit={(req, change) => void submit(req, change)}
+              regions={regions} setRegions={setRegions} tool={tool} setTool={setTool} active={activeRegion} setActive={setActiveRegion} />
             <ClipActions job={shown} onSubmit={(r, label) => void submit(r, label)} />
           </div>
         )}
@@ -415,8 +421,10 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
   );
 }
 
-function Stage({ job, stopping, onCancel, box, setBox, onRetry, onEditPrompt, logOpen, setLogOpen }: {
-  job?: Job; stopping: boolean; onCancel: (id: string) => void; box: Box | null; setBox: (b: Box) => void;
+type Paint = { regions: Region[]; setRegions: (r: Region[]) => void; tool: Tool; active: number | null; setActive: (id: number | null) => void };
+
+function Stage({ job, stopping, onCancel, box, setBox, paint, onRetry, onEditPrompt, logOpen, setLogOpen }: {
+  job?: Job; stopping: boolean; onCancel: (id: string) => void; box: Box | null; setBox: (b: Box) => void; paint: Paint | null;
   onRetry: (j: Job, req?: JobRequest) => void; onEditPrompt: (j: Job) => void; logOpen: boolean; setLogOpen: (o: boolean) => void;
 }) {
   if (!job) {
@@ -437,9 +445,13 @@ function Stage({ job, stopping, onCancel, box, setBox, onRetry, onEditPrompt, lo
   if (job.status === "done" && job.output) {
     return (
       <div className="screen">
-        <video key={job.id} src={outputUrl(job.output)} autoPlay loop muted playsInline controls={!box} />
-        {!box && <span className="screen__chip"><Icon name="check" size={12} />Ready</span>}
+        <video key={job.id} src={outputUrl(job.output)} autoPlay={!paint} loop muted playsInline controls={!box && !paint} />
+        {!box && !paint && <span className="screen__chip"><Icon name="check" size={12} />Ready</span>}
         {box && <BoxPicker box={box} setBox={setBox} />}
+        {paint && (
+          <RegionPainter key={job.id} {...paint} fps={clipFps(job)}
+            frames={Math.max(1, Math.round(clipSeconds(job) * clipFps(job)))} />
+        )}
       </div>
     );
   }
