@@ -33,6 +33,9 @@ pub struct JobView {
     pub total_steps: Option<u64>,
     /// Latest live-preview JPEG (a file name under /v1/video/outputs/) while the job renders.
     pub preview: Option<String>,
+    /// Finished chunks of a long clip, in order (file names under /v1/video/outputs/).
+    #[serde(default)]
+    pub chunks: Vec<String>,
     pub output: Option<String>,
     pub metrics: Option<Value>,
     pub error: Option<String>,
@@ -282,6 +285,7 @@ impl JobManager {
             step: None,
             total_steps: None,
             preview: None,
+            chunks: Vec::new(),
             output: None,
             metrics: None,
             error: None,
@@ -528,6 +532,13 @@ impl JobManager {
                             }
                             "stage" => j.stage = v.get("stage").and_then(Value::as_str).map(String::from),
                             "preview" => j.preview = v.get("file").and_then(Value::as_str).map(String::from),
+                            "chunk" => {
+                                if let Some(f) = v.get("file").and_then(Value::as_str) {
+                                    j.chunks.push(f.to_string());
+                                    let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+                                    j.stage = Some(format!("chunk {} of {} done", j.chunks.len(), total));
+                                }
+                            }
                             _ => {}
                         })
                         .await;

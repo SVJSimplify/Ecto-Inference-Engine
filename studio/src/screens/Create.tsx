@@ -25,6 +25,9 @@ const snap16 = (n: number) => Math.max(16, Math.round(n / 16) * 16);
 
 /** The size request: wide uses the engine's own sizes; tall and square send width and height.
  *  1080p renders at half size and upscales x2 (the model was trained small). */
+const LONG_CHUNK_S = 5;
+const fmtLong = (s: number) => (s >= 60 ? `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60} s` : ""}` : `${s} s`);
+
 function shapeRequest(shape: Shape, size: string): Partial<JobRequest> {
   if (shape === "wide") return { size };
   const short = parseInt(size, 10);
@@ -72,6 +75,10 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
   const [size, setSize] = useState<string>("480p");
   const [shape, setShape] = useState<Shape>("wide");
   const [seconds, setSeconds] = useState(2);
+  const [longMode, setLongMode] = useState(false);
+  const [longSeconds, setLongSeconds] = useState(60);
+  const [storyboard, setStoryboard] = useState("");
+  const chunkCount = Math.ceil(longSeconds / LONG_CHUNK_S);
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -131,6 +138,17 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
     }
   };
 
+  /** A long clip runs as 5-second chunks. Wan 1.3B continues clips with its VACE edition; bigger models use their start image. */
+  const lengthRequest = (): Partial<JobRequest> =>
+    longMode
+      ? {
+          seconds: LONG_CHUNK_S,
+          long: longSeconds,
+          ...(storyboard.trim() ? { chunk_prompts: storyboard.trim() } : {}),
+          ...(fastOk ? { preset: "vace" as Style } : {}),
+        }
+      : { seconds };
+
   const create = () => {
     const text = prompt.trim();
     if (!text) {
@@ -140,7 +158,7 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
       box.current?.classList.add("shake");
       return box.current?.focus();
     }
-    const req: JobRequest = { prompt: text, preset: runStyle, seconds, ...shapeRequest(shape, size), seed, ...(model ? { model } : {}) };
+    const req: JobRequest = { prompt: text, preset: runStyle, ...shapeRequest(shape, size), seed, ...(model && !(longMode && fastOk) ? { model } : {}), ...lengthRequest() };
     submit(req).then((ok) => {
       if (ok && !lockSeed) setSeed(randomSeed());
     });
@@ -151,7 +169,7 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
     const text = prompt.trim();
     if (!text) return create();
     for (let i = 0; i < 4; i++) {
-      const ok = await submit({ prompt: text, preset: runStyle, seconds, ...shapeRequest(shape, size), seed: randomSeed(), ...(model ? { model } : {}) });
+      const ok = await submit({ prompt: text, preset: runStyle, ...shapeRequest(shape, size), seed: randomSeed(), ...(model && !(longMode && fastOk) ? { model } : {}), ...lengthRequest() });
       if (!ok) break;
     }
   };
@@ -186,7 +204,7 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
               <div className="meta">
                 <span className="tag tag--accent">{isSharpen(shown) ? "Sharpened" : STYLE_NAMES[shown.request.preset ?? ""] ?? "Custom"}</span>
                 {shown.request.size && <span className="tag">{shown.request.size}</span>}
-                {shown.request.seconds && <span className="tag">{shown.request.seconds} s</span>}
+                {shown.request.long ? <span className="tag">{fmtLong(shown.request.long)}</span> : shown.request.seconds && <span className="tag">{shown.request.seconds} s</span>}
                 <span className="tag"><Icon name="clock" size={12} />made in {took(shown)}</span>
               </div>
             </div>
@@ -305,21 +323,53 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
 
         <div className="label label--row">
           <span>Length</span>
-          <span className="label__v">{seconds} s</span>
+          <span className="label__v">{longMode ? fmtLong(longSeconds) : `${seconds} s`}</span>
         </div>
-        <input
-          className="range"
-          type="range"
-          min={1}
-          max={10}
-          step={1}
-          value={seconds}
-          aria-label="Length in seconds"
-          style={{ ["--fill" as string]: `${((seconds - 1) / 9) * 100}%` }}
-          onChange={(e) => setSeconds(Number(e.target.value))}
-        />
-        <div className="range__ticks" aria-hidden="true"><span>1 s</span><span>5 s</span><span>10 s</span></div>
-        {seconds > 5 && <p className="note"><Icon name="info" size={13} />Past 5 seconds the model can start repeating itself, and it needs much more memory.</p>}
+        <Seg label="Clip length" value={longMode ? "long" : "short"}
+          options={[{ value: "short", label: "Short (up to 10 s)" }, { value: "long", label: "Long (up to 2 min)" }]}
+          onChange={(v) => setLongMode(v === "long")} />
+        {!longMode ? (
+          <>
+            <input
+              className="range"
+              type="range"
+              min={1}
+              max={10}
+              step={1}
+              value={seconds}
+              aria-label="Length in seconds"
+              style={{ ["--fill" as string]: `${((seconds - 1) / 9) * 100}%` }}
+              onChange={(e) => setSeconds(Number(e.target.value))}
+            />
+            <div className="range__ticks" aria-hidden="true"><span>1 s</span><span>5 s</span><span>10 s</span></div>
+            {seconds > 5 && <p className="note"><Icon name="info" size={13} />Past 5 seconds the model can start repeating itself, and it needs much more memory. For longer clips, pick Long.</p>}
+          </>
+        ) : (
+          <>
+            <input
+              className="range"
+              type="range"
+              min={15}
+              max={120}
+              step={15}
+              value={longSeconds}
+              aria-label="Long clip length in seconds"
+              style={{ ["--fill" as string]: `${((longSeconds - 15) / 105) * 100}%` }}
+              onChange={(e) => setLongSeconds(Number(e.target.value))}
+            />
+            <div className="range__ticks" aria-hidden="true"><span>15 s</span><span>1 min</span><span>2 min</span></div>
+            <label className="label" htmlFor="storyboard">Storyboard <span className="label__v">optional, one line per {LONG_CHUNK_S} s</span></label>
+            <textarea
+              id="storyboard"
+              className="storyboard"
+              rows={Math.min(6, Math.max(3, storyboard.split("\n").length))}
+              value={storyboard}
+              placeholder={"The fox wakes up in the snow\nIt trots to the frozen river\nIt jumps onto the ice"}
+              onChange={(e) => setStoryboard(e.target.value)}
+            />
+            <p className="note"><Icon name="info" size={13} />Made as {chunkCount} parts of {LONG_CHUNK_S} s. Each part plays here as soon as it is done. {fastOk ? "Uses the Edit style on Wan 1.3B." : ""}</p>
+          </>
+        )}
 
         <details className="adv">
           <summary>
@@ -341,7 +391,7 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
 
         <div className="panel__foot">
           <div className="summary" aria-live="polite">
-            <span>{picked ? modelName(picked) : "Wan 1.3B"}</span><i /><span>{STYLE_NAMES[runStyle]}</span><i /><span>{size}</span><i /><span>{SHAPES.find((x) => x.value === shape)!.label}</span><i /><span>{seconds} s</span>
+            <span>{picked ? modelName(picked) : "Wan 1.3B"}</span><i /><span>{STYLE_NAMES[runStyle]}</span><i /><span>{size}</span><i /><span>{SHAPES.find((x) => x.value === shape)!.label}</span><i /><span>{longMode ? fmtLong(longSeconds) : `${seconds} s`}</span>
             {onT4 && fastOk && <><i /><span className="summary__t">{STYLES.find((x) => x.id === runStyle)!.t4}</span></>}
           </div>
           <div className="go">
@@ -408,6 +458,14 @@ function Stage({ job, stopping, onCancel, box, setBox, onRetry, onEditPrompt, lo
           <img className="screen__preview" src={outputUrl(job.preview, job.step ?? 0)} alt="" />
         ) : (
           <div className="screen__pulse" aria-hidden="true" />
+        )}
+        {!!job.chunks?.length && (
+          <div className="chunks" aria-label="Finished parts">
+            {job.chunks.map((c, i) => (
+              <video key={c} className="chunks__v" src={outputUrl(c)} muted loop playsInline autoPlay={i === job.chunks!.length - 1}
+                title={`Part ${i + 1}`} onMouseEnter={(e) => void e.currentTarget.play()} />
+            ))}
+          </div>
         )}
         <div className="live">
           <div className="live__row">

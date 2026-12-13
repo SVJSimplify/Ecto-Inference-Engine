@@ -638,3 +638,10 @@ h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.025em; }
 .model__hint { margin: -2px 0 2px; font-size: 12px; }
 .style:disabled { opacity: 0.38; cursor: not-allowed; }
 .style:disabled:hover { border-color: var(--line); background: var(--surface); }
+
+/* Long clips: storyboard and the strip of finished parts */
+.storyboard { width: 100%; resize: vertical; font: inherit; line-height: 1.45; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line, rgba(255,255,255,.12)); background: var(--field, rgba(255,255,255,.04)); color: inherit; }
+.storyboard:focus { outline: 2px solid var(--accent, #7c5cff); outline-offset: 1px; }
+.chunks { position: absolute; left: 12px; right: 12px; bottom: 76px; display: flex; gap: 6px; overflow-x: auto; z-index: 2; }
+.chunks__v { height: 54px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; border: 1px solid rgba(255,255,255,.18); flex: none; }

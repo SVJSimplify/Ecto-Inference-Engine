@@ -978,13 +978,13 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 # Continue the clip chunk by chunk from its own last frames (long video).
                 joiner = ChunkJoiner(frames_to_uint8_list(_result_frames(result), np_mod, pil_image_mod), np_mod,
                                      drift_guard=float(getattr(args, "drift_guard", 0.5)))
-                previews = bool(getattr(args, "chunk_previews", False))
+                previews = bool(getattr(args, "chunk_previews", False)) or bool(SERVE_STATE.get("active"))  # Studio shows each chunk
 
                 def _preview(i):
                     if previews:
                         path = str(Path(args.output).with_suffix(f".chunk{i:02d}.mp4"))
                         write_video(joiner.chunk(i), path, fps, pil_image_mod, prefer_nvenc=(device == "cuda"))
-                        serve_event("chunk", index=i, total=extend_chunks + 1, path=path)
+                        serve_event("chunk", index=i, total=extend_chunks + 1, file=Path(path).name)
 
                 _preview(0)
                 for chunk in range(1, extend_chunks + 1):

@@ -32,6 +32,10 @@ export interface JobRequest {
   preset?: Style;
   size?: string;
   seconds?: number;
+  /** Long clip: total seconds, made in chunks of `seconds` each continuing the last. */
+  long?: number;
+  /** One prompt per chunk of a long clip, one per line (missing lines repeat the last). */
+  chunk_prompts?: string;
   width?: number;
   height?: number;
   upscale?: number;
@@ -61,6 +65,8 @@ export interface Job {
   step?: number | null;
   total_steps?: number | null;
   preview?: string | null;
+  /** Finished chunks of a long clip, in order (playable while the rest renders). */
+  chunks?: string[] | null;
   output?: string | null;
   /** For Kaggle clips: the file's path on the Kaggle machine (edits and Sharpen run there). */
   remote_output?: string | null;
@@ -183,6 +189,8 @@ export function asCommand(r: JobRequest): string {
   if (r.size) parts.push(`--size ${r.size}`);
   if (r.width && r.height) parts.push(`--width ${r.width} --height ${r.height}`);
   if (r.seconds) parts.push(`--seconds ${r.seconds}`);
+  if (r.long) extra.push(`--long ${r.long}`);
+  if (r.chunk_prompts) extra.push(`--chunk-prompts ${JSON.stringify(r.chunk_prompts.split("\n").join(" | "))}`);
   if (r.seed != null) parts.push(`--seed ${r.seed}`);
   if (r.upscale && r.upscale > 1) extra.push(`--upscale ${r.upscale}`);
   if (r.init_video) extra.push(`--init-video ${r.init_video} --init-strength ${r.init_strength ?? 0.6}`);
