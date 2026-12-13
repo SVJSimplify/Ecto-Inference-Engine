@@ -667,3 +667,17 @@ h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.025em; }
 .area__span { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .area__span input { width: 64px; }
 .area__fix { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+
+/* Models: download Ecto's models or any Hugging Face model onto the machine that makes clips */
+.models, .pulls { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 6px; }
+.models__row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--surface); }
+.models__name { display: grid; gap: 2px; flex: 1; min-width: 160px; }
+.models__meta { color: var(--muted); font-size: 12px; }
+.models__ok { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.models__err { color: var(--danger, #e5484d); }
+.pull { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; font-size: 12px; }
+.pull__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pull__t { color: var(--muted); }
+.pull[data-state="error"] .pull__t { color: var(--danger, #e5484d); white-space: normal; }
+.pull__bar { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
+.pull__bar i { display: block; height: 100%; background: var(--accent, currentColor); transition: width .4s; }

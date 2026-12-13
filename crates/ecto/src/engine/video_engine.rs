@@ -224,6 +224,16 @@ pub fn check_catalog_entry(
 
 /// `ecto pull <alias>`: the checks above, with acceptances kept in ~/.ecto/licences.json (shared with the runtime).
 pub fn gate_catalog_pull(model: &str, accept: bool) -> Result<String, String> {
+    gate_catalog(model, accept, true)
+}
+
+/// For downloads started from Studio or another computer: the licence check only. Whether the model fits
+/// the GPU is checked when a clip runs, since Ecto can spread a model over several GPUs or offload it.
+pub fn gate_catalog_download(model: &str, accept: bool) -> Result<String, String> {
+    gate_catalog(model, accept, false)
+}
+
+fn gate_catalog(model: &str, accept: bool, check_vram: bool) -> Result<String, String> {
     let Some(m) = catalog_entry(model) else {
         return Ok(model.to_string());
     };
@@ -232,7 +242,8 @@ pub fn gate_catalog_pull(model: &str, accept: bool) -> Result<String, String> {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    if check_catalog_entry(m, &accepted, accept, first_gpu_vram().as_ref())? {
+    let gpu = if check_vram { first_gpu_vram() } else { None };
+    if check_catalog_entry(m, &accepted, accept, gpu.as_ref())? {
         accepted.insert(m.repo.clone(), m.licence.id.clone());
         let _ = fs::create_dir_all(ecto_home_dir());
         fs::write(&path, serde_json::to_string_pretty(&accepted).unwrap_or_default()).map_err(|e| e.to_string())?;

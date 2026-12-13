@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { engineUrl, isDesktop, setEngineUrl, type Profile } from "../engine";
+import { engineUrl, isDesktop, setEngineUrl, type Profile, type Pull } from "../engine";
 import type { UpdateState } from "../updater";
 import { restartNow } from "../updater";
 import { kaggleCell, kaggleSecretCell, linkCode, newLinkCode, unlink, type Target } from "../kaggleLink";
@@ -7,6 +7,7 @@ import { relayBye } from "../relay";
 import type { EngineStatus } from "../useEngine";
 import { Seg } from "../components/Seg";
 import { Icon, type IconName } from "../components/Icon";
+import { ModelsPanel } from "../components/ModelsPanel";
 
 const H = ({ icon, children }: { icon: IconName; children: string }) => (
   <h2 className="set__h"><span className="set__ico"><Icon name={icon} size={15} /></span>{children}</h2>
@@ -24,6 +25,7 @@ interface Props {
   kaggleStatus: EngineStatus;
   kaggleError: string;
   kaggleStopped: boolean;
+  kagglePulls: Map<string, Pull>;
 }
 
 function ago(at: number) {
@@ -49,7 +51,7 @@ function KaggleLine({ status, seen, error, stopped }: { status: EngineStatus; se
   );
 }
 
-export function Settings({ profile, update, checkNow, onEngineChange, onLinkChange, where, onWhere, kaggleSeen, kaggleStatus, kaggleError, kaggleStopped }: Props) {
+export function Settings({ profile, update, checkNow, onEngineChange, onLinkChange, where, onWhere, kaggleSeen, kaggleStatus, kaggleError, kaggleStopped, kagglePulls }: Props) {
   const [secretMode, setSecretMode] = useState(false);
   const [code, setCode] = useState(linkCode());
   const [copied, setCopied] = useState(false);
@@ -208,6 +210,11 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
             </div>
           </>
         )}
+      </section>
+
+      <section className="set">
+        <H icon="download">Models</H>
+        <ModelsPanel key={where} where={where} kagglePulls={kagglePulls} />
       </section>
 
       {isDesktop && (

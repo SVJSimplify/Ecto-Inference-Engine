@@ -144,6 +144,7 @@ export function App() {
             kaggleStatus={relay.status}
             kaggleError={relay.relayError}
             kaggleStopped={relay.stoppedByKaggle}
+            kagglePulls={relay.pulls}
           />
         )}
       </main>

@@ -10,7 +10,7 @@
 // Sync: both sides check in every 15 s; 45 s of silence = gone. Switching away, unlinking or closing Studio
 // sends "bye" (the worker then stops Studio's clips); stopping the Kaggle cell sends "bye" back.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Job, JobRequest, Profile } from "./engine";
+import type { Job, JobRequest, Profile, Pull } from "./engine";
 import type { EngineStatus } from "./useEngine";
 import { linkCode } from "./kaggleLink";
 
@@ -250,6 +250,16 @@ export async function relaySubmit(req: JobRequest): Promise<Job> {
   return { id, status: "queued", request: req, stage: "sending to Kaggle", created_ms: Date.now() };
 }
 
+/** Downloads a model onto the linked Kaggle notebook; progress comes back as "pull" messages. */
+export async function relayPull(source: string, accept_licence: boolean): Promise<string> {
+  const code = linkCode();
+  if (!code) throw new Error("Kaggle isn't linked. Link it in Settings.");
+  if (!current?.online) throw new Error("Kaggle is offline. Run the Ecto cell in your notebook, then try again.");
+  const id = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  await sendMsg(await deriveLink(code), { t: "pull", id, source, accept_licence });
+  return id;
+}
+
 export async function relayCancel(id: string): Promise<void> {
   const code = linkCode();
   if (code) await sendMsg(await deriveLink(code), { t: "cancel", id });
@@ -273,6 +283,7 @@ export function useRelay(enabled: boolean, linkKey: number) {
   const [relayError, setRelayError] = useState("");
   const [profile, setProfile] = useState<Profile | null>(null);
   const [now, setNow] = useState(Date.now());
+  const [pulls, setPulls] = useState<Map<string, Pull>>(new Map());
   const previewUrls = useRef(new Map<string, string>());
 
   const upsert = useCallback((job: Partial<Job> & { id: string }) => {
@@ -390,6 +401,13 @@ export function useRelay(enabled: boolean, linkKey: number) {
           case "cancelled":
             upsert({ id, status: "cancelled", stage: null, finished_ms: rowAt || Date.now() });
             break;
+          case "pull":
+            if (live)
+              setPulls((prev) => new Map(prev).set(id, {
+                id, source: String(msg.source ?? ""), state: msg.state as Pull["state"], error: (msg.error as string) || "",
+                done_bytes: Number(msg.done) || 0, total_bytes: Number(msg.total) || 0, file: (msg.file as string) || "",
+              }));
+            break;
         }
       };
 
@@ -480,5 +498,5 @@ export function useRelay(enabled: boolean, linkKey: number) {
     if (alive || bye) current.connecting = false;
   }
   const status: EngineStatus = alive ? "ready" : lastHello || bye ? "down" : "connecting";
-  return { status, profile, jobs, upsert, lastHello, relayError, stoppedByKaggle: bye };
+  return { status, profile, jobs, upsert, lastHello, relayError, stoppedByKaggle: bye, pulls };
 }

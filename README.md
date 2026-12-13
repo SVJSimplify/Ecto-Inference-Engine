@@ -185,6 +185,8 @@ ecto edit fox.mp4 "the same fox at night"          # warm-start edit (--strength
 ecto doctor                                        # GPU family, speed tests, advice
 ecto serve --workers auto                          # job API + studio on 127.0.0.1:7432
 ecto pull | scan | import | list                   # models
+ecto pull                                          # Ecto's list of models
+ecto pull owner/repo --server http://my-gpu:7432   # download onto your server or Kaggle (or set ECTO_SERVER)
 ```
 
 Only the options you set are passed on, so presets fill in the rest. The old form `ecto run wan-1.3b --prompt

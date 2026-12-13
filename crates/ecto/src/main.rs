@@ -38,10 +38,13 @@ enum Commands {
         #[arg(long, default_value = "auto")]
         gpu: GpuTargetArg,
     },
-    /// Download a model from Hugging Face Hub (owner/repo) or direct URL into ~/.ecto/models
+    /// Download a model: one of Ecto's list (run with no name to see it), a Hugging Face repo or link, or a direct file URL
     Pull {
-        /// Hugging Face repo (e.g. black-forest-labs/FLUX.1-schnell) or direct .safetensors/.gguf/.onnx URL
-        source: String,
+        /// Ecto model (e.g. wan2.2-ti2v-5b), Hugging Face repo or link (owner/repo, https://huggingface.co/owner/repo), or direct .safetensors/.gguf/.onnx URL
+        source: Option<String>,
+        /// Download onto a machine running `ecto serve` (your server or Kaggle) instead of this one, e.g. http://my-gpu:7432 (or set ECTO_SERVER)
+        #[arg(long)]
+        server: Option<String>,
         #[arg(long)]
         token: Option<String>,
         #[arg(long, default_value_t = false)]
@@ -278,6 +281,64 @@ enum Commands {
     },
 }
 
+/// `ecto pull` with no name: Ecto's video models and how each does on a 16 GB T4.
+fn print_model_list() {
+    use ecto::engine::model_puller::hf_repo_downloaded;
+    println!("Ecto's models (download one with: ecto pull <name>):");
+    for m in ecto::engine::video_engine::model_catalog().iter().filter(|m| m.runnable) {
+        let name = m.aliases.first().cloned().unwrap_or_else(|| m.repo.clone());
+        let mark = if hf_repo_downloaded(&m.repo) { "downloaded" } else { "" };
+        let lic = if m.licence.accept { "  licence: add --accept-licence" } else { "" };
+        println!("  {:<22} {:<44} {:>4} GB  T4: {:<9} {}{}", name, m.repo, m.min_vram_gb, m.t4.replace('_', " "), mark, lic);
+    }
+    println!("Any Hugging Face model works too: ecto pull owner/repo  (add --server <url> to download onto your server or Kaggle)");
+}
+
+/// Starts a download on a machine running `ecto serve` and prints its progress until it ends. Returns the exit code.
+async fn pull_on_server(url: &str, source: &str, accept_licence: bool, all: bool) -> i32 {
+    let base = url.trim().trim_end_matches('/');
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({ "source": source, "accept_licence": accept_licence, "include_all": all });
+    let resp = match client.post(format!("{base}/v1/ecto/models/pull")).json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[ecto pull] Could not reach {base}: {e}");
+            return 1;
+        }
+    };
+    let ok = resp.status().is_success();
+    let v: serde_json::Value = resp.json().await.unwrap_or_default();
+    let Some(id) = v.get("id").and_then(|i| i.as_str()).filter(|_| ok).map(str::to_string) else {
+        eprintln!("[ecto pull] {}", v.get("error").and_then(|e| e.as_str()).unwrap_or("The server refused the download (is it running a current Ecto?)"));
+        return 2;
+    };
+    println!("[ecto pull] Downloading {source} on {base}");
+    let mut last = String::new();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let Ok(r) = client.get(format!("{base}/v1/ecto/models/pulls")).send().await else { continue };
+        let list: serde_json::Value = r.json().await.unwrap_or_default();
+        let Some(p) = list["pulls"].as_array().and_then(|a| a.iter().find(|p| p["id"] == id.as_str())) else { continue };
+        let gb = |k: &str| p[k].as_f64().unwrap_or(0.0) / 1e9;
+        let line = format!("  {:.1} / {:.1} GB  {}", gb("done_bytes"), gb("total_bytes"), p["file"].as_str().unwrap_or(""));
+        if line != last {
+            println!("{line}");
+            last = line;
+        }
+        match p["state"].as_str() {
+            Some("done") => {
+                println!("[ecto pull] Ready on {base}: {}", p["repo"].as_str().unwrap_or(source));
+                return 0;
+            }
+            Some("error") => {
+                eprintln!("[ecto pull] Error: {}", p["error"].as_str().unwrap_or("unknown"));
+                return 1;
+            }
+            _ => {}
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // RUST_LOG wins; by default hide wgpu/naga's Vulkan surface warnings, which are noise on headless GPU boxes.
@@ -302,10 +363,18 @@ async fn main() {
         }
         Commands::Pull {
             source,
+            server,
             token,
             all,
             accept_licence,
         } => {
+            let Some(source) = source else {
+                print_model_list();
+                return;
+            };
+            if let Some(url) = server.or_else(|| std::env::var("ECTO_SERVER").ok()).filter(|u| !u.trim().is_empty()) {
+                std::process::exit(pull_on_server(&url, &source, accept_licence, all).await);
+            }
             let source = match ecto::engine::video_engine::gate_catalog_pull(&source, accept_licence) {
                 Ok(repo) => repo,
                 Err(msg) => {

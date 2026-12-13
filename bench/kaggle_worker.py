@@ -347,6 +347,49 @@ def parse_at(at):
         return None
 
 
+def run_pull(app_id, source, accept_licence):
+    """Downloads a model onto this Kaggle machine through the engine, reporting progress to Studio."""
+    def report(state, p=None, error=""):
+        p = p or {}
+        send({"t": "pull", "id": app_id, "source": source, "state": state, "error": error,
+              "done": p.get("done_bytes", 0), "total": p.get("total_bytes", 0), "file": p.get("file", "")})
+
+    body = json.dumps({"source": source, "accept_licence": bool(accept_licence)}).encode()
+    try:
+        started = json.loads(http(f"{ENGINE}/v1/ecto/models/pull", data=body, method="POST",
+                                  headers={"Content-Type": "application/json"}, timeout=60))
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read()).get("error") or str(e)
+        except Exception:
+            err = str(e)
+        report("error", error=err[:600])
+        return
+    except Exception as e:
+        report("error", error=f"Could not start the download: {e}")
+        return
+    eng_id = started.get("id")
+    say(f"Downloading {source}")
+    last = 0.0
+    while True:
+        time.sleep(3)
+        try:
+            pulls = json.loads(http(f"{ENGINE}/v1/ecto/models/pulls", timeout=10)).get("pulls", [])
+        except Exception:
+            continue
+        p = next((x for x in pulls if x.get("id") == eng_id), None)
+        if not p:
+            report("error", error="The engine lost this download (it restarted). Try again.")
+            return
+        if p.get("state") != "running":
+            say(f"Download of {source}: {p.get('state')} {p.get('error') or ''}")
+            report(p.get("state"), p, p.get("error") or "")
+            return
+        if time.time() - last >= 6:
+            last = time.time()
+            report("running", p)
+
+
 def handle(msg, at=None):
     if not isinstance(msg, dict):
         return
@@ -367,6 +410,9 @@ def handle(msg, at=None):
                 return
             active.add(msg["id"])
         todo.put(msg)
+    elif t == "pull" and msg.get("id") and isinstance(msg.get("source"), str):
+        threading.Thread(target=run_pull, args=(msg["id"], msg["source"][:500], msg.get("accept_licence")),
+                         daemon=True).start()
     elif t == "cancel" and msg.get("id"):
         cancel_app_job(msg["id"])
     elif t == "ping":

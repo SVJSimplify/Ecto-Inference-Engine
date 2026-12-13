@@ -2,7 +2,7 @@ use crate::engine::format_loader::{
     inspect_model_path, register_model_record, scan_all_local_caches,
 };
 use crate::engine::gpu_profile::EctoRuntime;
-use crate::engine::model_puller::pull_model;
+use crate::engine::model_puller::{hf_repo_downloaded, pull_model_with, PullProgress};
 use crate::jobs::JobManager;
 use axum::{
     body::Body,
@@ -24,6 +24,9 @@ pub struct PullRequest {
     pub token: Option<String>,
     #[serde(default)]
     pub include_all: bool,
+    /// The person accepted the model's licence on Hugging Face (catalog models whose licence needs it).
+    #[serde(default)]
+    pub accept_licence: bool,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +122,7 @@ pub async fn serve_http_on(runtime: Arc<EctoRuntime>, host: &str, port: u16, def
         .route("/v1/ecto/health", get(health))
         .route("/v1/ecto/models", get(list_models))
         .route("/v1/ecto/models/pull", post(pull_model_route))
+        .route("/v1/ecto/models/pulls", get(list_pulls))
         .route("/v1/ecto/models/scan", post(scan_models_route))
         .route("/v1/ecto/models/import", post(import_model_route))
         .with_state(runtime)
@@ -191,7 +195,8 @@ fn video_catalog(local: &[crate::engine::format_loader::LocalModelRecord]) -> Ve
         .filter(|m| m.runnable)
         .map(|m| {
             let folder = format!("models--{}", m.repo.replace('/', "--")).to_ascii_lowercase();
-            let downloaded = local.iter().any(|r| r.path.to_ascii_lowercase().contains(&folder));
+            let downloaded = hf_repo_downloaded(&m.repo)
+                || local.iter().any(|r| r.path.to_ascii_lowercase().contains(&folder));
             serde_json::json!({
                 "id": m.aliases.first().cloned().unwrap_or_else(|| m.repo.clone()),
                 "repo": m.repo,
@@ -206,17 +211,103 @@ fn video_catalog(local: &[crate::engine::format_loader::LocalModelRecord]) -> Ve
         .collect()
 }
 
+/// One model download started from Studio or `ecto pull --server`; it runs in the background.
+struct PullEntry {
+    id: String,
+    source: String,
+    repo: String,
+    state: &'static str,
+    error: String,
+    started_ms: u64,
+    finished_ms: u64,
+    progress: Arc<PullProgress>,
+}
+
+fn pulls() -> &'static std::sync::Mutex<Vec<PullEntry>> {
+    static PULLS: std::sync::OnceLock<std::sync::Mutex<Vec<PullEntry>>> = std::sync::OnceLock::new();
+    PULLS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn pull_json(p: &PullEntry) -> serde_json::Value {
+    use std::sync::atomic::Ordering;
+    serde_json::json!({
+        "id": p.id,
+        "source": p.source,
+        "repo": p.repo,
+        "state": p.state,
+        "error": p.error,
+        "done_bytes": p.progress.done.load(Ordering::Relaxed),
+        "total_bytes": p.progress.total.load(Ordering::Relaxed),
+        "file": p.progress.file.lock().map(|f| f.clone()).unwrap_or_default(),
+        "started_ms": p.started_ms,
+        "finished_ms": p.finished_ms,
+    })
+}
+
+/// Starts a download (catalog alias, owner/repo, Hugging Face link or direct file URL) and answers at once
+/// with its id; `GET /v1/ecto/models/pulls` shows its progress. The same model already downloading is reused.
 async fn pull_model_route(Json(req): Json<PullRequest>) -> (StatusCode, Json<serde_json::Value>) {
-    match pull_model(&req.source, req.token.as_deref(), req.include_all).await {
-        Ok(rec) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "status": "pulled", "model": rec })),
-        ),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        ),
-    }
+    let source = req.source.trim().to_string();
+    let repo = match tokio::task::spawn_blocking({
+        let s = source.clone();
+        move || crate::engine::video_engine::gate_catalog_download(&s, req.accept_licence)
+    })
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))),
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": err.to_string() }))),
+    };
+    let progress = Arc::new(PullProgress::default());
+    let id = {
+        let mut list = pulls().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = list.iter().find(|p| p.repo == repo && p.state == "running") {
+            return (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "running", "id": p.id })));
+        }
+        let id = format!("pull-{}", now_ms());
+        list.push(PullEntry {
+            id: id.clone(),
+            source: source.clone(),
+            repo: repo.clone(),
+            state: "running",
+            error: String::new(),
+            started_ms: now_ms(),
+            finished_ms: 0,
+            progress: progress.clone(),
+        });
+        let keep = list.len().saturating_sub(50);
+        list.drain(..keep);
+        id
+    };
+    let token = req.token.filter(|t| !t.trim().is_empty()).or_else(|| std::env::var("HF_TOKEN").ok());
+    let job = id.clone();
+    tokio::spawn(async move {
+        let res = pull_model_with(&repo, token.as_deref(), req.include_all, Some(&progress)).await;
+        let mut list = pulls().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = list.iter_mut().find(|p| p.id == job) {
+            p.finished_ms = now_ms();
+            match res {
+                Ok(_) => p.state = "done",
+                Err(err) => {
+                    p.state = "error";
+                    p.error = err;
+                }
+            }
+        }
+    });
+    (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "started", "id": id })))
+}
+
+async fn list_pulls() -> Json<serde_json::Value> {
+    let list = pulls().lock().unwrap_or_else(|e| e.into_inner());
+    Json(serde_json::json!({ "pulls": list.iter().rev().map(pull_json).collect::<Vec<_>>() }))
 }
 
 async fn scan_models_route(Json(req): Json<ScanRequest>) -> Json<serde_json::Value> {

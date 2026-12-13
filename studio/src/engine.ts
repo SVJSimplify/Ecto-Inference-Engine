@@ -140,6 +140,17 @@ export interface VideoModel {
   downloaded: boolean;
 }
 
+/** A model download on the machine that makes clips (from /v1/ecto/models/pulls, or Kaggle's relay). */
+export interface Pull {
+  id: string;
+  source: string;
+  state: "running" | "done" | "error";
+  error?: string;
+  done_bytes: number;
+  total_bytes: number;
+  file?: string;
+}
+
 /** The fast styles (draft, lightning, fastwan) are built on Wan 2.1 1.3B; other models run "quality". */
 export const runsFastStyles = (model: string) => !model || /wan.*1\.3b/i.test(model);
 
@@ -153,6 +164,10 @@ export const api = {
   status: () => call<WorkerStatus>("/v1/video/status").catch((): WorkerStatus => ({ worker: "ready", queued: 0, running: 0 })),
   /** Older engines list no catalog: Studio then offers the default model only. */
   models: () => call<{ catalog?: VideoModel[] }>("/v1/ecto/models").then((r) => r?.catalog ?? []).catch((): VideoModel[] => []),
+  /** Starts a download on this engine: an Ecto model, a Hugging Face repo or link, or a file URL. */
+  pull: (source: string, accept_licence: boolean) =>
+    call<{ id: string }>("/v1/ecto/models/pull", { method: "POST", body: JSON.stringify({ source, accept_licence }) }),
+  pulls: () => call<{ pulls?: Pull[] }>("/v1/ecto/models/pulls").then((r) => r?.pulls ?? []),
   cancel: (id: string) => call<Job>(`/v1/video/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
 };
 

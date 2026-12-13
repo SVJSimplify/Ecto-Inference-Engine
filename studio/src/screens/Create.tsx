@@ -50,7 +50,7 @@ const MODEL_NAMES: Record<string, string> = {
   "wan2.2-5b": "Wan 2.2 5B", "wan2.2-a14b": "Wan 2.2 A14B", ltx: "LTX-Video", "cogvideox-2b": "CogVideoX 2B",
   "hunyuan1.5": "HunyuanVideo 1.5", "kandinsky5-lite": "Kandinsky 5 Lite", "ltx-2.5": "LTX 2.5",
 };
-const modelName = (m: VideoModel) => MODEL_NAMES[m.id] ?? m.repo.split("/").pop()!.replace(/-Diffusers$/, "");
+export const modelName = (m: VideoModel) => MODEL_NAMES[m.id] ?? m.repo.split("/").pop()!.replace(/-Diffusers$/, "");
 const IDEA_TAGS = ["Landscape", "Wildlife", "Cinematic"];
 
 interface Props {
