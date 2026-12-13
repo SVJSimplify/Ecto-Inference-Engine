@@ -30,6 +30,17 @@ def mod(name):
     return importlib.import_module(f"ecto_runtime.{name}")
 
 
+def test_runtime_embedded():
+    # The Rust binary writes the runtime from an embedded file list; a module missing there breaks every run.
+    import re
+    rt = ROOT / "crates/ecto/src/engine/ecto_runtime"
+    rs = (ROOT / "crates/ecto/src/engine/video_engine.rs").read_text()
+    listed = set(re.findall(r'\("([\w.]+\.py)", include_str!', rs))
+    missing = sorted(p.name for p in rt.glob("*.py") if p.name not in listed)
+    assert not missing, f"not embedded in video_engine.rs: {missing}"
+    print("PASS runtime: every module is embedded in the binary")
+
+
 def test_package_layout():
     # Every module imports on its own, and module imports form no cycle.
     graph = {}
@@ -276,7 +287,7 @@ def json_regions():
 
 
 if __name__ == "__main__":
-    for t in (test_package_layout, test_loading, test_base_and_memory, test_guidance_and_text,
+    for t in (test_runtime_embedded, test_package_layout, test_loading, test_base_and_memory, test_guidance_and_text,
               test_parallel_and_output, test_cli, test_catalog, test_torch_parts, test_long_video, test_region_edit):
         t()
     print(f"{len(FAILS)} failed" if FAILS else "all passed")
