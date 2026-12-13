@@ -210,9 +210,27 @@ def test_torch_parts():
           [pr.guidance_style(c()) for c in (Batched, Dynamic, Sequential, NoCfg)] == ["batched", "dynamic", "sequential", "none"])
 
 
+def test_long_video():
+    import numpy as np
+    lv = mod("long_video")
+    check("long: prompts split, repeat last, @-free", lv.parse_chunk_prompts("a | | c", "base", 5) == ["a", "base", "c", "c", "c"])
+    check("long: no spec = base prompt", lv.parse_chunk_prompts("", "base", 2) == ["base", "base"])
+    check("long: 60 s at 16 fps, 81 frames, 1 kept = 12 chunks after the first", lv.extra_chunks_for(60, 81, 1, 16) == 11)
+    check("long: VACE overlap", lv.chunk_kept_estimate(81, False) == 20 and lv.chunk_kept_estimate(81, True) == 1)
+    rng = np.random.default_rng(0)
+    first = [rng.integers(80, 120, (8, 8, 3), dtype=np.uint8) for _ in range(9)]
+    j = lv.ChunkJoiner(first, np, drift_guard=1.0)
+    shifted = [np.clip(f.astype(int) + 60, 0, 255).astype(np.uint8) for f in rng.integers(80, 120, (9, 8, 8, 3), dtype=np.uint8)]
+    added = j.add(shifted, kept=2)
+    check("long: join length", added == 7 and len(j.frames) == 16 and len(j.chunk(1)) == 7)
+    drift = abs(float(np.mean(j.frames[-1])) - float(np.mean(first[0])))
+    check("long: drift guard pulls colour back", drift < 10)
+    check("long: overlap is a blend", j.frames[7].dtype == np.uint8 and not np.array_equal(j.frames[7], first[7]))
+
+
 if __name__ == "__main__":
     for t in (test_package_layout, test_loading, test_base_and_memory, test_guidance_and_text,
-              test_parallel_and_output, test_cli, test_catalog, test_torch_parts):
+              test_parallel_and_output, test_cli, test_catalog, test_torch_parts, test_long_video):
         t()
     print(f"{len(FAILS)} failed" if FAILS else "all passed")
     sys.exit(1 if FAILS else 0)

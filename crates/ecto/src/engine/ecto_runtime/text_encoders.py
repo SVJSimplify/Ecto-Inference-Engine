@@ -295,6 +295,7 @@ class PromptEmbeddingCache:
         self.torch = torch_mod
         self.model_ref = model_ref
         self.prompt_preview = _normalize_prompt_key(args.prompt)[:80]
+        self.prompt_full = args.prompt
         self.default_device = default_device
         self.hit = False
         self.neg_hit = False
@@ -344,6 +345,9 @@ class PromptEmbeddingCache:
 
         def cached_encode(*a, **kw):
             target_dev = kw.get("device") or getattr(cache.pipe, "_execution_device", None) or cache.default_device
+            asked = kw.get("prompt", a[0] if a else None)
+            if isinstance(asked, str) and asked != cache.prompt_full:
+                return orig_encode(*a, **kw)  # a different prompt (long clips: one per chunk) is never served from this cache
             if cache.cache_path.is_file():
                 try:
                     loaded = cache.torch.load(str(cache.cache_path), map_location="cpu", weights_only=True)

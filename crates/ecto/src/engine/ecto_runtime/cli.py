@@ -131,6 +131,13 @@ def build_parser():
                    help="Area to change, as fractions of the frame: x,y,width,height (default: the middle)")
     p.add_argument("--extend", type=int, default=0,
                    help="Continue the clip N more times from its last frames (long video; needs an image-conditioned model)")
+    p.add_argument("--long", type=float, default=0.0,
+                   help="Total length in seconds for a long clip (e.g. 60): made in chunks, each continuing the last")
+    p.add_argument("--chunk-prompts", default="",
+                   help="One prompt per chunk of a long clip: 'a | b | c', one per line, or @file (missing ones repeat the last)")
+    p.add_argument("--drift-guard", type=float, default=0.5,
+                   help="0..1: pull each chunk's colours back toward the first chunk (stops slow colour drift)")
+    p.add_argument("--chunk-previews", action="store_true", help="Also save each chunk of a long clip as its own MP4")
     p.add_argument("--interpolate", type=int, choices=[1, 2, 3, 4], default=1,
                    help="Frame interpolation factor (2 = 16 -> 32 fps): smoother motion")
     p.add_argument("--interpolator", choices=["flow", "blend"], default="flow",

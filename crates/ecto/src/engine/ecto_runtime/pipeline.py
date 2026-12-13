@@ -76,6 +76,7 @@ from .memory import (  # noqa: F401
     component_sizes,
 )
 from .profile import CfgCutWrapper, log_profile, model_profile  # noqa: F401
+from .long_video import ChunkJoiner, chunk_kept_estimate, extra_chunks_for, parse_chunk_prompts  # noqa: F401
 from .output import (  # noqa: F401
     StageTimer,
     _result_frames,
@@ -276,7 +277,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             SERVE_STATE["te_cache"] = {te_key: comps}  # one text encoder kept at a time (they are 5-11 GB each)
     load_mark("serve_copy" if cached is not None else "read_weights")
     log(f"Stage 2/3: Pipeline loaded in {time.perf_counter() - t_load0:.1f}s ({_mem_debug_str(torch_mod)})")
-    if getattr(args, "image", "") or int(getattr(args, "extend", 0) or 0) > 0 or getattr(args, "continue_video", "") or getattr(args, "vace_video", ""):
+    if getattr(args, "image", "") or int(getattr(args, "extend", 0) or 0) > 0 or float(getattr(args, "long", 0) or 0) > 0 \
+            or getattr(args, "continue_video", "") or getattr(args, "vace_video", ""):
         pipe = to_conditioning_pipeline(pipe, diffusers_mod,
                                         vace_only=bool(getattr(args, "continue_video", "") or getattr(args, "vace_video", "")))
     family, spec = detect_family(pipe)
@@ -746,6 +748,14 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         set_conditioning(pipe, call_kwargs, [input_image], frames, width, height, pil_image_mod)
         log(f"Image-to-video: conditioning on {args.image} ({type(pipe).__name__}).")
     extend_chunks = int(getattr(args, "extend", 0) or 0)
+    long_s = float(getattr(args, "long", 0) or 0)
+    if long_s > 0 and extend_chunks == 0:
+        kept_est = chunk_kept_estimate(frames, type(pipe).__name__ != "WanVACEPipeline")
+        extend_chunks = extra_chunks_for(long_s, frames, kept_est, fps)
+        log(f"Long clip: {long_s:.0f} s = {extend_chunks + 1} chunks of {frames} frames.")
+    chunk_prompts = parse_chunk_prompts(getattr(args, "chunk_prompts", ""), args.prompt, extend_chunks + 1) if extend_chunks else []
+    if chunk_prompts:
+        call_kwargs["prompt"] = chunk_prompts[0]
     continue_src, continue_kept, vace_paste = None, 0, None
     if getattr(args, "continue_video", ""):
         if type(pipe).__name__ != "WanVACEPipeline":
@@ -966,18 +976,33 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
                 result = SimpleNamespace(frames=[joined])
             if extend_chunks > 0:
                 # Continue the clip chunk by chunk from its own last frames (long video).
-                all_frames = frames_to_uint8_list(_result_frames(result), np_mod, pil_image_mod)
+                joiner = ChunkJoiner(frames_to_uint8_list(_result_frames(result), np_mod, pil_image_mod), np_mod,
+                                     drift_guard=float(getattr(args, "drift_guard", 0.5)))
+                previews = bool(getattr(args, "chunk_previews", False))
+
+                def _preview(i):
+                    if previews:
+                        path = str(Path(args.output).with_suffix(f".chunk{i:02d}.mp4"))
+                        write_video(joiner.chunk(i), path, fps, pil_image_mod, prefer_nvenc=(device == "cuda"))
+                        serve_event("chunk", index=i, total=extend_chunks + 1, path=path)
+
+                _preview(0)
                 for chunk in range(1, extend_chunks + 1):
                     serve_event("stage", stage=f"extending {chunk}/{extend_chunks}")
-                    tail = [pil_image_mod.fromarray(f) for f in all_frames[-max(1, (frames - 1) // 4):]]
+                    tail = [pil_image_mod.fromarray(f) for f in joiner.tail(max(1, (frames - 1) // 4))]
                     for k in ("image", "video", "mask"):
                         call_kwargs.pop(k, None)
                     kept = set_conditioning(pipe, call_kwargs, tail, frames, width, height, pil_image_mod)
+                    if chunk_prompts:
+                        call_kwargs["prompt"] = chunk_prompts[chunk]
                     call_kwargs["generator"] = torch_mod.Generator(device=gen_device).manual_seed(args.seed + chunk)
+                    t_chunk = time.perf_counter()
                     nxt = frames_to_uint8_list(_result_frames(call_pipe(call_kwargs)), np_mod, pil_image_mod)
-                    all_frames.extend(nxt[kept:])  # the first `kept` frames repeat the conditioning frames
-                    log(f"Extended chunk {chunk}/{extend_chunks}: {len(all_frames)} frames so far.")
-                result = SimpleNamespace(frames=[all_frames])
+                    joiner.add(nxt, kept)  # the first `kept` frames re-render the conditioning frames: cross-faded
+                    log(f"Extended chunk {chunk}/{extend_chunks} in {time.perf_counter() - t_chunk:.1f}s: "
+                        f"{len(joiner.frames)} frames so far.")
+                    _preview(chunk)
+                result = SimpleNamespace(frames=[joiner.frames])
     except Exception as exc:
         log(f"Stage 3/3 FAILED after {time.perf_counter() - t_gen0:.1f}s: {exc!r} ({_mem_debug_str(torch_mod)})")
         raise
