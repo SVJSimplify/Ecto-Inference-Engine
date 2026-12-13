@@ -137,6 +137,10 @@ if [ -n "$PY_BIN" ]; then
   else
     echo "      Python video stack already installed (set ECTO_FORCE_PIP=1 to upgrade)."
   fi
+  # Small text-cleaning deps that preinstalled stacks (Kaggle, Colab) often lack; Wan prompts need ftfy.
+  for mod in ftfy sentencepiece; do
+    "$PY_BIN" -c "import $mod" >/dev/null 2>&1 || pip_install "$mod" || true
+  done
   if [ "${ECTO_SKIP_SAGE:-0}" != "1" ] && command -v nvidia-smi >/dev/null 2>&1 && command -v nvcc >/dev/null 2>&1; then
     GPU_CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
     CC_MAJOR="${GPU_CC%%.*}"

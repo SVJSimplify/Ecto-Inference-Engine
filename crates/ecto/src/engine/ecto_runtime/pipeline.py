@@ -373,6 +373,12 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         target_devs = devices or ([f"cuda:{i}" for i in range(hw.get("gpu_count", 1))] if hw.get("gpu_count", 1) >= 2 else ["cuda:0"])
         initialized_cuda = initialize_cuda_devices(torch_mod, target_devs)
 
+    def tight_single_gpu(sz, hw_):
+        # Denoiser + VAE resident on one GPU with under ~4 GB left for activations OOMs at 720p
+        # (Wan 2.2 5B on a 15 GB T4): split the blocks across both GPUs instead.
+        dv = sum(sz.get(k, 0.0) for k in (*DENOISER_ATTRS, "vae"))
+        return dv > 0 and hw_["free_vram_gb"] - dv < 4.0
+
     sharded_resident = False
     if mode == "baseline":
         plan = choose_memory_plan("auto", hw, sizes, args.reserve_gb)
@@ -386,7 +392,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
             and denoiser is not None
             and args.offload == "auto"
             and parallel_mode in ("auto", "model", "pipeline", "hybrid", "async")
-            and plan in ("prefetch", "model", "group")
+            and (plan in ("prefetch", "model", "group") or (plan in ("none", "resident") and tight_single_gpu(sizes, hw)))
             and can_fit_sharded_resident(sizes, denoiser, devices, torch_mod, hw, reserve)
         ):
             plan = "resident"
