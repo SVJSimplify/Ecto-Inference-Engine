@@ -142,6 +142,12 @@ def ecto_a14b():
 
 # ---------------------------------------------------------------- ComfyUI
 COMFY = Path("/tmp/ComfyUI")
+# Kaggle's /tmp can stop accepting files after the big downloads (Wan2GP died on "No usable temporary
+# directory" in Version 8), so every child process gets a temp folder on the working disk.
+if os.path.isdir("/kaggle/working"):
+    os.makedirs("/kaggle/working/tmp", exist_ok=True)
+    os.environ["TMPDIR"] = "/kaggle/working/tmp"
+
 CPY = "/tmp/comfy_env/bin/python"
 
 

@@ -29,6 +29,24 @@ from .base import (  # noqa: F401
     module_gb,
 )
 
+def clone_module_to(module, dev, torch_mod, memo=None):
+    """Deep-copy a module straight onto dev. copy.deepcopy(m).to(dev) first clones every weight on the
+    source GPU, which doubles its footprint there (5B on one T4 = OOM). Falls back to that path if a
+    tensor type refuses the direct copy."""
+    memo = dict(memo or {})
+    try:
+        for p in module.parameters(recurse=True):
+            if id(p) not in memo:
+                memo[id(p)] = torch_mod.nn.Parameter(p.detach().to(dev, copy=True), requires_grad=p.requires_grad)
+        for b in module.buffers(recurse=True):
+            if id(b) not in memo:
+                memo[id(b)] = b.detach().to(dev, copy=True)
+    except Exception as exc:
+        log(f"Direct copy to {dev} unavailable ({type(exc).__name__}); copying via source device.")
+        return copy.deepcopy(module, memo).to(dev)
+    return copy.deepcopy(module, memo).to(dev)
+
+
 def _safe_move_tensor(ten, dst_dev, torch_mod):
     """Moves a tensor across GPUs without async stream races or unstable container P2P DMA."""
     if not hasattr(ten, "device") or ten.device == dst_dev:
@@ -439,7 +457,7 @@ def prepare_dual_device(pipe, plan: str, args, hw, torch_mod):
         if free_b / GB < need_gb:
             log(f"Max mode: {devices[1]} has {free_b / GB:.1f} GB free, needs ~{need_gb:.1f} GB; skipped.")
             return None
-    replica = copy.deepcopy(denoiser).to(dev2)
+    replica = clone_module_to(denoiser, dev2, torch_mod)
     _move_extra_tensors(replica, dev2, torch_mod)
     replica.eval()
     if torch_mod.cuda.is_available():
@@ -474,7 +492,7 @@ def install_split_vae_decode(pipe, args, hw, torch_mod):
         if free_b / GB < module_gb(vae) + 1.0:
             return None
 
-    vae2 = copy.deepcopy(vae).to(dev2)
+    vae2 = clone_module_to(vae, dev2, torch_mod)
     # Remove any instance-level decode wrapper (e.g. resident safe_decode bound to cuda:0 vae).
     vae2.__dict__.pop("decode", None)
     _move_extra_tensors(vae2, dev2, torch_mod)
@@ -611,7 +629,7 @@ class WanSequenceParallel:
             # Share attention processors (they hold no weights; NAG's keeps a module reference that can't be copied).
             memo = {id(m.processor): m.processor for m in blk.modules() if getattr(m, "processor", None) is not None}
             try:
-                rep = copy.deepcopy(blk, memo).to(self.dev2)
+                rep = clone_module_to(blk, self.dev2, self.torch, memo)
             except Exception as exc:
                 log(f"Two-GPU attention skipped: block copy failed ({exc}).")
                 self.replicas.clear()
@@ -784,7 +802,7 @@ class SequenceSplitFFNController:
 
         ctrl = self
         for ff_mod in ff_mods:
-            rep = copy.deepcopy(ff_mod).to(self.dev2)
+            rep = clone_module_to(ff_mod, self.dev2, self.torch)
             _move_extra_tensors(rep, self.dev2, self.torch)
             rep.eval()
             orig_fwd = ff_mod.forward

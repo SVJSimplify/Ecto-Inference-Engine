@@ -501,11 +501,17 @@ def apply_memory_plan(pipe, plan: str, torch_mod, device: str, reserve_gb: float
             log("Full GPU placement ran out of memory; switching to resident placement.")
             _move_pipeline_preserving_shards(pipe, "cpu")
             torch_mod.cuda.empty_cache()
-            _install_resident_hooks(pipe, torch_mod, device)
-            return "resident"
+            plan = "resident"
     if plan == "resident":
-        _install_resident_hooks(pipe, torch_mod, device)
-        return plan
+        try:
+            _install_resident_hooks(pipe, torch_mod, device)
+            return plan
+        except torch_mod.cuda.OutOfMemoryError:
+            # Denoiser + VAE did not fit after all (other processes, allocator fragmentation): stream blocks instead.
+            log("Resident placement ran out of memory; switching to block prefetch.")
+            _move_attrs(pipe, (*DENOISER_ATTRS, "vae"), "cpu")
+            torch_mod.cuda.empty_cache()
+            plan = "prefetch"
     if plan == "prefetch":
         denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
         blocks = getattr(denoiser, "blocks", None) or getattr(denoiser, "transformer_blocks", None) if denoiser else None
