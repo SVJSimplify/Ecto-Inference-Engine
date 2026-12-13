@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { outputUrl, type Job, type JobRequest, type Profile, type Style } from "../engine";
+import { api, outputUrl, runsFastStyles, type Job, type JobRequest, type Profile, type Style, type VideoModel } from "../engine";
 import { ClipActions, ClipThumb, STYLE_NAMES, took, isSharpen } from "../components/Clip";
 import { Seg } from "../components/Seg";
 import { EditPanel, needsBox, type Box, type Kind } from "../components/EditPanel";
@@ -41,6 +41,12 @@ const IDEAS = [
   "A red fox trotting through fresh snow, low sun, slow motion",
   "Rain on a neon street at night, reflections, handheld camera",
 ];
+/** "wan2.2-a14b" -> "Wan 2.2 A14B", from the catalog's first alias. */
+const MODEL_NAMES: Record<string, string> = {
+  "wan2.2-5b": "Wan 2.2 5B", "wan2.2-a14b": "Wan 2.2 A14B", ltx: "LTX-Video", "cogvideox-2b": "CogVideoX 2B",
+  "hunyuan1.5": "HunyuanVideo 1.5", "kandinsky5-lite": "Kandinsky 5 Lite", "ltx-2.5": "LTX 2.5",
+};
+const modelName = (m: VideoModel) => MODEL_NAMES[m.id] ?? m.repo.split("/").pop()!.replace(/-Diffusers$/, "");
 const IDEA_TAGS = ["Landscape", "Wildlife", "Cinematic"];
 
 interface Props {
@@ -57,6 +63,11 @@ interface Props {
 
 export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setEditing, prompt, setPrompt }: Props) {
   const [style, setStyle] = useState<Style>("fastwan");
+  const [models, setModels] = useState<VideoModel[]>([]);
+  const [model, setModel] = useState("");
+  const fastOk = runsFastStyles(model);
+  const runStyle: Style = fastOk ? style : "quality";
+  const picked = models.find((m) => m.id === model);
   const [size, setSize] = useState<string>("480p");
   const [shape, setShape] = useState<Shape>("wide");
   const [seconds, setSeconds] = useState(2);
@@ -76,6 +87,10 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
   useEffect(() => {
     if (active) setSelected(active.id);
   }, [active?.id]);
+
+  useEffect(() => {
+    if (ready) api.models().then(setModels);
+  }, [ready]);
 
   // "Edit" from the Library: show that clip here, with its edit panel.
   useEffect(() => {
@@ -111,7 +126,7 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
       box.current?.classList.add("shake");
       return box.current?.focus();
     }
-    const req: JobRequest = { prompt: text, preset: style, seconds, ...shapeRequest(shape, size) };
+    const req: JobRequest = { prompt: text, preset: runStyle, seconds, ...shapeRequest(shape, size), ...(model ? { model } : {}) };
     submit(req).then((ok) => {
       if (ok) setPrompt("");
     });
@@ -195,15 +210,38 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
           </div>
         )}
 
+        <label className="label" htmlFor="model">Model</label>
+        <div className="modelpick">
+          <Icon name="layers" size={15} />
+          <select id="model" value={model} onChange={(e) => setModel(e.target.value)}>
+            <option value="">Wan 2.1 1.3B (default)</option>
+            {models.filter((m) => !/wan.*1\.3b/i.test(m.id)).map((m) => (
+              <option key={m.id} value={m.id}>
+                {modelName(m)}{m.downloaded ? "  ·  downloaded" : ""}
+              </option>
+            ))}
+          </select>
+          <Icon name="chevron" size={14} className="modelpick__chev" />
+        </div>
+        {picked && (
+          <p className="hint model__hint">
+            {picked.downloaded ? "On this computer." : "Downloads on first use."} Needs about {picked.min_vram_gb} GB of graphics memory
+            {picked.t4 === "too_big" ? ", more than one T4 has." : "."}
+            {!fastOk && " Uses Best quality: the faster styles are built for Wan 2.1 1.3B."}
+            {picked.licence_accept && " Its licence must be accepted on Hugging Face first."}
+          </p>
+        )}
+
         <span className="label">Quality</span>
         <div className="styles" role="radiogroup" aria-label="Style">
           {STYLES.map((s) => (
             <button
               key={s.id}
               role="radio"
-              aria-checked={style === s.id}
+              aria-checked={runStyle === s.id}
               className="style"
-              title={s.hint}
+              title={fastOk || s.id === "quality" ? s.hint : "Built for Wan 2.1 1.3B"}
+              disabled={!fastOk && s.id !== "quality"}
               onClick={() => setStyle(s.id)}
             >
               <span className="style__top">
@@ -252,8 +290,8 @@ export function Create({ jobs, profile, ready, onSubmit, onCancel, editing, setE
 
         <div className="panel__foot">
           <div className="summary" aria-live="polite">
-            <span>{STYLE_NAMES[style]}</span><i /><span>{size}</span><i /><span>{SHAPES.find((x) => x.value === shape)!.label}</span><i /><span>{seconds} s</span>
-            {onT4 && <><i /><span className="summary__t">{STYLES.find((x) => x.id === style)!.t4}</span></>}
+            <span>{picked ? modelName(picked) : "Wan 1.3B"}</span><i /><span>{STYLE_NAMES[runStyle]}</span><i /><span>{size}</span><i /><span>{SHAPES.find((x) => x.value === shape)!.label}</span><i /><span>{seconds} s</span>
+            {onT4 && fastOk && <><i /><span className="summary__t">{STYLES.find((x) => x.id === runStyle)!.t4}</span></>}
           </div>
           <div className="go">
             <button className={`btn btn--go${busy ? " is-busy" : ""}`} disabled={!ready || busy} onClick={create}>

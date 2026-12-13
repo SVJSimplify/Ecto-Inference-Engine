@@ -14,6 +14,16 @@ const MODEL_ALIASES: &[(&str, &str)] = &[
     ("cogvideox-2b", "THUDM/CogVideoX-2b"),
 ];
 
+/// The models Studio offers: (alias, repo, graphics memory needed in GB, how it does on a 16 GB T4).
+pub fn video_models() -> &'static [(&'static str, &'static str, f64, &'static str)] {
+    &[
+        ("wan-1.3b", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", 8.0, "tested"),
+        ("wan2.2-5b", "Wan-AI/Wan2.2-TI2V-5B-Diffusers", 12.0, "tested"),
+        ("ltx", "Lightricks/LTX-Video", 8.0, "tested"),
+        ("cogvideox-2b", "THUDM/CogVideoX-2b", 8.0, "untested"),
+    ]
+}
+
 /// Runner settings that pass straight through to video_runner.py.
 #[derive(Debug, Clone)]
 pub struct RunnerTuning {
