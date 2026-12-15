@@ -3,6 +3,7 @@ import { api, explainError, outputUrl, randomSeed, uploadInput, runsFastStyles, 
 import { ClipActions, ClipThumb, STYLE_NAMES, took, isSharpen } from "../components/Clip";
 import { Seg } from "../components/Seg";
 import { EditPanel, clipFps, clipSeconds, needsBox, needsPaint, type Box, type Kind } from "../components/EditPanel";
+import { useBeta } from "../beta";
 import { RegionPainter, type Region, type Tool } from "../components/RegionPainter";
 import { projectVersions, recordVersion } from "../versions";
 import { Mark } from "../components/TitleBar";
@@ -79,7 +80,9 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
   const [size, setSize] = useState<string>("480p");
   const [shape, setShape] = useState<Shape>("wide");
   const [seconds, setSeconds] = useState(2);
-  const [longMode, setLongMode] = useState(false);
+  const beta = useBeta();
+  const [longPick, setLongMode] = useState(false);
+  const longMode = beta && longPick;
   const [longSeconds, setLongSeconds] = useState(60);
   const [storyboard, setStoryboard] = useState("");
   const chunkCount = Math.ceil(longSeconds / LONG_CHUNK_S);
@@ -89,14 +92,17 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
   const [stopping, setStopping] = useState<Set<string>>(new Set());
   const [seed, setSeed] = useState<number>(randomSeed);
   const [lockSeed, setLockSeed] = useState(false);
-  const [picture, setPicture] = useState<File | null>(null);
+  const [picturePick, setPicture] = useState<File | null>(null);
+  const picture = beta ? picturePick : null;
   const pictureUrl = useMemo(() => (picture ? URL.createObjectURL(picture) : ""), [picture]);
-  const [sound, setSound] = useState(false);
+  const [soundPick, setSound] = useState(false);
+  const sound = beta && soundPick;
   const [smooth, setSmooth] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const queued = jobs.filter((j) => j.status === "queued").length;
   const failed = worker?.worker === "failed";
-  const [kind, setKind] = useState<Kind>("areas");
+  const [kindPick, setKind] = useState<Kind>("areas");
+  const kind: Kind = !beta && kindPick === "areas" ? "look" : kindPick;
   const [regions, setRegions] = useState<Region[]>([]);
   const [tool, setTool] = useState<Tool>("lasso");
   const [activeRegion, setActiveRegion] = useState<number | null>(null);
@@ -359,9 +365,9 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
           <span>Length</span>
           <span className="label__v">{longMode ? fmtLong(longSeconds) : `${seconds} s`}</span>
         </div>
-        <Seg label="Clip length" value={longMode ? "long" : "short"}
-          options={[{ value: "short", label: "Short (up to 10 s)" }, { value: "long", label: "Long (up to 2 min)" }]}
-          onChange={(v) => setLongMode(v === "long")} />
+        {beta && <Seg label="Clip length" value={longMode ? "long" : "short"}
+          options={[{ value: "short", label: "Short (up to 10 s)" }, { value: "long", label: "Long (up to 2 min) · beta" }]}
+          onChange={(v) => setLongMode(v === "long")} />}
         {!longMode ? (
           <>
             <input
@@ -376,7 +382,7 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
               onChange={(e) => setSeconds(Number(e.target.value))}
             />
             <div className="range__ticks" aria-hidden="true"><span>1 s</span><span>5 s</span><span>10 s</span></div>
-            {seconds > 5 && <p className="note"><Icon name="info" size={13} />Past 5 seconds the model can start repeating itself, and it needs much more memory. For longer clips, pick Long.</p>}
+            {seconds > 5 && <p className="note"><Icon name="info" size={13} />Past 5 seconds the model can start repeating itself, and it needs much more memory. {beta ? "For longer clips, pick Long." : "Join clips in Story for a longer video."}</p>}
           </>
         ) : (
           <>
@@ -408,10 +414,10 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
         <details className="adv" open={Boolean(picture) || undefined}>
           <summary>
             <Icon name="chevron" size={13} className="adv__chev" />
-            Start picture, sound and motion
+            {beta ? "Start picture, sound and motion" : "Motion"}
             <span className="adv__v">{[picture && "picture", sound && "sound", smooth && "smooth"].filter(Boolean).join(", ") || "off"}</span>
           </summary>
-          <div className="row startpic">
+          {beta && <div className="row startpic">
             {picture ? (
               <>
                 <img className="startpic__img" src={pictureUrl} alt="Start picture" />
@@ -425,13 +431,13 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
                   onChange={(e) => setPicture(e.target.files?.[0] ?? null)} />
               </label>
             )}
-          </div>
+          </div>}
           <div className="row">
-            <label className="toggle" title="A soundtrack made from the prompt (MMAudio weights: non-commercial use only)">
+            {beta && <label className="toggle" title="A soundtrack made from the prompt (MMAudio weights: non-commercial use only)">
               <input type="checkbox" checked={sound} onChange={(e) => setSound(e.target.checked)} />
               <i aria-hidden="true" />
               Sound
-            </label>
+            </label>}
             <label className="toggle" title="Twice the frames for smoother motion">
               <input type="checkbox" checked={smooth} onChange={(e) => setSmooth(e.target.checked)} />
               <i aria-hidden="true" />

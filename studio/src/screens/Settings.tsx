@@ -8,6 +8,7 @@ import type { EngineStatus } from "../useEngine";
 import { Seg } from "../components/Seg";
 import { Icon, type IconName } from "../components/Icon";
 import { ModelsPanel } from "../components/ModelsPanel";
+import { setBeta, useBeta } from "../beta";
 
 const H = ({ icon, children }: { icon: IconName; children: string }) => (
   <h2 className="set__h"><span className="set__ico"><Icon name={icon} size={15} /></span>{children}</h2>
@@ -56,6 +57,7 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
   const [code, setCode] = useState(linkCode());
   const [copied, setCopied] = useState(false);
   const [url, setUrl] = useState(engineUrl());
+  const beta = useBeta();
   const [version, setVersion] = useState("");
   const [saved, setSaved] = useState(false);
 
@@ -213,9 +215,23 @@ export function Settings({ profile, update, checkNow, onEngineChange, onLinkChan
       </section>
 
       <section className="set">
-        <H icon="download">Models</H>
-        <ModelsPanel key={where} where={where} kagglePulls={kagglePulls} />
+        <H icon="info">Beta features</H>
+        <p className="hint">New features that have not passed a full test run on a GPU yet: long clips, start from a picture, sound, edit any area and model downloads. They may fail or change.</p>
+        <div className="row">
+          <label className="toggle">
+            <input type="checkbox" checked={beta} onChange={(e) => setBeta(e.target.checked)} />
+            <i aria-hidden="true" />
+            Show beta features
+          </label>
+        </div>
       </section>
+
+      {beta && (
+        <section className="set">
+          <H icon="download">Models</H>
+          <ModelsPanel key={where} where={where} kagglePulls={kagglePulls} />
+        </section>
+      )}
 
       {isDesktop && (
         <section className="set">

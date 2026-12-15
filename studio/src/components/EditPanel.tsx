@@ -1,6 +1,7 @@
 // Work on one video: pick what to change, say how much, get a new version. Every edit starts from the
 // version on screen. Colours/light redraw over it; Add/Remove change only the area you mark (VACE model);
 // Longer continues it; Trim & speed cut and re-time it without any AI step.
+import { useBeta } from "../beta";
 import { useState } from "react";
 import { metricsOf, type Job, type JobRequest } from "../engine";
 import { Seg } from "./Seg";
@@ -119,6 +120,7 @@ export function EditPanel({ job, kind, setKind, box, onEdit, regions, setRegions
   const len = Math.max(0.5, clipSeconds(job));
   const [trim, setTrim] = useState<[number, number]>([0, len]);
   const [speed, setSpeed] = useState(1);
+  const beta = useBeta();
   const k = KINDS.find((x) => x.id === kind)!;
   const fps = (metricsOf(job) as { fps?: number }).fps || 16;
   const patch = (id: number, p: Partial<Region>) => setRegions(regions.map((r) => (r.id === id ? { ...r, ...p } : r)));
@@ -144,7 +146,7 @@ export function EditPanel({ job, kind, setKind, box, onEdit, regions, setRegions
     <div className="edit">
       <div className="edit__h"><Icon name="edit" size={14} />Edit this video<span>Every edit makes a new version</span></div>
       <div className="edit__kinds" role="tablist" aria-label="What to change">
-        {KINDS.map((x) => (
+        {KINDS.filter((x) => beta || x.id !== "areas").map((x) => (
           <button key={x.id} role="tab" aria-selected={kind === x.id} className="chip" onClick={() => setKind(x.id)} title={x.hint}>
             <Icon name={KIND_ICON[x.id]} size={13} />
             {x.label}

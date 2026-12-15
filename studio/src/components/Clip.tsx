@@ -1,3 +1,4 @@
+import { useBeta } from "../beta";
 import { useState } from "react";
 import { Media } from "./Media";
 import { Icon } from "./Icon";
@@ -37,6 +38,7 @@ const FINISH: { label: string; title: string; change: Parameters<typeof finishRe
 
 /** The actions under a finished clip: edit, sharpen, fixes, copy as command. */
 export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r: JobRequest, label?: string) => void; onEdit?: (j: Job) => void }) {
+  const beta = useBeta();
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
   const [saveErr, setSaveErr] = useState<string | null>(null);
@@ -98,7 +100,7 @@ export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r:
       {!isGif(job) && (
         <div className="row finish" aria-label="Finish and export">
           <span className="finish__l">Finish</span>
-          {FINISH.map((f) => (
+          {FINISH.filter((f) => beta || !f.change.audio).map((f) => (
             <button key={f.label} className="chip" title={f.title} onClick={() => onSubmit(finishRequest(job, f.change), f.label.toLowerCase())}>
               {f.label}
             </button>
