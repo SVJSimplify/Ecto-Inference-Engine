@@ -300,10 +300,37 @@ def json_regions():
              "shape": {"type": "rect", "x": 0.6, "y": 0.1, "w": 0.3, "h": 0.1}}]
 
 
+def test_shape_matrix():
+    """The 15 requests Studio sends (tests/fixtures/shapes.json) end at the right final frame in the engine."""
+    import json
+    m = mod("loading")
+    spec = {"default_hw": (480, 832), "res_mult": 16, "frame_mult": 4, "fps": 16, "default_frames": 81}
+    rows = json.loads((ROOT / "tests" / "fixtures" / "shapes.json").read_text())
+    check("shapes: 15 combinations", len(rows) == 15)
+    for r in rows:
+        q = r["request"]
+        args = NS(size=q.get("size", ""), height=q.get("height", 0), width=q.get("width", 0), upscale=q.get("upscale", 1),
+                  seconds=2, frames=0, fps=16, frame_trade=False)
+        _, h, w, _ = m.resolve_shape(args, spec)
+        up = int(args.upscale or 1)
+        gh, gw = (m.snap_dim(h // up, 16), m.snap_dim(w // up, 16)) if up > 1 else (h, w)
+        name = f"shapes: {r['shape']} {r['size']} -> {w}x{h}"
+        ok = h % 16 == 0 and w % 16 == 0 and gh * up == h and gw * up == w
+        if r["shape"] == "tall":
+            ok = ok and h > w and abs(w / h - 9 / 16) < 0.02
+        elif r["shape"] == "square":
+            ok = ok and h == w
+        else:
+            ok = ok and w > h
+        if r["size"] == "1080p":
+            ok = ok and min(h, w) >= 1080 and up == 2
+        check(name, ok)
+
+
 if __name__ == "__main__":
     for t in (test_runtime_embedded, test_package_layout, test_loading, test_base_and_memory, test_guidance_and_text,
               test_parallel_and_output, test_cli, test_catalog, test_torch_parts, test_long_video, test_region_edit,
-              test_studio_ops):
+              test_studio_ops, test_shape_matrix):
         t()
     print(f"{len(FAILS)} failed" if FAILS else "all passed")
     sys.exit(1 if FAILS else 0)

@@ -177,8 +177,10 @@ def resolve_shape(args, spec):
         if args.frames <= 0:
             args.frames = spec["default_frames"]
         resolve_frame_trade(args)
-    height = snap_dim(args.height, spec["res_mult"]) if args.height > 0 else h
-    width = snap_dim(args.width, spec["res_mult"]) if args.width > 0 else w
+    # With an upscale the model renders at 1/up size, so the final frame must divide into whole model blocks.
+    mult = spec["res_mult"] * max(1, int(getattr(args, "upscale", 1) or 1))
+    height = snap_dim(args.height, mult) if args.height > 0 else h
+    width = snap_dim(args.width, mult) if args.width > 0 else w
     frames = snap_frames(args.frames, spec["frame_mult"]) if args.frames > 0 else spec["default_frames"]
     notes = []
     if args.frames > 0 and frames != args.frames:

@@ -1,0 +1,119 @@
+[
+ {
+  "shape": "wide",
+  "size": "360p",
+  "request": {
+   "size": "360p"
+  }
+ },
+ {
+  "shape": "wide",
+  "size": "480p",
+  "request": {
+   "size": "480p"
+  }
+ },
+ {
+  "shape": "wide",
+  "size": "540p",
+  "request": {
+   "size": "540p"
+  }
+ },
+ {
+  "shape": "wide",
+  "size": "720p",
+  "request": {
+   "size": "720p"
+  }
+ },
+ {
+  "shape": "wide",
+  "size": "1080p",
+  "request": {
+   "size": "1080p"
+  }
+ },
+ {
+  "shape": "tall",
+  "size": "360p",
+  "request": {
+   "width": 368,
+   "height": 656
+  }
+ },
+ {
+  "shape": "tall",
+  "size": "480p",
+  "request": {
+   "width": 480,
+   "height": 848
+  }
+ },
+ {
+  "shape": "tall",
+  "size": "540p",
+  "request": {
+   "width": 544,
+   "height": 960
+  }
+ },
+ {
+  "shape": "tall",
+  "size": "720p",
+  "request": {
+   "width": 720,
+   "height": 1280
+  }
+ },
+ {
+  "shape": "tall",
+  "size": "1080p",
+  "request": {
+   "width": 1088,
+   "height": 1920,
+   "upscale": 2
+  }
+ },
+ {
+  "shape": "square",
+  "size": "360p",
+  "request": {
+   "width": 368,
+   "height": 368
+  }
+ },
+ {
+  "shape": "square",
+  "size": "480p",
+  "request": {
+   "width": 480,
+   "height": 480
+  }
+ },
+ {
+  "shape": "square",
+  "size": "540p",
+  "request": {
+   "width": 544,
+   "height": 544
+  }
+ },
+ {
+  "shape": "square",
+  "size": "720p",
+  "request": {
+   "width": 720,
+   "height": 720
+  }
+ },
+ {
+  "shape": "square",
+  "size": "1080p",
+  "request": {
+   "width": 1088,
+   "height": 1088,
+   "upscale": 2
+  }
+ }
+]

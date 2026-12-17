@@ -125,3 +125,12 @@ test("an older worker is refused jobs it can't run, before anything is sent", ()
   const now = capsOf({ t: "hello", protocol: 2, features: ALL_FEATURES });
   assert.equal(unsupported({ post_video: "x.mp4", stitch_videos: ["a"], long: 60 }, now), null);
 });
+
+import { readFileSync } from "node:fs";
+import { SIZES as ALL_SIZES, SHAPES as ALL_SHAPES, shapeRequest as req } from "../src/logic/geometry.ts";
+
+test("all 15 shape and size requests match the shared fixture the engine test also reads", () => {
+  const rows = JSON.parse(readFileSync(new URL("../../tests/fixtures/shapes.json", import.meta.url), "utf8"));
+  assert.equal(rows.length, ALL_SHAPES.length * ALL_SIZES.length);
+  for (const r of rows) assert.deepEqual(req(r.shape, r.size), r.request, `${r.shape} ${r.size}`);
+});
