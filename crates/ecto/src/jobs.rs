@@ -236,13 +236,12 @@ impl JobManager {
     }
 
     /// Saves a clip made elsewhere (a Kaggle clip downloaded by Studio) into the outputs folder, so it can be
-    /// opened, revealed and kept like a local one. Only MP4 data is accepted; the name is made here.
+    /// opened, revealed and kept like a local one. MP4, WebM and GIF are accepted, by their bytes; the name and
+    /// extension are made here.
     pub fn import_output(&self, bytes: &[u8]) -> Result<PathBuf, String> {
-        if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
-            return Err("not an MP4 video".into());
-        }
+        let ext = media_kind(bytes).ok_or("send an MP4, WebM or GIF file")?;
         let n = self.counter.fetch_add(1, Ordering::SeqCst);
-        let path = self.outputs_dir.join(format!("kaggle-{}-{}.mp4", now_ms(), n));
+        let path = self.outputs_dir.join(format!("kaggle-{}-{}.{}", now_ms(), n, ext));
         std::fs::write(&path, bytes).map_err(|e| format!("could not save the clip: {}", e))?;
         Ok(path)
     }
@@ -422,6 +421,9 @@ impl JobManager {
         let view = {
             let mut st = self.state.lock().await;
             match st.jobs.get_mut(id) {
+                // A job ends exactly once: after done, error or cancelled, late progress, logs or a second
+                // ending from a slow worker change nothing.
+                Some(job) if is_terminal(&job.status) => return,
                 Some(job) => {
                     f(job);
                     job.clone()
@@ -437,11 +439,44 @@ impl JobManager {
 
     async fn next_job(&self) -> String {
         loop {
-            if let Some(id) = self.state.lock().await.queue.pop_front() {
-                return id;
+            if let Some(view) = self.claim_next().await {
+                self.emit(&view, "running");
+                return view.id;
             }
             self.wake.notified().await;
         }
+    }
+
+    /// Takes the next queued job and marks it running under the same lock, so a Stop can never land between
+    /// the two: a cancelled job is never handed to a worker, and Stop on a claimed job goes through the
+    /// cancel file, which is checked again just before the job is sent.
+    async fn claim_next(&self) -> Option<JobView> {
+        let mut st = self.state.lock().await;
+        while let Some(id) = st.queue.pop_front() {
+            if let Some(job) = st.jobs.get_mut(&id) {
+                if job.status == "queued" {
+                    job.status = "running".into();
+                    job.stage = Some("starting".into());
+                    return Some(job.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// True when Stop was pressed for this job (its cancel file exists).
+    fn cancel_requested(&self, id: &str) -> bool {
+        self.cancel_file(id).exists()
+    }
+
+    async fn mark_cancelled(&self, id: &str) {
+        let _ = std::fs::remove_file(self.cancel_file(id));
+        self.update(id, "cancelled", |j| {
+            j.status = "cancelled".into();
+            j.stage = None;
+            j.finished_ms = Some(now_ms());
+        })
+        .await;
     }
 
     /// Runs forever: one loop per worker (per GPU when several), each taking the next queued job.
@@ -476,6 +511,10 @@ impl JobManager {
         loop {
             let id = self.next_job().await;
             if worker.is_none() {
+                if self.cancel_requested(&id) {
+                    self.mark_cancelled(&id).await;
+                    continue;
+                }
                 self.set_worker_state(idx, "starting", None);
                 self.update(&id, "progress", |j| j.stage = Some("starting worker".into())).await;
                 match self.spawn_worker(gpu).await {
@@ -505,11 +544,12 @@ impl JobManager {
                 obj.insert("job_id".into(), Value::String(id.clone()));
                 obj.insert("cancel_file".into(), Value::String(self.cancel_file(&id).to_string_lossy().into()));
             }
-            self.update(&id, "running", |j| {
-                j.status = "running".into();
-                j.stage = Some("queued on worker".into());
-            })
-            .await;
+            // Stop pressed while the worker was starting: no GPU work for this job.
+            if self.cancel_requested(&id) {
+                self.mark_cancelled(&id).await;
+                continue;
+            }
+            self.update(&id, "progress", |j| j.stage = Some("queued on worker".into())).await;
             let write = async {
                 w.stdin.write_all(format!("{}\n", line).as_bytes()).await?;
                 w.stdin.flush().await
@@ -525,19 +565,18 @@ impl JobManager {
             let cancel_path = self.cancel_file(&id);
             loop {
                 // Stop must always work: if the worker hasn't stopped 10 s after Stop (stuck in a download or a
-                // GPU call), end it. The next job starts a fresh worker.
-                let msg = tokio::select! {
-                    m = w.rx.recv() => m,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
-                        if cancel_path.exists() {
-                            let t = *cancel_seen.get_or_insert_with(std::time::Instant::now);
-                            if t.elapsed() > std::time::Duration::from_secs(10) {
-                                hard_stopped = true;
-                                break;
-                            }
-                        }
-                        continue;
+                // GPU call), end it. The next job starts a fresh worker. The deadline is checked on every pass,
+                // so a worker that keeps printing logs cannot hold it off.
+                if cancel_path.exists() {
+                    let t = *cancel_seen.get_or_insert_with(std::time::Instant::now);
+                    if t.elapsed() > STOP_GRACE {
+                        hard_stopped = true;
+                        break;
                     }
+                }
+                let msg = match tokio::time::timeout(std::time::Duration::from_secs(1), w.rx.recv()).await {
+                    Ok(m) => m,
+                    Err(_) => continue,
                 };
                 let Some(msg) = msg else { break };
                 match msg {
@@ -627,12 +666,7 @@ impl JobManager {
                 if let Some(mut dead) = worker.take() {
                     let _ = dead.child.kill().await;
                 }
-                self.update(&id, "cancelled", |j| {
-                    j.status = "cancelled".into();
-                    j.stage = None;
-                    j.finished_ms = Some(now_ms());
-                })
-                .await;
+                self.mark_cancelled(&id).await;
                 continue;
             }
             if !finished {
@@ -651,6 +685,25 @@ impl JobManager {
             j.finished_ms = Some(now_ms());
         })
         .await;
+    }
+}
+
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn is_terminal(status: &str) -> bool {
+    matches!(status, "done" | "error" | "cancelled")
+}
+
+/// The file type of a finished clip, from its first bytes: "mp4", "webm" or "gif".
+pub fn media_kind(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        Some("mp4")
+    } else if bytes.len() >= 4 && bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        Some("webm")
+    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        Some("gif")
+    } else {
+        None
     }
 }
 
@@ -691,5 +744,90 @@ mod studio_wave_a_tests {
         assert_eq!(s(&[("starting", None), ("ready", None)]).0, "ready");
         assert_eq!(s(&[("failed", Some("no GPU")), ("starting", None)]).0, "starting");
         assert_eq!(s(&[("failed", Some("no GPU")), ("failed", None)]), ("failed".into(), Some("no GPU".into())));
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    fn manager() -> Arc<JobManager> {
+        let dir = std::env::temp_dir().join(format!("ecto-test-{}-{}", std::process::id(), now_ms()));
+        // ECTO_HOME is read once here; each test gets its own folder so no real history is touched.
+        std::env::set_var("ECTO_HOME", &dir);
+        JobManager::new("wan-1.3b")
+    }
+
+    #[test]
+    fn media_kinds_by_signature() {
+        assert_eq!(media_kind(b"\0\0\0\x18ftypisom\0\0\0\0"), Some("mp4"));
+        assert_eq!(media_kind(&[0x1A, 0x45, 0xDF, 0xA3, 0, 0]), Some("webm"));
+        assert_eq!(media_kind(b"GIF89a\x01\0"), Some("gif"));
+        assert_eq!(media_kind(b"GIF8"), None);
+        assert_eq!(media_kind(b"<html>not a video</html>"), None);
+        assert_eq!(media_kind(b""), None);
+    }
+
+    #[tokio::test]
+    async fn import_keeps_the_real_type() {
+        let m = manager();
+        let gif = m.import_output(b"GIF89a\x01\0\x01\0\0\0\0;").unwrap();
+        assert_eq!(gif.extension().unwrap(), "gif");
+        let webm = m.import_output(&[0x1A, 0x45, 0xDF, 0xA3, 1, 2, 3, 4]).unwrap();
+        assert_eq!(webm.extension().unwrap(), "webm");
+        assert!(m.import_output(b"PK\x03\x04 zip pretending").is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelled_queued_job_is_never_claimed() {
+        let m = manager();
+        let a = m.submit(json!({ "prompt": "a" })).await.unwrap();
+        let b = m.submit(json!({ "prompt": "b" })).await.unwrap();
+        m.cancel(&a.id).await.unwrap();
+        let claimed = m.claim_next().await.unwrap();
+        assert_eq!(claimed.id, b.id, "the next valid job runs");
+        assert_eq!(claimed.status, "running");
+        assert!(m.claim_next().await.is_none());
+        assert_eq!(m.get(&a.id).await.unwrap().status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn stop_after_claim_goes_through_the_cancel_file() {
+        let m = manager();
+        let a = m.submit(json!({ "prompt": "a" })).await.unwrap();
+        let claimed = m.claim_next().await.unwrap();
+        // Stop lands after the claim but before dispatch: it must not be lost.
+        m.cancel(&a.id).await.unwrap();
+        assert!(m.cancel_requested(&claimed.id));
+        m.mark_cancelled(&claimed.id).await;
+        let j = m.get(&a.id).await.unwrap();
+        assert_eq!(j.status, "cancelled");
+        assert!(!m.cancel_requested(&a.id), "cancel file cleaned up");
+    }
+
+    #[tokio::test]
+    async fn a_job_ends_exactly_once() {
+        let m = manager();
+        let a = m.submit(json!({ "prompt": "a" })).await.unwrap();
+        m.claim_next().await.unwrap();
+        let mut rx = m.events.subscribe();
+        m.update(&a.id, "done", |j| {
+            j.status = "done".into();
+            j.output = Some("a.mp4".into());
+        })
+        .await;
+        // Late progress, logs and a second ending from a slow worker are ignored.
+        m.update(&a.id, "progress", |j| j.step = Some(3)).await;
+        m.update(&a.id, "error", |j| j.status = "error".into()).await;
+        m.mark_cancelled(&a.id).await;
+        let j = m.get(&a.id).await.unwrap();
+        assert_eq!(j.status, "done");
+        assert_eq!(j.output.as_deref(), Some("a.mp4"));
+        assert_eq!(j.step, None);
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 1, "one terminal event only");
     }
 }

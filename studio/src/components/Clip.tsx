@@ -112,13 +112,15 @@ export function ClipActions({ job, onSubmit, onEdit }: { job: Job; onSubmit: (r:
   );
 }
 
-export function ClipThumb({ job, active, index = 0, onClick }: { job: Job; active?: boolean; index?: number; onClick: () => void }) {
+export function ClipThumb({ job, active, index = 0, label, onClick }: { job: Job; active?: boolean; index?: number; label?: string; onClick: () => void }) {
   return (
     <button
       className={`thumb${active ? " is-active" : ""}`}
       style={{ ["--i" as string]: index }}
       onClick={onClick}
-      title={job.request.prompt}
+      title={label ? `${label}: ${job.request.prompt}` : job.request.prompt}
+      aria-label={label ?? job.request.prompt}
+      aria-pressed={active}
     >
       <Media
         job={job}
@@ -129,6 +131,7 @@ export function ClipThumb({ job, active, index = 0, onClick }: { job: Job; activ
         onMouseEnter={(e) => e.currentTarget.play().catch(() => {})}
         onMouseLeave={(e) => e.currentTarget.pause()}
       />
+      {label && <span className="thumb__take">{label}</span>}
       <span className="thumb__tag">{isSharpen(job) ? "Sharpened" : STYLE_NAMES[job.request.preset ?? ""] ?? "Custom"}</span>
       {job.request.seconds && <span className="thumb__dur mono">{job.request.seconds}s</span>}
     </button>

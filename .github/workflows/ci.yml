@@ -89,6 +89,9 @@ jobs:
       - name: Type check
         working-directory: studio
         run: npx tsc --noEmit
+      - name: Studio logic tests
+        working-directory: studio
+        run: npm test
       - name: Relay crypto vectors (Python and Studio agree)
         run: |
           python -m pip install -q cryptography
