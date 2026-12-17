@@ -158,6 +158,8 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         shell: bash
         env:
+          # A test build's Kaggle cell runs the worker from the same branch, so app and worker match.
+          VITE_ECTO_WORKER_REF: ${{ github.ref_name }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
