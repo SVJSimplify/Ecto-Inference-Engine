@@ -3,6 +3,8 @@ import { type Job, type JobRequest } from "../engine";
 import { ClipActions, STYLE_NAMES, isSharpen, took } from "../components/Clip";
 import { Media } from "../components/Media";
 import { Icon } from "../components/Icon";
+import { takeLabels } from "../logic/takes";
+import { versionInfo } from "../versions";
 
 const FILTERS = [
   { id: "all", label: "All" },
@@ -24,6 +26,7 @@ export function Library({ jobs, onSubmit, onEdit }: { jobs: Job[]; onSubmit: (r:
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["id"]>("all");
   const [open, setOpen] = useState<Job | null>(null);
+  const names = useMemo(() => takeLabels(jobs, versionInfo), [jobs]);
   const clips = useMemo(
     () =>
       jobs.filter(
@@ -74,7 +77,7 @@ export function Library({ jobs, onSubmit, onEdit }: { jobs: Job[]; onSubmit: (r:
                 <span className="thumb__tag">{isSharpen(j) ? "Sharpened" : STYLE_NAMES[j.request.preset ?? ""] ?? "Custom"}</span>
                 {j.request.seconds && <span className="thumb__dur mono">{j.request.seconds}s</span>}
               </span>
-              <span className="card__p">{j.request.prompt}</span>
+              <span className="card__p">{names.get(j.id) && <b>{names.get(j.id)} · </b>}{j.request.prompt}</span>
               <span className="card__m">
                 <span>{ago(j.created_ms)}</span>
                 <span><Icon name="clock" size={11} />{took(j)}</span>
@@ -97,6 +100,7 @@ export function Library({ jobs, onSubmit, onEdit }: { jobs: Job[]; onSubmit: (r:
               </div>
             </div>
             <ClipActions
+              key={open.id}
               job={open}
               onSubmit={(r) => {
                 onSubmit(r);

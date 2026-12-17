@@ -1,48 +1,30 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, explainError, outputUrl, randomSeed, uploadInput, runsFastStyles, stageLabel, type Job, type JobRequest, type Profile, type Style, type VideoModel, type WorkerStatus } from "../engine";
+import { api, explainError, metricsOf, outputUrl, randomSeed, uploadInput, runsFastStyles, stageLabel, type Job, type JobRequest, type Profile, type Style, type VideoModel, type WorkerStatus } from "../engine";
 import { ClipActions, ClipThumb, STYLE_NAMES, took, isSharpen } from "../components/Clip";
 import { Seg } from "../components/Seg";
 import { EditPanel, clipFps, clipSeconds, needsBox, needsPaint, type Box, type Kind } from "../components/EditPanel";
 import { useBeta } from "../beta";
 import { RegionPainter, type Region, type Tool } from "../components/RegionPainter";
-import { projectVersions, recordVersion } from "../versions";
+import { projectVersions, recordVersion, versionInfo } from "../versions";
 import { Mark } from "../components/TitleBar";
 import { Media } from "../components/Media";
 import { pendingImages } from "../relay";
 import { target } from "../kaggleLink";
-import { Icon, type IconName } from "../components/Icon";
+import { Icon } from "../components/Icon";
+import { SHAPES, SIZES, shapeRequest, sizeLabel, type Shape } from "../logic/geometry";
+import { activeJob, selectAfterSubmit, shownJob } from "../logic/selection";
+import { takeLabels } from "../logic/takes";
+import type { ConnectionView } from "../logic/connection";
 
-const STYLES: { id: Style; hint: string; t4: string; icon: IconName }[] = [
-  { id: "draft", hint: "Quick look. Sharpen the one you like.", t4: "~15 s", icon: "feather" },
-  { id: "lightning", hint: "Fastest. Less detail.", t4: "~14 s", icon: "bolt" },
-  { id: "fastwan", hint: "Clean and natural. The usual pick.", t4: "~30 s", icon: "leaf" },
-  { id: "quality", hint: "Most detail. Slow.", t4: "~3 min", icon: "gem" },
+const STYLES: { id: Style; hint: string }[] = [
+  { id: "draft", hint: "Quick look. Sharpen the one you like later." },
+  { id: "lightning", hint: "Fastest. Less detail." },
+  { id: "fastwan", hint: "Clean and natural. The usual pick." },
+  { id: "quality", hint: "Most detail. Slowest." },
 ];
 
-type Shape = "wide" | "tall" | "square";
-const SIZES = ["360p", "480p", "540p", "720p", "1080p"] as const;
-const SHAPES: { value: Shape; label: string; title: string }[] = [
-  { value: "wide", label: "Wide", title: "16:9, for screens and YouTube" },
-  { value: "tall", label: "Tall", title: "9:16, for phones, Reels and Shorts" },
-  { value: "square", label: "Square", title: "1:1, for feeds" },
-];
-const snap16 = (n: number) => Math.max(16, Math.round(n / 16) * 16);
-
-/** The size request: wide uses the engine's own sizes; tall and square send width and height.
- *  1080p renders at half size and upscales x2 (the model was trained small). */
 const LONG_CHUNK_S = 5;
 const fmtLong = (s: number) => (s >= 60 ? `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60} s` : ""}` : `${s} s`);
-
-function shapeRequest(shape: Shape, size: string): Partial<JobRequest> {
-  if (shape === "wide") return { size };
-  const short = parseInt(size, 10);
-  const big = short >= 1080;
-  const base = big ? short / 2 : short;
-  const s = snap16(base);
-  const l = snap16((base * 16) / 9);
-  const dims = shape === "tall" ? { width: s, height: l } : { width: s, height: s };
-  return big ? { ...dims, upscale: 2 } : dims;
-}
 
 const IDEAS = [
   "A sailboat crossing a calm fjord at dawn, mist on the water",
@@ -55,22 +37,43 @@ const MODEL_NAMES: Record<string, string> = {
   "hunyuan1.5": "HunyuanVideo 1.5", "kandinsky5-lite": "Kandinsky 5 Lite", "ltx-2.5": "LTX 2.5",
 };
 export const modelName = (m: VideoModel) => MODEL_NAMES[m.id] ?? m.repo.split("/").pop()!.replace(/-Diffusers$/, "");
-const IDEA_TAGS = ["Landscape", "Wildlife", "Cinematic"];
+
+type Mode = "create" | "edit" | "finish";
+const MODES: { id: Mode; label: string }[] = [
+  { id: "create", label: "Create" },
+  { id: "edit", label: "Edit" },
+  { id: "finish", label: "Finish" },
+];
+
+/** Distinct random seeds for ×4 takes. */
+function seeds(n: number): number[] {
+  const out = new Set<number>();
+  while (out.size < n) out.add(randomSeed());
+  return [...out];
+}
+
+/** The real frame of a finished clip, from its metrics, when the engine reported it. */
+function actualFrame(job: Job): string | null {
+  const m = metricsOf(job) as { width?: number; height?: number; frames?: number; fps?: number };
+  return m.width && m.height ? `${m.width} × ${m.height}` : null;
+}
 
 interface Props {
   jobs: Job[];
   profile: Profile | null;
-  ready: boolean;
+  conn: ConnectionView;
   worker?: WorkerStatus | null;
   onSubmit: (r: JobRequest) => Promise<Job | null>;
   onCancel: (id: string) => void;
+  onFix: (fix: string) => void;
   editing: Job | null;
   setEditing: (j: Job | null) => void;
   prompt: string;
   setPrompt: (p: string) => void;
 }
 
-export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editing, setEditing, prompt, setPrompt }: Props) {
+export function Create({ jobs, profile, conn, worker, onSubmit, onCancel, onFix, editing, setEditing, prompt, setPrompt }: Props) {
+  const [mode, setMode] = useState<Mode>("create");
   const [style, setStyle] = useState<Style>("fastwan");
   const [models, setModels] = useState<VideoModel[]>([]);
   const [model, setModel] = useState("");
@@ -88,39 +91,41 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
   const chunkCount = Math.ceil(longSeconds / LONG_CHUNK_S);
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false);
   const [stopping, setStopping] = useState<Set<string>>(new Set());
   const [seed, setSeed] = useState<number>(randomSeed);
   const [lockSeed, setLockSeed] = useState(false);
   const [picturePick, setPicture] = useState<File | null>(null);
   const picture = beta ? picturePick : null;
   const pictureUrl = useMemo(() => (picture ? URL.createObjectURL(picture) : ""), [picture]);
+  useEffect(() => () => { if (pictureUrl) URL.revokeObjectURL(pictureUrl); }, [pictureUrl]);
   const [soundPick, setSound] = useState(false);
   const sound = beta && soundPick;
   const [smooth, setSmooth] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
-  const queued = jobs.filter((j) => j.status === "queued").length;
   const failed = worker?.worker === "failed";
-  const [kindPick, setKind] = useState<Kind>("areas");
-  const kind: Kind = !beta && kindPick === "areas" ? "look" : kindPick;
+  // No edit tool is chosen until the person picks one, so no mask or box covers the video before that.
+  const [kindPick, setKind] = useState<Kind | null>(null);
+  const kind: Kind | null = !beta && kindPick === "areas" ? null : kindPick;
   const [regions, setRegions] = useState<Region[]>([]);
   const [tool, setTool] = useState<Tool>("lasso");
   const [activeRegion, setActiveRegion] = useState<number | null>(null);
   const [area, setArea] = useState<Box>({ x: 0.3, y: 0.3, w: 0.4, h: 0.4 });
   const box = useRef<HTMLTextAreaElement>(null);
-  const onT4 = /T4/i.test(profile?.gpu ?? "");
+  const multiGpu = (profile?.gpus ?? 1) > 1;
 
-  const active = jobs.find((j) => j.status === "running") ?? jobs.find((j) => j.status === "queued");
+  const live = useMemo(() => jobs.filter((j) => j.status === "running" || j.status === "queued").reverse(), [jobs]);
   const done = useMemo(() => jobs.filter((j) => j.status === "done" && j.output), [jobs]);
-  const shown = active ?? jobs.find((j) => j.id === selected) ?? done[0];
+  const shown = shownJob(jobs, selected);
+  const running = activeJob(jobs);
+  const names = useMemo(() => takeLabels(jobs, versionInfo), [jobs]);
+  const canSubmit = conn.canSubmit && !failed;
 
   useEffect(() => {
-    if (active) setSelected(active.id);
-  }, [active?.id]);
-
-  useEffect(() => {
-    if (ready) api.models().then(setModels);
-  }, [ready]);
+    if (conn.canSubmit) api.models().then(setModels).catch(() => {});
+  }, [conn.canSubmit]);
 
   // A stop is over once the clip is no longer running (stopped, finished or failed).
   useEffect(() => {
@@ -130,30 +135,57 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
     });
   }, [jobs]);
 
-  // "Edit" from the Library: show that clip here, with its edit panel.
+  // Marks belong to one clip: a different clip starts with none.
+  useEffect(() => {
+    setRegions([]);
+    setActiveRegion(null);
+    setArea({ x: 0.3, y: 0.3, w: 0.4, h: 0.4 });
+  }, [shown?.id]);
+
+  // "Edit" from the Library: show that clip here, in Edit.
   useEffect(() => {
     if (!editing) return;
     setSelected(editing.id);
+    setMode("edit");
     setEditing(null);
   }, [editing]);
 
-  const submit = async (req: JobRequest, change?: string) => {
-    setError("");
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(""), 4000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  /** Sends one job. Returns its id, or null when it was refused. Never retries by itself. */
+  const send = async (req: JobRequest, change?: string): Promise<string | null> => {
+    const job = await onSubmit({ preview: true, ...req });
+    if (!job) return null;
+    recordVersion(job.id, req.source_id ?? null, change);
+    return job.id;
+  };
+
+  const guarded = async (run: () => Promise<void>) => {
+    if (inFlight.current) return; // a double click sends one job
+    inFlight.current = true;
     setBusy(true);
+    setError("");
     try {
-      const job = await onSubmit({ preview: true, ...req });
-      if (job) {
-        recordVersion(job.id, req.source_id ?? null, change);
-        setSelected(job.id);
-      }
-      return true;
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      return false;
+      await run();
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
   };
+
+  const submitEdit = (req: JobRequest, change?: string) =>
+    void guarded(async () => {
+      try {
+        const id = await send(req, change);
+        if (id) setNotice(`New version queued: ${change ?? "edit"}. It appears in the takes when done.`);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    });
 
   /** A long clip runs as 5-second chunks. Wan 1.3B continues clips with its VACE edition; bigger models use their start image. */
   const lengthRequest = (): Partial<JobRequest> =>
@@ -166,66 +198,103 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
         }
       : { seconds };
 
-  const create = () => {
-    const text = prompt.trim();
-    if (!text) {
-      setError("Describe your clip first: type what you want to see.");
-      box.current?.classList.remove("shake");
-      void box.current?.offsetWidth;
-      box.current?.classList.add("shake");
-      return box.current?.focus();
-    }
-    const req: JobRequest = { prompt: text, preset: runStyle, ...shapeRequest(shape, size), seed, ...(model && !(longMode && fastOk) ? { model } : {}), ...lengthRequest(), ...extras() };
-    void withPicture(req).then((r) => r && submit(r)).then((ok) => {
-      if (ok && !lockSeed) setSeed(randomSeed());
-    });
-  };
-
   /** Sound and smoother motion, made with the clip. */
   const extras = (): Partial<JobRequest> => ({ ...(sound ? { audio: "mmaudio" as const } : {}), ...(smooth ? { interpolate: 2 } : {}) });
 
   /** Image-to-video: the picture becomes the first frame (Wan 1.3B uses its VACE edition for that). */
-  const withPicture = async (req: JobRequest): Promise<JobRequest | null> => {
+  const withPicture = async (req: JobRequest): Promise<JobRequest> => {
     if (!picture) return req;
     const base = { ...req, ...(fastOk ? { preset: "vace" as Style } : {}) };
     if (target() === "kaggle") {
-      const ref = `img-${Date.now()}`;
+      const ref = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       pendingImages.set(ref, picture);
       return { ...base, image_ref: ref };
     }
-    try {
-      return { ...base, image: await uploadInput(picture) };
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      return null;
-    }
+    return { ...base, image: await uploadInput(picture) };
   };
 
-  /** Four takes of the same prompt with different seeds; they wait in line and land in the Library. */
-  const variations = async () => {
-    const text = prompt.trim();
-    if (!text) return create();
-    for (let i = 0; i < 4; i++) {
-      const r = await withPicture({ prompt: text, preset: runStyle, ...shapeRequest(shape, size), seed: randomSeed(), ...(model && !(longMode && fastOk) ? { model } : {}), ...lengthRequest(), ...extras() });
-      const ok = r ? await submit(r) : false;
-      if (!ok) break;
-    }
-  };
+  const baseRequest = (text: string, s: number): JobRequest => ({
+    prompt: text, preset: runStyle, ...shapeRequest(shape, size), seed: s,
+    ...(model && !(longMode && fastOk) ? { model } : {}), ...lengthRequest(), ...extras(),
+  });
 
-  const retry = (j: Job, req?: JobRequest) => void submit({ ...(req ?? j.request), source_id: undefined });
-  const editPrompt = (j: Job) => {
-    setPrompt(j.request.prompt);
+  const blank = () => {
+    setError("Describe your clip first: type what you want to see.");
+    box.current?.classList.remove("shake");
+    void box.current?.offsetWidth;
+    box.current?.classList.add("shake");
     box.current?.focus();
   };
+
+  /** One click, one job. */
+  const create = () => {
+    const text = prompt.trim();
+    if (!text) return blank();
+    void guarded(async () => {
+      try {
+        const id = await send(await withPicture(baseRequest(text, seed)));
+        if (id) {
+          setSelected((cur) => selectAfterSubmit(jobs, cur, id));
+          if (shown?.status === "done") setNotice("Clip queued. Your current clip stays on screen.");
+          if (!lockSeed) setSeed(randomSeed());
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    });
+  };
+
+  /** Four takes with four different seeds. A failure stops the rest and says how many were queued. */
+  const variations = () => {
+    const text = prompt.trim();
+    if (!text) return blank();
+    void guarded(async () => {
+      let accepted = 0;
+      let first: string | null = null;
+      for (const s of seeds(4)) {
+        try {
+          const id = await send(await withPicture(baseRequest(text, s)));
+          if (!id) break;
+          first ??= id;
+          accepted++;
+        } catch (e) {
+          setError(`${accepted} of 4 takes were queued. The rest were not sent: ${e instanceof Error ? e.message : String(e)}`);
+          break;
+        }
+      }
+      if (first) setSelected((cur) => selectAfterSubmit(jobs, cur, first!));
+      if (accepted === 4) setNotice("4 takes queued with different seeds.");
+    });
+  };
+
+  const retry = (j: Job, req?: JobRequest) => void guarded(async () => {
+    try {
+      const id = await send({ ...(req ?? j.request), source_id: undefined });
+      if (id) setSelected(id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  });
+  const editPrompt = (j: Job) => {
+    setPrompt(j.request.prompt);
+    setMode("create");
+    box.current?.focus();
+  };
+
+  const isDone = shown?.status === "done" && !!shown.output;
+  const overlayBox = mode === "edit" && isDone && kind !== null && needsBox(kind);
+  const overlayPaint = mode === "edit" && isDone && kind !== null && needsPaint(kind);
+  const lengthText = longMode ? fmtLong(longSeconds) : `${seconds} s`;
+  const modelText = picked ? modelName(picked) : "Wan 2.1 1.3B";
 
   return (
     <div className="create">
       <section className="stage" aria-label="Clip">
         <Stage
           job={shown}
-          box={needsBox(kind) ? area : null}
+          box={overlayBox ? area : null}
           setBox={setArea}
-          paint={needsPaint(kind) && shown?.status === "done" ? { regions, setRegions, tool, active: activeRegion, setActive: setActiveRegion } : null}
+          paint={overlayPaint ? { regions, setRegions, tool, active: activeRegion, setActive: setActiveRegion } : null}
           stopping={!!shown && stopping.has(shown.id)}
           onCancel={(id) => {
             setStopping((s) => new Set(s).add(id));
@@ -236,254 +305,296 @@ export function Create({ jobs, profile, ready, worker, onSubmit, onCancel, editi
           logOpen={logOpen}
           setLogOpen={setLogOpen}
         />
-        {shown?.status === "done" && (
-          <div className="stage__below">
-            <div className="stage__head">
-              <p className="stage__prompt">{shown.request.prompt}</p>
-              <div className="meta">
-                <span className="tag tag--accent">{isSharpen(shown) ? "Sharpened" : STYLE_NAMES[shown.request.preset ?? ""] ?? "Custom"}</span>
-                {shown.request.size && <span className="tag">{shown.request.size}</span>}
-                {shown.request.long ? <span className="tag">{fmtLong(shown.request.long)}</span> : shown.request.seconds && <span className="tag">{shown.request.seconds} s</span>}
-                <span className="tag"><Icon name="clock" size={12} />made in {took(shown)}</span>
-              </div>
+        {shown && (
+          <div className="facts">
+            <div className="facts__top">
+              <span className="facts__name">{names.get(shown.id) ?? "Clip"}</span>
+              <p className="facts__prompt" title={shown.request.prompt}>{shown.request.prompt}</p>
             </div>
-            <Versions job={shown} all={jobs} onPick={setSelected} />
-            <EditPanel job={shown} kind={kind} setKind={setKind} box={area} onEdit={(req, change) => void submit(req, change)}
-              regions={regions} setRegions={setRegions} tool={tool} setTool={setTool} active={activeRegion} setActive={setActiveRegion} />
-            <ClipActions job={shown} onSubmit={(r, label) => void submit(r, label)} />
+            <div className="facts__meta">
+              <span className="tag tag--accent">{isSharpen(shown) ? "Sharpened" : STYLE_NAMES[shown.request.preset ?? ""] ?? "Custom"}</span>
+              <span className="tag mono">{actualFrame(shown) ?? (shown.request.width && shown.request.height ? `${shown.request.width} × ${shown.request.height}` : shown.request.size ?? "Default size")}</span>
+              {shown.request.long ? <span className="tag">{fmtLong(shown.request.long)}</span> : isDone ? <span className="tag mono">{clipSeconds(shown).toFixed(1)} s</span> : shown.request.seconds ? <span className="tag">{shown.request.seconds} s</span> : null}
+              {isDone && took(shown) && <span className="tag"><Icon name="clock" size={12} />made in {took(shown)}</span>}
+            </div>
+            {isDone && <Versions job={shown} all={jobs} onPick={setSelected} />}
+          </div>
+        )}
+        {live.length > 0 && (
+          <div className="queue" aria-label="Queue">
+            <div className="section-h"><span>Queue</span><span className="section-h__n">{live.length}</span></div>
+            {live.map((j) => (
+              <div key={j.id} className={`qrow${shown?.id === j.id ? " is-on" : ""}`}>
+                <span className={`dot ${j.status === "running" ? "dot--live" : "dot--wait"}`} aria-hidden="true" />
+                <span className="qrow__name">{names.get(j.id) ?? "Clip"}</span>
+                <span className="qrow__p" title={j.request.prompt}>{j.request.prompt}</span>
+                <span className="qrow__s">{stopping.has(j.id) ? "Stopping" : j.status === "queued" ? "Queued" : stageLabel(j.stage)}</span>
+                {shown?.id !== j.id && <button className="btn btn--ghost btn--xs" onClick={() => setSelected(j.id)}>Show</button>}
+                <button className="btn btn--ghost btn--xs btn--stop" disabled={stopping.has(j.id)}
+                  onClick={() => { setStopping((s) => new Set(s).add(j.id)); onCancel(j.id); }}>
+                  <Icon name="stop" size={12} />Stop
+                </button>
+              </div>
+            ))}
           </div>
         )}
         {done.length > 0 && (
           <>
-          <div className="section-h"><span>Recent</span><span className="section-h__n">{done.length}</span></div>
-          <div className="strip" aria-label="Recent clips">
-            {done.slice(0, 12).map((j, i) => (
-              <ClipThumb key={j.id} index={i} job={j} active={shown?.id === j.id} onClick={() => setSelected(j.id)} />
-            ))}
-          </div>
+            <div className="section-h"><span>Takes</span><span className="section-h__n">{done.length}</span></div>
+            <div className="strip" aria-label="Recent clips">
+              {done.slice(0, 12).map((j, i) => (
+                <ClipThumb key={j.id} index={i} job={j} label={names.get(j.id)} active={shown?.id === j.id} onClick={() => setSelected(j.id)} />
+              ))}
+            </div>
           </>
         )}
       </section>
 
-      <aside className="panel" aria-label="New clip">
+      <aside className="panel" aria-label="Inspector">
         <div className="panel__head">
-          <h2>New clip</h2>
-          {onT4 && <span className="badge" title="Times shown are for this GPU"><Icon name="chip" size={12} />{profile?.gpus && profile.gpus > 1 ? `${profile.gpus}× T4` : "T4"}</span>}
-        </div>
-
-        <div className={`composer${prompt ? " has-text" : ""}`}>
-          <label className="sr" htmlFor="prompt">Describe your clip</label>
-          <textarea
-            id="prompt"
-            ref={box}
-            value={prompt}
-            placeholder="Describe a scene: the subject, the place, the light, the camera…"
-            onChange={(e) => {
-              setPrompt(e.target.value);
-              if (error) setError("");
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) create();
-            }}
-          />
-          <div className="composer__foot">
-            <span>{prompt.trim() ? `${prompt.trim().split(/\s+/).length} words` : "Tip: name the camera move"}</span>
-            {prompt && <button className="link link--muted" onClick={() => setPrompt("")}>Clear</button>}
-          </div>
-        </div>
-        {!prompt && (
-          <div className="ideas" aria-label="Ideas">
-            {IDEAS.map((i, n) => (
-              <button key={i} className="idea" onClick={() => setPrompt(i)}>
-                <b>{IDEA_TAGS[n]}</b>
-                <span>{i}</span>
+          <div className="modes" role="tablist" aria-label="Inspector">
+            {MODES.map((m) => (
+              <button key={m.id} role="tab" id={`mode-${m.id}`} aria-selected={mode === m.id} aria-controls="inspector-body" className="mode"
+                onClick={() => setMode(m.id)}>
+                {m.label}
               </button>
             ))}
           </div>
-        )}
-
-        <label className="label" htmlFor="model">Model</label>
-        <div className="modelpick">
-          <Icon name="layers" size={15} />
-          <select id="model" value={model} onChange={(e) => setModel(e.target.value)}>
-            <option value="">Wan 2.1 1.3B (default)</option>
-            {models.filter((m) => !/wan.*1\.3b/i.test(m.id)).map((m) => (
-              <option key={m.id} value={m.id}>
-                {modelName(m)}{m.downloaded ? "  ·  downloaded" : ""}
-              </option>
-            ))}
-          </select>
-          <Icon name="chevron" size={14} className="modelpick__chev" />
         </div>
-        {picked && (
-          <p className="hint model__hint">
-            {picked.downloaded ? "On this computer." : "Downloads on first use."} Needs about {picked.min_vram_gb} GB of graphics memory
-            {picked.t4 === "too_big" ? ", more than one T4 has." : "."}
-            {!fastOk && " Uses Best quality: the faster styles are built for Wan 2.1 1.3B."}
-            {picked.licence_accept && " Its licence must be accepted on Hugging Face first."}
-          </p>
-        )}
 
-        <span className="label">Quality</span>
-        <div className="styles" role="radiogroup" aria-label="Style">
-          {STYLES.map((s) => (
-            <button
-              key={s.id}
-              role="radio"
-              aria-checked={runStyle === s.id}
-              className="style"
-              title={fastOk || s.id === "quality" ? s.hint : "Built for Wan 2.1 1.3B"}
-              disabled={!fastOk && s.id !== "quality"}
-              onClick={() => setStyle(s.id)}
-            >
-              <span className="style__top">
-                <span className="style__ico"><Icon name={s.icon} size={15} /></span>
-                {onT4 && <span className="style__t">{s.t4}</span>}
-              </span>
-              <span className="style__n">{STYLE_NAMES[s.id]}</span>
-              <span className="style__h">{s.hint}</span>
-            </button>
+        <div className="panel__body" id="inspector-body" role="tabpanel" aria-labelledby={`mode-${mode}`}>
+          {mode === "create" && (
+            <>
+              <div className={`composer${prompt ? " has-text" : ""}`}>
+                <label className="label" htmlFor="prompt">Prompt</label>
+                <textarea
+                  id="prompt"
+                  ref={box}
+                  value={prompt}
+                  placeholder="Describe a scene: the subject, the place, the light, the camera…"
+                  onChange={(e) => {
+                    setPrompt(e.target.value);
+                    if (error) setError("");
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && canSubmit) create();
+                  }}
+                />
+                <div className="composer__foot">
+                  <span>{prompt.trim() ? `${prompt.trim().split(/\s+/).length} words` : "Tip: name the camera move"}</span>
+                  {prompt && <button className="link link--muted" onClick={() => setPrompt("")}>Clear</button>}
+                </div>
+              </div>
+              {!prompt && !shown && (
+                <div className="ideas" aria-label="Ideas">
+                  {IDEAS.map((i) => (
+                    <button key={i} className="idea" onClick={() => setPrompt(i)}>{i}</button>
+                  ))}
+                </div>
+              )}
+
+              <label className="label" htmlFor="model">Model</label>
+              <div className="modelpick">
+                <select id="model" value={model} onChange={(e) => setModel(e.target.value)}>
+                  <option value="">Wan 2.1 1.3B (default)</option>
+                  {models.filter((m) => !/wan.*1\.3b/i.test(m.id)).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {modelName(m)}{m.downloaded ? "  ·  downloaded" : ""}
+                    </option>
+                  ))}
+                </select>
+                <Icon name="chevron" size={14} className="modelpick__chev" />
+              </div>
+              {picked && (
+                <p className="hint model__hint">
+                  {picked.downloaded ? "Downloaded on the destination." : "Downloads on first use."} Needs about {picked.min_vram_gb} GB of graphics memory
+                  {picked.t4 === "too_big" ? ", more than one T4 has." : "."}
+                  {!fastOk && " Only Best is available: the faster styles are built for Wan 2.1 1.3B."}
+                  {picked.licence_accept && " Its licence must be accepted on Hugging Face first."}
+                </p>
+              )}
+
+              <span className="label" id="quality-l">Quality</span>
+              <div className="styles" role="radiogroup" aria-labelledby="quality-l">
+                {STYLES.map((s) => (
+                  <button
+                    key={s.id}
+                    role="radio"
+                    aria-checked={runStyle === s.id}
+                    className="style"
+                    title={fastOk || s.id === "quality" ? s.hint : "Built for Wan 2.1 1.3B"}
+                    disabled={!fastOk && s.id !== "quality"}
+                    onClick={() => setStyle(s.id)}
+                  >
+                    {STYLE_NAMES[s.id]}
+                  </button>
+                ))}
+              </div>
+              <p className="hint hint--tight">{fastOk ? STYLES.find((s) => s.id === runStyle)!.hint : "This model makes Best quality only."}</p>
+
+              <div className="pair">
+                <div>
+                  <span className="label" id="shape-l">Shape</span>
+                  <Seg label="Shape" value={shape} options={SHAPES.map((o) => ({ value: o.value, label: o.label }))} onChange={setShape} />
+                </div>
+                <div>
+                  <span className="label" id="size-l">Size</span>
+                  <div className="modelpick modelpick--sm">
+                    <select aria-labelledby="size-l" value={size} onChange={(e) => setSize(e.target.value)}>
+                      {SIZES.map((v) => <option key={v} value={v}>{v}</option>)}
+                    </select>
+                    <Icon name="chevron" size={14} className="modelpick__chev" />
+                  </div>
+                </div>
+              </div>
+              <p className="hint hint--tight mono">{SHAPES.find((s) => s.value === shape)!.ratio} · {sizeLabel(shape, size)}{size === "1080p" ? " · made at half size, upscaled ×2" : ""}</p>
+
+              <div className="label label--row">
+                <span>Length</span>
+                <span className="label__v">{lengthText}</span>
+              </div>
+              {beta && <Seg label="Clip length" value={longMode ? "long" : "short"}
+                options={[{ value: "short", label: "Short" }, { value: "long", label: "Long · beta" }]}
+                onChange={(v) => setLongMode(v === "long")} />}
+              {!longMode ? (
+                <>
+                  <input
+                    className="range"
+                    type="range"
+                    min={1}
+                    max={10}
+                    step={1}
+                    value={seconds}
+                    aria-label="Length in seconds"
+                    style={{ ["--fill" as string]: `${((seconds - 1) / 9) * 100}%` }}
+                    onChange={(e) => setSeconds(Number(e.target.value))}
+                  />
+                  {seconds > 5 && <p className="note"><Icon name="info" size={13} />Past 5 seconds the model can repeat itself and needs much more memory. {beta ? "For longer clips, pick Long." : "Join clips in Story for a longer video."}</p>}
+                </>
+              ) : (
+                <>
+                  <input
+                    className="range"
+                    type="range"
+                    min={15}
+                    max={120}
+                    step={15}
+                    value={longSeconds}
+                    aria-label="Long clip length in seconds"
+                    style={{ ["--fill" as string]: `${((longSeconds - 15) / 105) * 100}%` }}
+                    onChange={(e) => setLongSeconds(Number(e.target.value))}
+                  />
+                  <label className="label" htmlFor="storyboard">Storyboard <span className="label__v">optional, one line per {LONG_CHUNK_S} s</span></label>
+                  <textarea
+                    id="storyboard"
+                    className="storyboard"
+                    rows={Math.min(6, Math.max(3, storyboard.split("\n").length))}
+                    value={storyboard}
+                    placeholder={"The fox wakes up in the snow\nIt trots to the frozen river\nIt jumps onto the ice"}
+                    onChange={(e) => setStoryboard(e.target.value)}
+                  />
+                  <p className="note"><Icon name="info" size={13} />Made as {chunkCount} parts of {LONG_CHUNK_S} s. Each part plays as soon as it is done. {fastOk ? "Uses the Edit style on Wan 1.3B." : ""}</p>
+                </>
+              )}
+
+              <details className="adv" open={Boolean(picture) || undefined}>
+                <summary>
+                  <Icon name="chevron" size={13} className="adv__chev" />
+                  Advanced
+                  <span className="adv__v">{[picture && "picture", sound && "sound", smooth && "smooth", lockSeed && `seed ${seed}`].filter(Boolean).join(", ") || "off"}</span>
+                </summary>
+                {beta && <div className="row startpic">
+                  {picture ? (
+                    <>
+                      <img className="startpic__img" src={pictureUrl} alt="Start picture" />
+                      <span className="hint">The clip starts from this picture.</span>
+                      <button className="btn btn--ghost" onClick={() => setPicture(null)}><Icon name="x" size={13} />Remove</button>
+                    </>
+                  ) : (
+                    <label className="btn btn--ghost">
+                      <Icon name="image" size={14} />Start from a picture
+                      <input type="file" accept="image/png,image/jpeg,image/webp" hidden
+                        onChange={(e) => setPicture(e.target.files?.[0] ?? null)} />
+                    </label>
+                  )}
+                </div>}
+                <div className="row">
+                  {beta && <label className="toggle">
+                    <input type="checkbox" checked={sound} onChange={(e) => setSound(e.target.checked)} />
+                    <i aria-hidden="true" />
+                    Sound · beta
+                  </label>}
+                  <label className="toggle" title="Twice the frames for smoother motion">
+                    <input type="checkbox" checked={smooth} onChange={(e) => setSmooth(e.target.checked)} />
+                    <i aria-hidden="true" />
+                    Smoother motion
+                  </label>
+                </div>
+                {sound && <p className="note"><Icon name="info" size={13} />Sound uses MMAudio weights, licensed for non-commercial use only.</p>}
+                <div className="row seedrow">
+                  <label className="label label--inline" htmlFor="seed">Seed</label>
+                  <input id="seed" className="input input--seed mono" value={seed} inputMode="numeric"
+                    onChange={(e) => { const n = parseInt(e.target.value, 10); if (!Number.isNaN(n)) { setSeed(n); setLockSeed(true); } }} />
+                  <button className="iconbtn" onClick={() => setSeed(randomSeed())} title="New random seed" aria-label="New random seed"><Icon name="dice" size={15} /></button>
+                  <label className="toggle" title="Keep the same seed to redo a clip with small changes">
+                    <input type="checkbox" checked={lockSeed} onChange={(e) => setLockSeed(e.target.checked)} />
+                    <i aria-hidden="true" />
+                    Keep seed
+                  </label>
+                </div>
+              </details>
+            </>
+          )}
+
+          {mode === "edit" && (isDone ? (
+            <EditPanel key={shown!.id} job={shown!} kind={kind} setKind={setKind} box={area} onEdit={submitEdit}
+              regions={regions} setRegions={setRegions} tool={tool} setTool={setTool} active={activeRegion} setActive={setActiveRegion} />
+          ) : (
+            <p className="hint">Pick a finished clip from the takes to edit a copy of it. The original stays as it is.</p>
+          ))}
+
+          {mode === "finish" && (isDone ? (
+            <ClipActions key={shown!.id} job={shown!} onSubmit={(r, label) => submitEdit(r, label)} />
+          ) : (
+            <p className="hint">Pick a finished clip to sharpen, smooth, convert or save it.</p>
           ))}
         </div>
-
-        <span className="label">Shape</span>
-        <div className="shapes" role="radiogroup" aria-label="Shape">
-          {SHAPES.map((o) => (
-            <button key={o.value} role="radio" aria-checked={shape === o.value} className="shape" title={o.title} onClick={() => setShape(o.value)}>
-              <i className={`shape__g shape__g--${o.value}`} aria-hidden="true" />
-              <span>{o.label}</span>
-              <small>{o.value === "wide" ? "16:9" : o.value === "tall" ? "9:16" : "1:1"}</small>
-            </button>
-          ))}
-        </div>
-
-        <span className="label">Resolution</span>
-        <Seg label="Size" value={size} options={SIZES.map((v) => ({ value: v, label: v }))} onChange={setSize} />
-        {(size === "720p" || size === "1080p") && <p className="note"><Icon name="info" size={13} />Bigger sizes take a lot longer. 1080p is made at 540p and sharpened up.</p>}
-
-        <div className="label label--row">
-          <span>Length</span>
-          <span className="label__v">{longMode ? fmtLong(longSeconds) : `${seconds} s`}</span>
-        </div>
-        {beta && <Seg label="Clip length" value={longMode ? "long" : "short"}
-          options={[{ value: "short", label: "Short (up to 10 s)" }, { value: "long", label: "Long (up to 2 min) · beta" }]}
-          onChange={(v) => setLongMode(v === "long")} />}
-        {!longMode ? (
-          <>
-            <input
-              className="range"
-              type="range"
-              min={1}
-              max={10}
-              step={1}
-              value={seconds}
-              aria-label="Length in seconds"
-              style={{ ["--fill" as string]: `${((seconds - 1) / 9) * 100}%` }}
-              onChange={(e) => setSeconds(Number(e.target.value))}
-            />
-            <div className="range__ticks" aria-hidden="true"><span>1 s</span><span>5 s</span><span>10 s</span></div>
-            {seconds > 5 && <p className="note"><Icon name="info" size={13} />Past 5 seconds the model can start repeating itself, and it needs much more memory. {beta ? "For longer clips, pick Long." : "Join clips in Story for a longer video."}</p>}
-          </>
-        ) : (
-          <>
-            <input
-              className="range"
-              type="range"
-              min={15}
-              max={120}
-              step={15}
-              value={longSeconds}
-              aria-label="Long clip length in seconds"
-              style={{ ["--fill" as string]: `${((longSeconds - 15) / 105) * 100}%` }}
-              onChange={(e) => setLongSeconds(Number(e.target.value))}
-            />
-            <div className="range__ticks" aria-hidden="true"><span>15 s</span><span>1 min</span><span>2 min</span></div>
-            <label className="label" htmlFor="storyboard">Storyboard <span className="label__v">optional, one line per {LONG_CHUNK_S} s</span></label>
-            <textarea
-              id="storyboard"
-              className="storyboard"
-              rows={Math.min(6, Math.max(3, storyboard.split("\n").length))}
-              value={storyboard}
-              placeholder={"The fox wakes up in the snow\nIt trots to the frozen river\nIt jumps onto the ice"}
-              onChange={(e) => setStoryboard(e.target.value)}
-            />
-            <p className="note"><Icon name="info" size={13} />Made as {chunkCount} parts of {LONG_CHUNK_S} s. Each part plays here as soon as it is done. {fastOk ? "Uses the Edit style on Wan 1.3B." : ""}</p>
-          </>
-        )}
-
-        <details className="adv" open={Boolean(picture) || undefined}>
-          <summary>
-            <Icon name="chevron" size={13} className="adv__chev" />
-            {beta ? "Start picture, sound and motion" : "Motion"}
-            <span className="adv__v">{[picture && "picture", sound && "sound", smooth && "smooth"].filter(Boolean).join(", ") || "off"}</span>
-          </summary>
-          {beta && <div className="row startpic">
-            {picture ? (
-              <>
-                <img className="startpic__img" src={pictureUrl} alt="Start picture" />
-                <span className="hint">The clip starts from this picture.</span>
-                <button className="btn btn--ghost" onClick={() => setPicture(null)}><Icon name="x" size={13} />Remove</button>
-              </>
-            ) : (
-              <label className="btn btn--ghost">
-                <Icon name="image" size={14} />Start from a picture
-                <input type="file" accept="image/png,image/jpeg,image/webp" hidden
-                  onChange={(e) => setPicture(e.target.files?.[0] ?? null)} />
-              </label>
-            )}
-          </div>}
-          <div className="row">
-            {beta && <label className="toggle" title="A soundtrack made from the prompt (MMAudio weights: non-commercial use only)">
-              <input type="checkbox" checked={sound} onChange={(e) => setSound(e.target.checked)} />
-              <i aria-hidden="true" />
-              Sound
-            </label>}
-            <label className="toggle" title="Twice the frames for smoother motion">
-              <input type="checkbox" checked={smooth} onChange={(e) => setSmooth(e.target.checked)} />
-              <i aria-hidden="true" />
-              Smoother motion
-            </label>
-          </div>
-        </details>
-
-        <details className="adv">
-          <summary>
-            <Icon name="chevron" size={13} className="adv__chev" />
-            Seed
-            <span className="adv__v mono">{lockSeed ? <><Icon name="lock" size={11} />{seed}</> : "random"}</span>
-          </summary>
-          <div className="row seedrow">
-            <input className="input input--seed mono" aria-label="Seed" value={seed} inputMode="numeric"
-              onChange={(e) => { const n = parseInt(e.target.value, 10); if (!Number.isNaN(n)) { setSeed(n); setLockSeed(true); } }} />
-            <button className="iconbtn" onClick={() => setSeed(randomSeed())} title="New random seed" aria-label="New random seed"><Icon name="dice" size={15} /></button>
-            <label className="toggle" title="Keep the same seed to redo a clip with small changes">
-              <input type="checkbox" checked={lockSeed} onChange={(e) => setLockSeed(e.target.checked)} />
-              <i aria-hidden="true" />
-              Keep seed
-            </label>
-          </div>
-        </details>
 
         <div className="panel__foot">
-          <div className="summary" aria-live="polite">
-            <span>{picked ? modelName(picked) : "Wan 1.3B"}</span><i /><span>{STYLE_NAMES[runStyle]}</span><i /><span>{size}</span><i /><span>{SHAPES.find((x) => x.value === shape)!.label}</span><i /><span>{longMode ? fmtLong(longSeconds) : `${seconds} s`}</span>
-            {onT4 && fastOk && <><i /><span className="summary__t">{STYLES.find((x) => x.id === runStyle)!.t4}</span></>}
-          </div>
-          <div className="go">
-            <button className={`btn btn--go${busy ? " is-busy" : ""}`} disabled={!ready || busy || failed} onClick={create}>
-              <Icon name="create" size={16} />
-              Create clip
-              <kbd>Ctrl ↵</kbd>
-            </button>
-            <button className="btn btn--ghost btn--x4" disabled={!ready || busy || failed} onClick={variations} title="Four takes of this prompt with different seeds" aria-label="4 variations">
-              <Icon name="grid4" size={15} />×4
-            </button>
-          </div>
-          {queued > 0 && <p className="hint"><span className="dot dot--wait" />{queued} {queued === 1 ? "clip" : "clips"} waiting in line</p>}
+          {notice && <p className="hint" role="status">{notice}</p>}
           {error && <p className="err" role="alert">{error}</p>}
-          {!ready && <p className="hint"><span className="dot dot--wait" />Waiting for the engine to start…</p>}
-          {ready && worker?.worker === "starting" && <p className="hint"><span className="dot dot--wait" />Warming up the GPU. You can queue clips now.</p>}
           {failed && <p className="err" role="alert">The engine could not start: {worker?.error ?? "unknown error"}</p>}
+          {mode === "create" ? (
+            <>
+              <p className="summary" aria-live="polite">
+                Next clip · {modelText} · {STYLE_NAMES[runStyle]} · {SHAPES.find((x) => x.value === shape)!.label} {size} · {lengthText}
+                {multiGpu ? ` · ${profile?.gpus} GPUs` : ""}
+              </p>
+              {canSubmit ? (
+                <div className="go">
+                  <button className={`btn btn--go${busy ? " is-busy" : ""}`} disabled={busy} onClick={create}>
+                    Generate clip
+                    <kbd>Ctrl ↵</kbd>
+                  </button>
+                  <button className="btn btn--ghost btn--x4" disabled={busy} onClick={variations} title="Four takes of this prompt with four different seeds" aria-label="Generate 4 takes">
+                    ×4
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <p className="hint"><span className={`dot dot--${conn.tone === "bad" ? "bad" : "wait"}`} />{conn.detail} Your prompt and settings are kept.</p>
+                  {conn.fix && (
+                    <div className="go">
+                      <button className="btn btn--go" onClick={() => onFix(conn.fix!)}>{conn.fix}</button>
+                    </div>
+                  )}
+                </>
+              )}
+              {canSubmit && worker?.worker === "starting" && <p className="hint"><span className="dot dot--wait" />Warming up the GPU. You can queue clips now.</p>}
+            </>
+          ) : running && shown?.id !== running.id ? (
+            <button className="btn btn--ghost" onClick={() => setSelected(running.id)}>Follow the running clip</button>
+          ) : null}
         </div>
       </aside>
     </div>

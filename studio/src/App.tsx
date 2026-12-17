@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, type Job, type JobRequest } from "./engine";
+import { api, isLocalEngine, type Job, type JobRequest } from "./engine";
 import { useEngine } from "./useEngine";
 import { useUpdater, restartNow } from "./updater";
 import { setTarget, target, type Target } from "./kaggleLink";
@@ -10,6 +10,7 @@ import { Library } from "./screens/Library";
 import { Settings } from "./screens/Settings";
 import { Story } from "./screens/Story";
 import { Icon, type IconName } from "./components/Icon";
+import { connectionView, shortLabel, type Destination } from "./logic/connection";
 
 type Tab = "create" | "story" | "library" | "settings";
 const TABS: { id: Tab; label: string; icon: IconName }[] = [
@@ -63,12 +64,14 @@ export function App() {
     return job;
   };
 
-  const statusText =
-    status === "ready"
-      ? `${onKaggle ? "Kaggle · " : ""}${profile?.gpu ?? "Engine ready"}`
-      : status === "connecting"
-        ? onKaggle ? "Waiting for Kaggle…" : "Starting engine…"
-        : onKaggle ? "Kaggle is offline" : "Engine stopped";
+  const dest: Destination = onKaggle ? "kaggle" : isLocalEngine() ? "local" : "server";
+  const worker = onKaggle ? null : local.worker;
+  const conn = connectionView(dest, status, worker?.worker, profile?.gpu, worker?.error ?? undefined);
+  const onFix = (fix: string) => {
+    if (fix === "Start engine") setEngineKey((k) => k + 1);
+    else setTab("settings");
+  };
+  const activeCount = list.filter((j) => j.status === "running" || j.status === "queued").length;
 
   return (
     <div className="app">
@@ -78,10 +81,11 @@ export function App() {
             {update.kind === "ready" && (
               <button className="pill pill--update" onClick={restartNow}>Restart to update</button>
             )}
-            <span className={`pill pill--${status}`} title={statusText}>
+            <button className={`pill pill--${conn.tone}`} title={conn.detail} onClick={() => setTab("settings")} aria-label={`${conn.label}. Open connection settings`}>
               <i aria-hidden="true" />
-              {statusText}
-            </span>
+              <span className="pill__long">{conn.label}</span>
+              <span className="pill__short">{shortLabel(conn)}</span>
+            </button>
           </>
         }
       >
@@ -101,13 +105,15 @@ export function App() {
           {toast}
         </div>
       )}
-      <main className="main" key={tab}>
-        {tab === "create" && (
+      {/* Every screen stays mounted, so a half-written prompt or an open panel survives a tab switch. */}
+      <main className="main">
+        <div className="view" hidden={tab !== "create"}>
           <Create
             jobs={list}
             profile={profile}
-            ready={status === "ready"}
-            worker={onKaggle ? null : local.worker}
+            conn={conn}
+            worker={worker}
+            onFix={onFix}
             onSubmit={submit}
             onCancel={(id) => (onKaggle ? relayCancel(id) : api.cancel(id).then(upsert)).catch(() => {})}
             editing={editing}
@@ -115,9 +121,9 @@ export function App() {
             prompt={prompt}
             setPrompt={setPrompt}
           />
-        )}
-        {tab === "story" && <Story jobs={list} onSubmit={submit} />}
-        {tab === "library" && (
+        </div>
+        <div className="view" hidden={tab !== "story"}><Story jobs={list} onSubmit={submit} /></div>
+        <div className="view" hidden={tab !== "library"}>
           <Library
             jobs={list}
             onSubmit={(r) => void submit(r).catch(() => {})}
@@ -126,9 +132,13 @@ export function App() {
               setTab("create");
             }}
           />
-        )}
-        {tab === "settings" && (
+        </div>
+        <div className="view" hidden={tab !== "settings"}>
           <Settings
+            active={tab === "settings"}
+            conn={conn}
+            dest={dest}
+            activeCount={activeCount}
             profile={profile}
             update={update}
             checkNow={checkNow}
@@ -149,7 +159,7 @@ export function App() {
             kaggleStopped={relay.stoppedByKaggle}
             kagglePulls={relay.pulls}
           />
-        )}
+        </div>
       </main>
     </div>
   );

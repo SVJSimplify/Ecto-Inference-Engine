@@ -27,6 +27,14 @@ const KINDS: { id: Kind; label: string; hint: string; ideas: string[] }[] = [
   { id: "free", label: "Anything", hint: "Describe any change", ideas: [] },
 ];
 
+/** Tools in groups, so the list reads as a few choices instead of nine. */
+const GROUPS: { label: string; ids: Kind[] }[] = [
+  { label: "Appearance", ids: ["look", "light", "camera"] },
+  { label: "Objects", ids: ["areas", "remove", "add"] },
+  { label: "Timing", ids: ["longer", "trim"] },
+  { label: "Free", ids: ["free"] },
+];
+
 const AMOUNTS = [
   { value: "small", label: "A little", strength: 0.35 },
   { value: "medium", label: "Some", strength: 0.55 },
@@ -101,8 +109,8 @@ export function editRequest(job: Job, kind: Kind, text: string, opts: { amount: 
 
 interface Props {
   job: Job;
-  kind: Kind;
-  setKind: (k: Kind) => void;
+  kind: Kind | null;
+  setKind: (k: Kind | null) => void;
   box: Box;
   onEdit: (req: JobRequest, change: string) => void;
   regions: Region[];
@@ -121,7 +129,7 @@ export function EditPanel({ job, kind, setKind, box, onEdit, regions, setRegions
   const [trim, setTrim] = useState<[number, number]>([0, len]);
   const [speed, setSpeed] = useState(1);
   const beta = useBeta();
-  const k = KINDS.find((x) => x.id === kind)!;
+  const k = KINDS.find((x) => x.id === kind);
   const fps = (metricsOf(job) as { fps?: number }).fps || 16;
   const patch = (id: number, p: Partial<Region>) => setRegions(regions.map((r) => (r.id === id ? { ...r, ...p } : r)));
   const applyRegions = () => {
@@ -134,6 +142,7 @@ export function EditPanel({ job, kind, setKind, box, onEdit, regions, setRegions
 
   const apply = (value = text) => {
     const t = value.trim();
+    if (!kind) return;
     if (kind !== "longer" && kind !== "trim" && !t) return;
     const label =
       kind === "remove" ? `remove ${t}` : kind === "add" ? `add ${t}` : kind === "longer" ? `+${more} s${t ? `: ${t}` : ""}`
@@ -145,19 +154,31 @@ export function EditPanel({ job, kind, setKind, box, onEdit, regions, setRegions
   return (
     <div className="edit">
       <div className="edit__h"><Icon name="edit" size={14} />Edit this video<span>Every edit makes a new version</span></div>
-      <div className="edit__kinds" role="tablist" aria-label="What to change">
-        {KINDS.filter((x) => beta || x.id !== "areas").map((x) => (
-          <button key={x.id} role="tab" aria-selected={kind === x.id} className="chip" onClick={() => setKind(x.id)} title={x.hint}>
-            <Icon name={KIND_ICON[x.id]} size={13} />
-            {x.label}
-          </button>
-        ))}
-      </div>
+      {GROUPS.map((g) => {
+        const tools = KINDS.filter((x) => g.ids.includes(x.id) && (beta || x.id !== "areas"));
+        return (
+          <div key={g.label} className="edit__group">
+            <span className="edit__glabel" id={`eg-${g.label}`}>{g.label}</span>
+            <div className="edit__kinds" role="radiogroup" aria-labelledby={`eg-${g.label}`}>
+              {tools.map((x) => (
+                <button key={x.id} role="radio" aria-checked={kind === x.id} className="chip" title={x.hint}
+                  onClick={() => setKind(kind === x.id ? null : x.id)}>
+                  <Icon name={KIND_ICON[x.id]} size={13} />
+                  {x.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })}
+      {!kind || !k ? (
+        <p className="hint">Pick what to change. Nothing is drawn on the video until you pick a tool, and every edit makes a new version.</p>
+      ) : (<>
       {needsBox(kind) && <p className="note note--muted">Drag on the video to mark the area. Only that area changes.</p>}
       {k.ideas.length > 0 && (
         <div className="edit__ideas" key={kind}>
           {k.ideas.map((i, n) => (
-            <button key={i} className="idea-chip" style={{ ["--i" as string]: n }} onClick={() => apply(i)} title="Make this change now">
+            <button key={i} className="idea-chip" style={{ ["--i" as string]: n }} onClick={() => setText(i)} title="Use this as the change, then press Make new version">
               {i}
             </button>
           ))}
@@ -258,6 +279,7 @@ export function EditPanel({ job, kind, setKind, box, onEdit, regions, setRegions
       {(kind === "longer" || needsBox(kind)) && (
         <p className="note note--muted">Uses the video editing model (a one-time 3–4 GB download on each new Kaggle session).</p>
       )}
+      </>)}
     </div>
   );
 }

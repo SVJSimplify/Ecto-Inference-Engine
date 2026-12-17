@@ -89,3 +89,26 @@ test("connection: a failed status never reads as Ready", () => {
   assert.equal(ok.label, "Kaggle · Ready");
   assert.equal(connectionView("local", "ready", "starting").label, "This computer · Warming up");
 });
+
+import { takeLabels } from "../src/logic/takes.ts";
+
+test("takes: eight similar city clips get stable, distinct names", () => {
+  const P = "A night city street, rain, neon";
+  const jobs = Array.from({ length: 8 }, (_, i) => ({ id: `c${i}`, status: "done", created_ms: 100 + i, request: { prompt: i % 2 ? P : ` ${P.toUpperCase()} ` } }));
+  const edit = { id: "e1", status: "done", created_ms: 500, request: { prompt: P } };
+  const lin = (id: string) => (id === "e1" ? { parent: "c3", project: "c3" } : { parent: null, project: id });
+  const names = takeLabels([...jobs, edit], lin);
+  const roots = jobs.map((j) => names.get(j.id));
+  assert.equal(new Set(roots).size, 8, "each take has its own name");
+  assert.deepEqual(roots, ["Take 1", "Take 2", "Take 3", "Take 4", "Take 5", "Take 6", "Take 7", "Take 8"]);
+  assert.equal(names.get("e1"), "Take 4 · v2", "an edit keeps its take and adds a version");
+  // A new, later clip does not rename the earlier ones.
+  const more = takeLabels([...jobs, edit, { id: "c9", status: "done", created_ms: 900, request: { prompt: P } }], lin);
+  assert.equal(more.get("c0"), "Take 1");
+  assert.equal(more.get("c9"), "Take 9");
+});
+
+test("takes: old records without version info are their own take", () => {
+  const names = takeLabels([{ id: "x", status: "done", created_ms: 1, request: { prompt: "a" } }], (id) => ({ parent: null, project: id }));
+  assert.equal(names.get("x"), "Take 1");
+});
