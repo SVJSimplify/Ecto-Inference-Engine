@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Job, JobRequest, Profile, Pull } from "./engine";
 import type { EngineStatus } from "./useEngine";
+import { capsOf, outdatedMessage, unsupported, type WorkerCaps } from "./logic/workerCaps";
 import { linkCode } from "./kaggleLink";
 
 const DEFAULT_URL = "https://dpfimpcrnazqaudwsbdj.supabase.co";
@@ -225,6 +226,8 @@ const cursorKey = (ch: string) => `ecto.relayCursor.${ch.slice(0, 16)}`;
 
 // ---------------------------------------------------------------- public API
 let current: { link: Link; online: boolean; connecting: boolean } | null = null;
+/** What the connected worker said it can do, from its latest live hello. */
+let workerCaps: WorkerCaps | null = null;
 
 /** Pictures for image-to-video waiting to go to Kaggle with their job (key: JobRequest.image_ref). */
 export const pendingImages = new Map<string, Blob>();
@@ -238,6 +241,8 @@ export async function relaySubmit(req: JobRequest): Promise<Job> {
         ? "Still connecting to Kaggle. Make sure the Ecto cell is running in your notebook, then try again."
         : "Kaggle is offline. Run the Ecto cell in your notebook, then try again.",
     );
+  const missing = unsupported(req as unknown as Record<string, unknown>, workerCaps);
+  if (missing) throw new Error(outdatedMessage(missing));
   const link = await deriveLink(code);
   const id = `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   // Edits start from an earlier clip: attach this computer's copy, in case Kaggle no longer has it.
@@ -364,6 +369,7 @@ export function useRelay(enabled: boolean, linkKey: number) {
             // Only a live hello counts: replayed ones are history.
             if (live) {
               setLastHello(Date.now());
+              workerCaps = capsOf(msg);
               setBye(false);
               if (Array.isArray(msg.jobs)) lostJobs(msg.jobs as string[]);
             }

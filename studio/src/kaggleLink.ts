@@ -54,8 +54,13 @@ export function setTarget(t: Target) {
 /** The cell when the code is kept in a Kaggle Secret named ECTO_LINK. */
 // One cell for a fresh Kaggle session or a running one: bench/kaggle_go.sh installs Ecto if the session doesn't
 // have it yet (Kaggle wipes it on restart), otherwise updates it, then starts the worker.
-const GO = "!curl -fsSL https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/main/bench/kaggle_go.sh";
-export const kaggleSecretCell = `${GO} | bash`;
+// The worker runs the same Ecto as this build: a release build sets VITE_ECTO_WORKER_REF to its tested
+// release branch or tag; without it the cell follows main. No development branch is written into the code.
+const ref = (import.meta.env?.VITE_ECTO_WORKER_REF as string | undefined)?.trim() || "main";
+export const workerRef = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(ref) ? ref : "main";
+const GO = `!curl -fsSL https://raw.githubusercontent.com/SVJSimplify/Ecto-Inference-Engine/${workerRef}/bench/kaggle_go.sh`;
+const BRANCH = workerRef === "main" ? "" : `ECTO_BRANCH=${workerRef} `;
+export const kaggleSecretCell = `${GO} | ${BRANCH}bash`;
 
 export const kaggleCell = (code: string) =>
-  `${GO} | ECTO_LINK=${code} bash`;
+  `${GO} | ${BRANCH}ECTO_LINK=${code} bash`;

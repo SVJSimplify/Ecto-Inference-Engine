@@ -112,3 +112,16 @@ test("takes: old records without version info are their own take", () => {
   const names = takeLabels([{ id: "x", status: "done", created_ms: 1, request: { prompt: "a" } }], (id) => ({ parent: null, project: id }));
   assert.equal(names.get("x"), "Take 1");
 });
+
+import { capsOf, unsupported, ALL_FEATURES } from "../src/logic/workerCaps.ts";
+
+test("an older worker is refused jobs it can't run, before anything is sent", () => {
+  const old = capsOf({ t: "hello", gpu: "T4" });
+  assert.equal(old.protocol, 1);
+  assert.equal(unsupported({ prompt: "a fox", size: "480p" }, old), null);
+  assert.equal(unsupported({ post_video: "x.mp4", export_format: "gif" }, old), "finish or convert a clip");
+  assert.equal(unsupported({ stitch_videos: ["a", "b"] }, old), "join clips into a story");
+  assert.equal(unsupported({ regions: "[]", region_video: "x" }, old), "edit marked areas");
+  const now = capsOf({ t: "hello", protocol: 2, features: ALL_FEATURES });
+  assert.equal(unsupported({ post_video: "x.mp4", stitch_videos: ["a"], long: 60 }, now), null);
+});

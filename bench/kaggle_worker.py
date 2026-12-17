@@ -433,6 +433,22 @@ def handle(msg, at=None):
         hello()
 
 
+# What this worker can do (see studio/src/logic/workerCaps.ts). Older workers send neither field.
+PROTOCOL = 2
+FEATURES = ["regions", "stitch", "post", "long"]
+
+
+def _rev():
+    try:
+        repo = os.path.join(os.path.expanduser("~"), ".ecto", "repo")
+        return subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5).stdout.strip()[:12]
+    except Exception:
+        return ""
+
+
+REV = _rev()
+
+
 def hello():
     try:
         prof = json.loads(http(f"{ENGINE}/v1/ecto/profile", timeout=5))
@@ -442,7 +458,8 @@ def hello():
         mine = sorted(active)[:100]
     # "jobs" lets Studio spot clips this worker no longer has (it restarted mid-clip).
     send({"t": "hello", "session": SESSION, "gpu": prof.get("gpu"), "gpus": prof.get("gpus"),
-          "vram_gb": prof.get("vram_gb"), "busy": len(mine), "jobs": mine})
+          "vram_gb": prof.get("vram_gb"), "busy": len(mine), "jobs": mine,
+          "protocol": PROTOCOL, "features": FEATURES, "rev": REV})
 
 
 def heartbeat():
