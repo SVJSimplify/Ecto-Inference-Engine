@@ -1,0 +1,91 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { shapeRequest, plannedDims, SIZES, type Shape } from "../src/logic/geometry.ts";
+import { shownJob, selectAfterSubmit, type JobLike } from "../src/logic/selection.ts";
+import { maskCode, maskedCell } from "../src/logic/secret.ts";
+import { connectionView } from "../src/logic/connection.ts";
+
+test("geometry: all 15 shape and size combinations", () => {
+  const seen: string[] = [];
+  for (const shape of ["wide", "tall", "square"] as Shape[]) {
+    for (const size of SIZES) {
+      const r = shapeRequest(shape, size);
+      if (shape === "wide") {
+        assert.deepEqual(r, { size });
+        continue;
+      }
+      assert.ok(r.width && r.height, `${shape} ${size} sends dimensions`);
+      const half = r.upscale === 2;
+      assert.equal(half, size === "1080p", "only 1080p upscales");
+      const gw = half ? r.width! / 2 : r.width!;
+      const gh = half ? r.height! / 2 : r.height!;
+      assert.equal(gw % 16, 0, `${shape} ${size} render width is a multiple of 16`);
+      assert.equal(gh % 16, 0, `${shape} ${size} render height is a multiple of 16`);
+      if (shape === "square") assert.equal(r.width, r.height);
+      if (shape === "tall") assert.ok(Math.abs(r.width! / r.height! - 9 / 16) < 0.02, `${shape} ${size} is about 9:16`);
+      seen.push(`${shape} ${size} ${r.width}x${r.height}`);
+    }
+  }
+  assert.equal(seen.length, 10);
+});
+
+test("geometry: non-wide 1080p is really 1080p (was 544 × 960 and 544 × 544)", () => {
+  assert.deepEqual(shapeRequest("tall", "1080p"), { width: 1088, height: 1920, upscale: 2 });
+  assert.deepEqual(shapeRequest("square", "1080p"), { width: 1088, height: 1088, upscale: 2 });
+  assert.deepEqual(plannedDims("tall", "720p"), { width: 720, height: 1280 });
+  assert.equal(plannedDims("wide", "720p"), null);
+});
+
+const J = (id: string, status: JobLike["status"], created: number, output: string | null = null): JobLike => ({ id, status, created_ms: created, output });
+
+test("selection: a background job never takes the stage from an inspected clip", () => {
+  const race = J("race", "done", 1, "race.mp4");
+  const draft = J("draft", "queued", 2);
+  assert.equal(shownJob([draft, race], "race")?.id, "race");
+  const running = { ...draft, status: "running" as const };
+  assert.equal(shownJob([running, race], "race")?.id, "race");
+  const finished = { ...draft, status: "done" as const, output: "d.mp4" };
+  assert.equal(shownJob([finished, race], "race")?.id, "race");
+});
+
+test("selection: with no choice, show the running job, then the newest clip", () => {
+  const a = J("a", "done", 1, "a.mp4");
+  const b = J("b", "running", 2);
+  assert.equal(shownJob([b, a], null)?.id, "b");
+  assert.equal(shownJob([a], null)?.id, "a");
+  assert.equal(shownJob([], null), undefined);
+  assert.equal(shownJob([a], "gone")?.id, "a", "a deleted selection falls back");
+});
+
+test("selection: submitting while inspecting a clip keeps that clip", () => {
+  const race = J("race", "done", 1, "race.mp4");
+  assert.equal(selectAfterSubmit([race], "race", "new"), "race");
+  assert.equal(selectAfterSubmit([], null, "new"), "new", "empty stage follows the new job");
+  const failed = J("f", "error", 1);
+  assert.equal(selectAfterSubmit([failed], "f", "new"), "new");
+});
+
+test("secret: link code is never shown in full", () => {
+  const code = "AbCdEfGhIjKlMnOpQrStUvWx";
+  const masked = maskCode(code);
+  assert.ok(!masked.includes("A") && masked.length === 24);
+  const cell = `!curl x | ECTO_LINK=${code} bash`;
+  assert.ok(!maskedCell(cell, code).includes(code));
+  assert.ok(maskedCell(cell, code).startsWith("!curl x | ECTO_LINK=•"));
+  assert.equal(maskCode(null), "");
+});
+
+test("connection: a failed status never reads as Ready", () => {
+  const failed = connectionView("local", "ready", "failed", "T4", "no CUDA");
+  assert.equal(failed.tone, "bad");
+  assert.equal(failed.canSubmit, false);
+  assert.match(failed.label, /Failed/);
+  const down = connectionView("kaggle", "down", null);
+  assert.equal(down.fix, "Connect Kaggle");
+  assert.equal(down.canSubmit, false);
+  const srv = connectionView("server", "down", null);
+  assert.equal(srv.fix, "Check server");
+  const ok = connectionView("kaggle", "ready", "ready", "2 × T4");
+  assert.equal(ok.label, "Kaggle · Ready");
+  assert.equal(connectionView("local", "ready", "starting").label, "This computer · Warming up");
+});
