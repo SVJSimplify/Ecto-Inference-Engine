@@ -212,6 +212,36 @@ def _pin_execution_device(pipe, torch_mod, device: str):
     })
 
 
+def _text_encoders_on_second_gpu(pipe, torch_mod):
+    """Keep the text encoder on the GPU named by pipe._ecto_te_device between clips: moving ~6 GB onto a card for
+    every new prompt costs seconds, encoding on it a fraction of one. Returns that device, or None if it can't fit."""
+    dev = getattr(pipe, "_ecto_te_device", None)
+    encoders = [m for m in (getattr(pipe, a, None) for a in TEXT_ENCODER_ATTRS) if m is not None]
+    if dev is None or not encoders:
+        return None
+    dev = torch_mod.device(dev)
+    if all(getattr(m, "_ecto_stays_on", None) == dev for m in encoders):
+        return dev
+    need, free = sum(module_gb(m) for m in encoders), torch_mod.cuda.mem_get_info(dev)[0] / GB
+    if need + 2.5 > free:
+        log(f"Text encoder ({need:.1f} GB) doesn't fit next to the model on {dev} ({free:.1f} GB free); moving it per prompt.")
+        pipe._ecto_te_device = None
+        return None
+    try:
+        for m in encoders:
+            m.to(dev)
+    except torch_mod.cuda.OutOfMemoryError:
+        for m in encoders:
+            m.to("cpu")
+        torch_mod.cuda.empty_cache()
+        pipe._ecto_te_device = None
+        return None
+    for m in encoders:
+        m._ecto_stays_on = dev
+    log(f"Text encoder ({need:.1f} GB) stays on {dev}: the next prompts skip the move.")
+    return dev
+
+
 def _install_resident_hooks(pipe, torch_mod, device: str):
     """Run text encoders on GPU once during encode_prompt, then keep only denoiser + VAE on GPU."""
     _move_attrs(pipe, (*DENOISER_ATTRS, "vae"), device)
@@ -220,6 +250,11 @@ def _install_resident_hooks(pipe, torch_mod, device: str):
     orig_encode = getattr(pipe, "encode_prompt", None)
     if orig_encode is not None:
         def resident_encode(*a, **kw):
+            stay = _text_encoders_on_second_gpu(pipe, torch_mod)
+            if stay is not None:
+                want = kw.get("device") or torch_mod.device(device)
+                out = orig_encode(*a, **dict(kw, device=stay))
+                return tuple(t.to(want) if hasattr(t, "to") else t for t in out)
             te_gb = sum(module_gb(getattr(pipe, attr, None)) for attr in TEXT_ENCODER_ATTRS)
             parked_attrs = []
             stream_handles = []

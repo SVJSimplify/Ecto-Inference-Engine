@@ -221,7 +221,7 @@ def main():
                           json.dumps({"prompt": "a fox", "seed": 2, "output": str(tmp / "srv_b.mp4")}), "quit"]) + "\n"
         srv = subprocess.run(
             [sys.executable, str(RUNNER), "--model", str(wan), "--prompt", "x", "--frames", "9", "--steps", "4",
-             "--width", "32", "--height", "32", "--cache", "off", "--prompt-cache", "off", "--serve",
+             "--width", "32", "--height", "32", "--cache", "off", "--prompt-cache", "off", "--serve", "--keep-ready", "off",
              "--output", str(tmp / "srv_unused.mp4")],
             input=jobs, capture_output=True, text=True,
         )
@@ -230,6 +230,23 @@ def main():
             srv.returncode == 0 and srv_log.count("ECTO_JOB_DONE") == 2 and srv_log.count("ECTO_JOB_ERROR") == 1
         )
         checks["serve mode: text encoder reused on 2nd job"] = "reusing loaded text_encoder" in srv_log
+        # Ready set-up: jobs with the same settings reuse the whole pipeline; the result must equal a fresh run's.
+        few = ["--frames", "9", "--steps", "3", "--guidance-scale", "1", "--cache", "off", "--scheduler", "flow-dmd",
+               "--flow-shift", "1", "--flow-sigmas", "1.0,0.756757,0.521739", "--coarse-steps", "2", "--width", "128", "--height", "128"]
+        ready_jobs = [{"prompt": "a boat", "seed": 1, "output": str(tmp / "rdy_a.mp4")},
+                      {"prompt": "a dog runs", "seed": 2, "output": str(tmp / "rdy_b.mp4")},
+                      {"prompt": "a dog runs", "seed": 2, "output": str(tmp / "rdy_c.mp4"), "width": 64},
+                      {"prompt": "a dog runs", "seed": 2, "output": str(tmp / "rdy_d.mp4"), "width": 64}]
+        rdy = subprocess.run([sys.executable, str(RUNNER), "--model", str(wan), "--prompt", "x", *few, "--serve", "--output", "x.mp4"],
+                             input="\n".join(map(json.dumps, ready_jobs)) + "\nquit\n", capture_output=True, text=True)
+        rows = [json.loads(l.split(":", 1)[1])["ecto"] for l in rdy.stdout.splitlines() if l.startswith("ECTO_METRICS_JSON:")]
+        checks["ready set-up: reused for the same settings, rebuilt for others"] = [r["reused_setup"] for r in rows] == [False, True, False, True]
+        run(wan, tmp / "rdy_fresh.mp4", *few, "--prompt", "a dog runs", "--seed", "2", "--prompt-cache", "off")
+        run(wan, tmp / "rdy_seed3.mp4", *few, "--prompt", "a dog runs", "--seed", "3", "--prompt-cache", "off")
+        import imageio.v3 as _iio0
+        px = {n: _iio0.imread(tmp / f"rdy_{n}.mp4") for n in ("b", "fresh", "seed3")}
+        checks["ready set-up: second clip identical to a fresh run"] = bool((px["b"] == px["fresh"]).all())
+        checks["trained few-step sampler: the seed changes the clip"] = bool((px["fresh"] != px["seed3"]).any())
         cs = run(wan, tmp / "wan_cfgsteps.mp4", "--frames", "9", "--steps", "6", "--cache", "off",
                  "--guidance-scale", "3", "--cfg-steps", "2")
         checks["cfg-steps: CFG cut after step 2"] = cs["ecto"].get("cfg_steps") == 2

@@ -176,10 +176,12 @@ def build_parser():
                    help="Dynamically adjust token/CFG skipping from live latent velocity")
     p.add_argument("--adaptive-precision", choices=["off", "auto"], default="off",
                    help="Use fast reduced accumulation early, strict precision on final sharpening steps")
-    p.add_argument("--preset", choices=["off", "draft", "lightning", "lightning4", "fastwan", "vace", "turbo", "fast", "balanced", "quality"], default="off",
+    p.add_argument("--preset", choices=["off", "flash", "draft", "lightning", "lightning4", "fastwan", "vace", "turbo", "fast", "balanced", "quality"], default="off",
                    help="fast = CausVid 8 steps; balanced = CausVid 0.6 + CFG on 3 steps; quality = step skip 0.15 + full VAE (the defaults); fast/balanced use the light VAE")
     p.add_argument("--cfg-steps", type=int, default=0,
                    help="Use CFG only for the first N steps, then one pass per step (0 = every step)")
+    p.add_argument("--keep-ready", choices=["auto", "off"], default="auto",
+                   help="In serve mode, keep the finished set-up on the GPUs so the next clip with the same settings starts at once")
     p.add_argument("--serve", action="store_true",
                    help="Stay running: read one JSON object of argument overrides per stdin line, keep the text encoder loaded")
     p.add_argument("--vae-precision", choices=["auto", "fp16", "fp32"], default="auto",
@@ -215,7 +217,7 @@ def build_parser():
     p.add_argument("--lora", default="",
                    help="LoRA(s), comma-separated: library name (~/.ecto/loras), URL, .safetensors path, repo or repo::file")
     p.add_argument("--lora-scale", default="1.0", help="LoRA strength; comma-separated for several LoRAs (one value = all)")
-    p.add_argument("--scheduler", choices=["auto", "unipc", "euler", "lcm", "dpm", "flow-euler"], default="auto",
+    p.add_argument("--scheduler", choices=["auto", "unipc", "euler", "lcm", "dpm", "flow-euler", "flow-dmd"], default="auto",
                    help="Scheduler override; flow-euler = Euler on the few-step distilled sigma grid (see --flow-shift)")
     p.add_argument("--flow-shift", type=float, default=5.0, help="Sigma shift for --scheduler flow-euler")
     p.add_argument("--flow-sigmas", default="",
@@ -316,6 +318,13 @@ PRESETS = {
         "transformer_weights": FASTWAN_13B, "steps": 3, "guidance_scale": 1.0, "nag": "on",
         "scheduler": "flow-euler", "flow_shift": 1.0, "flow_sigmas": "1.0,0.757,0.522",
         "cache": "off", "vae": "tiny", "text_encoder": "int8", "save_latents": True,
+    },
+    # Flash = the shortest wait: FastWan with the sampler it was trained for, its two layout steps at half size and
+    # only the last step at full size. Not timed on a T4 yet (bench/t4_flash.sh).
+    "flash": {
+        "transformer_weights": FASTWAN_13B, "steps": 3, "coarse_steps": 2, "guidance_scale": 1.0, "nag": "off",
+        "scheduler": "flow-dmd", "flow_shift": 1.0, "flow_sigmas": "1.0,0.756757,0.521739",
+        "cache": "off", "vae": "tiny", "text_encoder": "int8", "save_latents": True, "quality_check": "off",
     },
     "lightning4": {  # 4 passes: DMD2 four-step distilled weights (original-Wan timestep embedding)
         "transformer_weights": STEPBRIDGE_4STEP_DMD2, "timestep_embedding": "wan", "steps": 4, "guidance_scale": 1.0, "nag": "on",

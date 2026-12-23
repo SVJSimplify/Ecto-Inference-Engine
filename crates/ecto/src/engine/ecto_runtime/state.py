@@ -191,7 +191,7 @@ def park_text_encoders(pipe, torch_mod):
     for name in TEXT_ENCODER_ATTRS:
         te = getattr(pipe, name, None)
         p = next(te.parameters(), None) if te is not None else None
-        if p is not None and p.is_cuda:
+        if p is not None and p.is_cuda and getattr(te, "_ecto_stays_on", None) is None:
             te.to("cpu")
             moved = True
     if moved and torch_mod.cuda.is_available():
@@ -199,10 +199,55 @@ def park_text_encoders(pipe, torch_mod):
     return moved
 
 
+# Settings that may differ between two clips made with one ready set-up.
+_PER_CLIP_ARGS = ("prompt", "negative_prompt", "seed", "output", "metrics_json", "serve")
+# Features that change the pipeline per clip or keep per-clip state in it: value that means "not used".
+_READY_NEEDS = {"cache": "off", "image": "", "extend": 0, "long": 0, "continue_video": "", "region_video": "", "vace_video": "",
+                "init_video": "", "refine_steps": 0, "drafts": 1, "cfg_steps": 0, "motion_merge": "off", "asymmetric_cfg": "off",
+                "cfg_cache": "off", "sparse_attn": "off", "prune_heads": 0, "offload": "auto", "keep_ready": "auto",
+                "profile": False, "compare": False, "auto_throttle": False}
+
+
+def ready_key(mode: str, args):
+    """Identifies a set-up that later serve jobs can reuse whole, or None when this job can't share one."""
+    if mode != "ecto" or not SERVE_STATE["active"] or any(getattr(args, k, v) != v for k, v in _READY_NEEDS.items()):
+        return None
+    return json.dumps({k: v for k, v in vars(args).items() if k not in _PER_CLIP_ARGS and not k.startswith("_")},
+                      sort_keys=True, default=str)
+
+
+def take_ready(key, torch_mod):
+    """The set-up kept by the last job if it fits this one. Either way it leaves the store: a job that fails
+    never hands a half-used pipeline to the next, and other settings get the GPU memory back."""
+    kept = SERVE_STATE.pop("ready", None)
+    if kept is None:
+        return None
+    if key is not None and kept[0] == key:
+        return kept[1]
+    release_ready(kept[1], torch_mod)
+    return None
+
+
+def release_ready(setup, torch_mod):
+    for name in TEXT_ENCODER_ATTRS:
+        te = getattr(setup.pipe, name, None)
+        if te is not None and getattr(te, "_ecto_stays_on", None) is not None:
+            te._ecto_stays_on = None
+            te.to("cpu")
+    vars(setup).clear()  # its closures point at each other: only the collector frees them
+    gc.collect()
+    if torch_mod.cuda.is_available():
+        torch_mod.cuda.empty_cache()
+
+
 def park_serve_components(torch_mod):
     """Between jobs: strip accelerate offload hooks from cached text encoders and keep them in CPU RAM."""
     for comps in SERVE_STATE["te_cache"].values():
         for mod in comps.values():
+            if getattr(mod, "_ecto_stays_on", None) is not None:
+                if "ready" in SERVE_STATE:
+                    continue  # in use by the set-up kept for the next clip
+                mod._ecto_stays_on = None  # that job failed: nothing uses it on the second GPU any more
             try:
                 from accelerate.hooks import remove_hook_from_module
 

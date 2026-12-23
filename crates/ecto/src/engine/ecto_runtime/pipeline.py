@@ -129,6 +129,9 @@ from .state import (  # noqa: F401
     _JobCancelled,
     _serve_te_key,
     debug_stage,
+    ready_key,
+    release_ready,
+    take_ready,
     park_text_encoders,
     serve_cancel_requested,
     serve_event,
@@ -175,8 +178,8 @@ def validate_edit_args(args):
         parse_vace_box(getattr(args, "vace_box", "") or "0,0,1,1")
 
 
-def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_image_mod):
-    validate_edit_args(args)
+def prepare_pass(mode: str, args, hw, torch_mod, diffusers_mod, keep_ready: bool = False):
+    """Load the model and install every speedup. Returns what generation needs; `keep_ready` = later jobs may reuse it."""
     device = hw["device"]
     precision = args.precision if mode == "ecto" or args.baseline_precision == "same" else args.baseline_precision
     dtype, dtype_reason = pick_dtype(torch_mod, hw, precision)
@@ -201,7 +204,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         te_choice = "int8" if hw["device"] == "cuda" and (hw["total_vram_gb"] < 12.5 or ram_tight) else "fp16"
         log(f"[debug] text encoder auto -> {te_choice} (vram {hw['total_vram_gb']} GB, ram_avail {ram:.1f} GB, model on disk {disk_gb:.1f} GB)")
     args._te_variant = "int8" if te_choice == "int8" else "fp"
-    skip_te = _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype) if mode == "ecto" else None
+    # A set-up that later prompts reuse needs its text encoder even when this prompt is cached.
+    skip_te = _detect_skippable_text_encoders(diffusers_mod, torch_mod, args, dtype) if mode == "ecto" and not keep_ready else None
     te_int8_label = None
     if not skip_te and te_choice == "int8":
         try:
@@ -304,6 +308,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     lora_label = None
     sched_label = None
     vae_label = None
+    tr_denoiser = None
     base_weights = None
     if mode == "ecto":
         if int(getattr(args, "refine_steps", 0) or 0) > 0:
@@ -416,6 +421,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     plan = apply_memory_plan(pipe, plan, torch_mod, device, reserve_gb=reserve)
     DEBUG_STATE["plan"], DEBUG_STATE["sizes"] = plan, sizes
     debug_stage(f"model placed ({plan})")
+    if keep_ready and plan == "resident" and device == "cuda" and max_mode and len(devices) >= 2:
+        pipe._ecto_te_device = devices[1]
     if mode == "ecto" and fast_shards_enabled and device == "cuda" and plan in ("resident", "prefetch"):
         # Pin compact CPU-resident text encoder tensors (<=4GB with ample RAM headroom) for clean DMA offload.
         avail_ram_gb = _available_system_ram_gb()
@@ -729,6 +736,94 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     load_mark("other")
     load_parts = {k: v for k, v in load_parts.items() if v >= 0.05}
     log("Load breakdown: " + ", ".join(f"{k} {v:.1f}s" for k, v in load_parts.items()))
+
+    return SimpleNamespace(
+        asym_wrapper=asym_wrapper, base_weights=base_weights, cache_label=cache_label,
+        cfg_cut_wrapper=cfg_cut_wrapper, cfg_wrapper=cfg_wrapper, compile_label=compile_label, denoiser=denoiser,
+        device=device, dtype=dtype, dtype_reason=dtype_reason, dual=dual, expert2_label=expert2_label,
+        extrap_ctrls=extrap_ctrls, family=family, fast_shards_enabled=fast_shards_enabled, frames=frames,
+        height=height, initialized_cuda=initialized_cuda, is_video=is_video, kv_cache_ctrl=kv_cache_ctrl,
+        load_parts=load_parts, load_s=load_s, lora_label=lora_label, max_mode=max_mode,
+        model_parallel=model_parallel, model_prof=model_prof, motion_ctrl=motion_ctrl, nag_ctrl=nag_ctrl,
+        out_h=out_h, out_w=out_w, pipe=pipe, plan=plan, prompt_cache_ctrl=prompt_cache_ctrl,
+        quant_label=quant_label, rope_cache_ctrl=rope_cache_ctrl, run_steps=run_steps,
+        sched_cache_ctrl=sched_cache_ctrl, sched_label=sched_label, seq_split_ctrl=seq_split_ctrl,
+        shape_note=shape_note, sizes=sizes, spec=spec, split_vae_handle=split_vae_handle,
+        step_cal_ctrls=step_cal_ctrls, storage_label=storage_label, te_int8_label=te_int8_label, throttle=throttle,
+        tr_denoiser=tr_denoiser, up_factor=up_factor, vae_label=vae_label, width=width,
+        te_variant=args._te_variant,
+    )
+
+
+def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_image_mod):
+    validate_edit_args(args)
+    t_start = time.perf_counter()
+    key = ready_key(mode, args)
+    setup = take_ready(key, torch_mod) if SERVE_STATE["active"] else None
+    reused = setup is not None
+    if reused:
+        log("Serve mode: same settings as the last clip, everything is still loaded.")
+        args._te_variant = setup.te_variant
+        if setup.prompt_cache_ctrl is not None:
+            setup.prompt_cache_ctrl.set_prompt(args)
+        if hasattr(setup.pipe.scheduler, "_ecto_seed"):
+            setup.pipe.scheduler._ecto_seed = int(args.seed)
+    else:
+        setup = prepare_pass(mode, args, hw, torch_mod, diffusers_mod, keep_ready=key is not None)
+    asym_wrapper = setup.asym_wrapper
+    base_weights = setup.base_weights
+    cache_label = setup.cache_label
+    cfg_cut_wrapper = setup.cfg_cut_wrapper
+    cfg_wrapper = setup.cfg_wrapper
+    compile_label = setup.compile_label
+    denoiser = setup.denoiser
+    device = setup.device
+    dtype = setup.dtype
+    dtype_reason = setup.dtype_reason
+    dual = setup.dual
+    expert2_label = setup.expert2_label
+    extrap_ctrls = setup.extrap_ctrls
+    family = setup.family
+    fast_shards_enabled = setup.fast_shards_enabled
+    frames = setup.frames
+    height = setup.height
+    initialized_cuda = setup.initialized_cuda
+    is_video = setup.is_video
+    kv_cache_ctrl = setup.kv_cache_ctrl
+    load_parts = setup.load_parts
+    load_s = setup.load_s
+    lora_label = setup.lora_label
+    max_mode = setup.max_mode
+    model_parallel = setup.model_parallel
+    model_prof = setup.model_prof
+    motion_ctrl = setup.motion_ctrl
+    nag_ctrl = setup.nag_ctrl
+    out_h = setup.out_h
+    out_w = setup.out_w
+    pipe = setup.pipe
+    plan = setup.plan
+    prompt_cache_ctrl = setup.prompt_cache_ctrl
+    quant_label = setup.quant_label
+    rope_cache_ctrl = setup.rope_cache_ctrl
+    run_steps = setup.run_steps
+    sched_cache_ctrl = setup.sched_cache_ctrl
+    sched_label = setup.sched_label
+    seq_split_ctrl = setup.seq_split_ctrl
+    shape_note = setup.shape_note
+    sizes = setup.sizes
+    spec = setup.spec
+    split_vae_handle = setup.split_vae_handle
+    step_cal_ctrls = setup.step_cal_ctrls
+    storage_label = setup.storage_label
+    te_int8_label = setup.te_int8_label
+    throttle = setup.throttle
+    tr_denoiser = setup.tr_denoiser
+    up_factor = setup.up_factor
+    vae_label = setup.vae_label
+    width = setup.width
+    if reused:
+        load_s, load_parts = time.perf_counter() - t_start, {}
+    clean_encode, clean_decode = getattr(pipe, "encode_prompt", None), getattr(getattr(pipe, "vae", None), "decode", None)
 
     params = inspect.signature(pipe.__call__).parameters
     gen_device = "cpu" if device in ("cpu", "mps") else device
@@ -1126,6 +1221,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         if mux_audio(saved_path, audio_track[0] if isinstance(audio_track, (list, tuple)) else audio_track, rate, np_mod):
             log(f"Soundtrack added ({rate} Hz).")
     export_s = time.perf_counter() - t_exp0
+    total_s = time.perf_counter() - t_start  # what the person waits: set-up, generation and the written file
     latents_path = None
     if lat_box:
         if len(lat_box) == 1:
@@ -1169,14 +1265,20 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
     asym_calls = asym_wrapper.shallow_uncond_calls if asym_wrapper is not None else 0
     motion_stats = motion_ctrl.stats() if motion_ctrl is not None else None
     split_vae_stats = dict(split_vae_handle["stats"]) if split_vae_handle is not None else None
-    if seq_split_ctrl is not None:
-        del seq_split_ctrl
-    if dual is not None:
-        dual.close()
-        del dual
-    del pipe
-    if device == "cuda":
-        torch_mod.cuda.empty_cache()
+    has_text_encoder = any(getattr(pipe, a, None) is not None for a in TEXT_ENCODER_ATTRS)
+    if key is not None and dual is None and model_parallel is None and plan in ("none", "resident") and has_text_encoder:
+        # Drop this job's timers and hooks, then keep the whole set-up for the next clip.
+        if clean_encode is not None:
+            pipe.encode_prompt = clean_encode
+        if clean_decode is not None:
+            pipe.vae.decode = clean_decode
+        SERVE_STATE["ready"] = (key, setup)
+        del pipe
+    else:
+        if dual is not None:
+            dual.close()
+        del pipe, denoiser, tr_denoiser, dual, seq_split_ctrl, clean_encode, clean_decode
+        release_ready(setup, torch_mod)
 
     return {
         "mode": mode,
@@ -1236,6 +1338,8 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "load_s": round(load_s, 2),
         "load_breakdown": load_parts,
         "gen_s": round(gen_s, 2),
+        "total_s": round(total_s, 2),
+        "reused_setup": reused,
         "text_encode_s": round(encode_s, 2),
         "denoise_s": round(denoise_s, 2),
         "vae_decode_s": round(decode_s, 2),
@@ -1246,7 +1350,7 @@ def run_single_pass(mode: str, args, hw, torch_mod, diffusers_mod, np_mod, pil_i
         "active_gpus": 2 if (dual_stats is not None or model_parallel_stats is not None or seq_split_stats is not None or split_vae_stats is not None) else (1 if device == "cuda" else 0),
         "run_mode": args.mode if mode == "ecto" else "baseline",
         "dual_device": dual_stats,
-        "motion_score": compute_motion_score(frames_u8, np_mod),
+        "motion_score": compute_motion_score(frames_u8, np_mod) if getattr(args, "quality_check", "on") != "off" else None,
         "saved_path": saved_path,
         "latents_path": latents_path,
         "_frames_u8": frames_u8,
