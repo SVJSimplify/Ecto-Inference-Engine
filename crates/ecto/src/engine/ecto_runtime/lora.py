@@ -229,6 +229,24 @@ def flow_euler_raw_sigmas(num_steps: int, shift: float, max_sigma: float = 0.999
     return out
 
 
+def seed_dmd_noise(sched, seed: int, torch_mod):
+    """DMD students predict the clean video, then add fresh noise down to the next level. Diffusers does that with
+    stochastic_sampling, but draws the noise unseeded (its pipelines pass no generator): seed it per generation."""
+    sched._ecto_seed = int(seed)
+    base_set, base_step = sched.set_timesteps, sched.step
+    gen = torch_mod.Generator(device="cpu")
+
+    def set_timesteps(*a, **kw):
+        gen.manual_seed(sched._ecto_seed + 104729)
+        return base_set(*a, **kw)
+
+    def step(*a, **kw):
+        kw.setdefault("generator", gen)
+        return base_step(*a, **kw)
+
+    sched.set_timesteps, sched.step = set_timesteps, step
+
+
 def apply_lora_and_scheduler(pipe, diffusers_mod, args):
     """Wave 3: Optional few-step distilled LoRA fusing + fast scheduler override."""
     lora_label = None
@@ -299,9 +317,12 @@ def apply_lora_and_scheduler(pipe, diffusers_mod, args):
         lora_label = " + ".join(f"{ref}@{scale}" for ref, scale in specs)
 
     req_sched = getattr(args, "scheduler", "auto")
-    if req_sched == "flow-euler" and getattr(pipe, "scheduler", None) is not None:
+    if req_sched in ("flow-euler", "flow-dmd") and getattr(pipe, "scheduler", None) is not None:
         shift = float(getattr(args, "flow_shift", 5.0))
-        sched = diffusers_mod.FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=shift)
+        dmd = req_sched == "flow-dmd"
+        sched = diffusers_mod.FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=shift, stochastic_sampling=dmd)
+        if dmd:
+            seed_dmd_noise(sched, args.seed, _torch_of(pipe))
         base_set = sched.set_timesteps
 
         explicit = [float(v) for v in str(getattr(args, "flow_sigmas", "") or "").replace(" ", "").split(",") if v]
@@ -315,7 +336,7 @@ def apply_lora_and_scheduler(pipe, diffusers_mod, args):
 
         sched.set_timesteps = set_timesteps
         pipe.scheduler = sched
-        return lora_label, f"flow-euler(shift={shift}{', sigmas=' + ','.join(map(str, explicit)) if explicit else ''})"
+        return lora_label, f"{req_sched}(shift={shift}{', sigmas=' + ','.join(map(str, explicit)) if explicit else ''})"
     if req_sched != "auto" and getattr(pipe, "scheduler", None) is not None:
         sched_map = {
             "unipc": "UniPCMultistepScheduler",

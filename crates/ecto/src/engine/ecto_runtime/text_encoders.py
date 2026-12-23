@@ -294,15 +294,20 @@ class PromptEmbeddingCache:
         self.pipe = pipe
         self.torch = torch_mod
         self.model_ref = model_ref
+        self.dtype = dtype
+        self.default_device = default_device
+        self.set_prompt(args)
+
+    def set_prompt(self, args):
+        """Point the cache at this clip's prompt (a ready set-up serves many)."""
         self.prompt_preview = _normalize_prompt_key(args.prompt)[:80]
         self.prompt_full = args.prompt
-        self.default_device = default_device
         self.hit = False
         self.neg_hit = False
         self.saved = False
-        pipe_name = type(pipe).__name__
-        self.cache_path, self.key = _prompt_cache_path(model_ref, pipe_name, dtype, args)
-        self.neg_cache_path, self.neg_key = _neg_prompt_cache_path(model_ref, pipe_name, dtype, args)
+        pipe_name = type(self.pipe).__name__
+        self.cache_path, self.key = _prompt_cache_path(self.model_ref, pipe_name, self.dtype, args)
+        self.neg_cache_path, self.neg_key = _neg_prompt_cache_path(self.model_ref, pipe_name, self.dtype, args)
         self.cache_dir = self.cache_path.parent
 
     def _with_negative(self, loaded, kw):

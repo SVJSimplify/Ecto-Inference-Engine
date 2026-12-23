@@ -71,7 +71,7 @@ enum Commands {
         inputs: Vec<String>,
         #[arg(long)]
         prompt: Option<String>,
-        /// draft | fast | balanced | best (or a runner preset: lightning, lightning4, fastwan, turbo, quality)
+        /// flash | draft | fast | balanced | best (or a runner preset: lightning, lightning4, fastwan, turbo, quality)
         #[arg(long, default_value = "")]
         preset: String,
         /// 360p | 480p | 540p | 720p | 1080p (keeps the model's aspect; 1080p renders at half size and upscales)

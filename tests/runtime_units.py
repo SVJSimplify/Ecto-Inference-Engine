@@ -293,6 +293,47 @@ def test_studio_ops():
         check("stitch: too short refused", True)
 
 
+def test_ready_setup():
+    import torch
+    st, mem = mod("state"), mod("memory")
+    st.SERVE_STATE["active"] = True
+    base = dict(prompt="a", negative_prompt="", seed=1, output="a.mp4", cache="off", steps=3, _te_variant="int8")
+    key = st.ready_key("ecto", NS(**base))
+    check("ready: prompt, seed and output don't matter", key == st.ready_key("ecto", NS(**dict(base, prompt="b", seed=2, output="b.mp4"))))
+    check("ready: other settings do", key != st.ready_key("ecto", NS(**dict(base, steps=4))))
+    check("ready: step skipping and edits never share", st.ready_key("ecto", NS(**dict(base, cache="fbc"))) is None
+          and st.ready_key("ecto", NS(**dict(base, vace_video="x.mp4"))) is None)
+
+    free = {"gb": 14.0}
+    fake = NS(device=torch.device, cuda=NS(mem_get_info=lambda d: (free["gb"] * mem.GB, 15 * mem.GB), empty_cache=lambda: None,
+                                           is_available=lambda: False, OutOfMemoryError=MemoryError))
+    pipe = NS(text_encoder=torch.nn.Linear(4, 4), _ecto_te_device="cpu")
+    check("second GPU: the text encoder stays there", mem._text_encoders_on_second_gpu(pipe, fake) == torch.device("cpu"))
+    free["gb"] = 0.5
+    check("second GPU: placed once, not re-checked", mem._text_encoders_on_second_gpu(pipe, fake) is not None)
+    tight = NS(text_encoder=torch.nn.Linear(4, 4), _ecto_te_device="cpu")
+    check("second GPU: too little room falls back", mem._text_encoders_on_second_gpu(tight, fake) is None and tight._ecto_te_device is None)
+
+    te = pipe.text_encoder
+    st.SERVE_STATE["te_cache"] = {"k": {"text_encoder": te}}
+    st.SERVE_STATE["ready"] = ("k1", NS(pipe=pipe))
+    st.park_serve_components(fake)
+    check("ready: parking leaves its text encoder alone", te._ecto_stays_on is not None)
+    check("ready: other settings release it", st.take_ready("k2", fake) is None and te._ecto_stays_on is None
+          and "ready" not in st.SERVE_STATE)
+    te._ecto_stays_on = torch.device("cpu")
+    st.park_serve_components(fake)
+    check("ready: a failed job's text encoder is parked again", te._ecto_stays_on is None)
+    st.SERVE_STATE.update(active=False, te_cache={})
+
+
+def test_flash_preset():
+    c = mod("cli")
+    args = c.build_parser().parse_args(["--model", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "--prompt", "x", "--output", "o.mp4", "--preset", "flash"])
+    c.apply_preset(args, ["--preset", "flash"])
+    check("flash: two half-size steps of three, trained sampler", (args.coarse_steps, args.steps, args.scheduler) == (2, 3, "flow-dmd"))
+
+
 def json_regions():
     return [{"frame": 5, "shape": {"type": "polygon", "points": [[0.1, 0.1], [0.4, 0.1], [0.3, 0.5]]},
              "instruction": "a tiger"},
@@ -330,7 +371,7 @@ def test_shape_matrix():
 if __name__ == "__main__":
     for t in (test_runtime_embedded, test_package_layout, test_loading, test_base_and_memory, test_guidance_and_text,
               test_parallel_and_output, test_cli, test_catalog, test_torch_parts, test_long_video, test_region_edit,
-              test_studio_ops, test_shape_matrix):
+              test_studio_ops, test_shape_matrix, test_ready_setup, test_flash_preset):
         t()
     print(f"{len(FAILS)} failed" if FAILS else "all passed")
     sys.exit(1 if FAILS else 0)

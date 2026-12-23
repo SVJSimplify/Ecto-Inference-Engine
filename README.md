@@ -200,6 +200,7 @@ one Kaggle T4 (480p, 2 s clip, model loaded); `--mode max` on two T4s is shown w
 
 | Preset | What it does | Measured |
 |---|---|---|
+| `flash` | FastWan with its trained sampler, the first two steps at half size, tiny decoder. Aims for under 5 s per clip on two T4s in `ecto serve` | *untested on a T4* (`python bench/flash_t4.py`) |
 | `draft` | FastWan 3 steps with the tiny decoder, latents saved for Sharpen. Apache-2.0 weights | 19.7 s on one T4, 14.8 s on two |
 | `fastwan` | FastWan 3 steps with the full decoder. FastVideo distilled it with sparse attention; Ecto runs it dense | 29.8 s on one T4 |
 | `lightning` | 2 steps with the StepBridge LoRA, NAG on, full decoder. **Non-commercial weights** | 31.7 s (14.1 s with `--vae tiny`) |
@@ -229,7 +230,9 @@ The desktop app for Windows, macOS and Linux (Tauri; version 0.1, early release)
 
 ### Job API
 
-`ecto serve` keeps models loaded; `--workers auto` runs one worker per GPU, so two T4s finish two clips at a time.
+`ecto serve` keeps models loaded; `--workers auto` runs one worker per GPU, so two T4s finish two clips at a time. With the
+few-step presets it also keeps the whole set-up on the GPUs, so the next clip with the same settings skips the
+re-build (`--keep-ready off` turns that off).
 
 ```bash
 curl -s localhost:7432/v1/video/jobs -H 'Content-Type: application/json' \
@@ -332,6 +335,7 @@ Every run prints stage times, per-step times, peak VRAM per GPU, quality checks 
 ecto doctor                                                     # this PC's profile and advice
 python bench/overnight.py --out /kaggle/working/overnight       # every feature, resumable (~4-5 h on 2x T4)
 python bench/kaggle_t4_bench.py --out ./ecto_bench              # main settings, writes a markdown table
+python bench/flash_t4.py                                        # `flash` preset: seconds from request to file
 python bench/attn_bench.py                                      # every attention kernel on Wan shapes
 python bench/doctor.py --real --bench /kaggle/working/overnight # is it Ecto or the benchmark?
 ```
